@@ -1,0 +1,69 @@
+image:
+  repository: ghcr.io/scclabs/nodehealth
+  tag: ""
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+leaderElection: true
+
+serviceAccount:
+  create: true
+  name: nodehealth
+
+rbac:
+  create: true
+
+crds:
+  install: true
+  keep: true
+
+metrics:
+  enabled: true
+  secure: true
+  port: 8443
+
+controller:
+  unhealthyConditions: "GPUXidError=True,RDMALinkDown=True,GPUHealthy=False"
+  unhealthyTaintKey: "scclabs.dev/node-unhealthy"
+  suspectedTaintKey: "scclabs.dev/node-suspected"
+  poolSelector: ""
+  maxUnhealthyPercent: 5
+  maxUnhealthyMin: 1
+  autoClearHealthy: false
+  minDistinctTasks: 2
+  aggregationWindow: "30m"
+  diagnosticImage: ""
+  diagnosticCommand: ""
+  diagnosticGPUCount: 0
+  diagnosticTimeoutSeconds: 300
+  extraTolerationKeys: "nvidia.com/gpu"
+  minMetricValue: 0
+
+resources:
+  limits:
+    cpu: 300m
+    memory: 192Mi
+  requests:
+    cpu: 50m
+    memory: 64Mi
+
+nodeSelector: {}
+
+tolerations:
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+
+# Optional bundled node-problem-detector subchart with preconfigured GPU Xid
+# and RoCE/InfiniBand link-down kernel monitor rules.
+npd:
+  enabled: false
+
+node-problem-detector:
+  image:
+    repository: registry.k8s.io/node-problem-detector/node-problem-detector
+    tag: v0.8.20
+    pullPolicy: IfNotPresent
+  nodeSelector: {}
+  tolerations:
+    - operator: Exists

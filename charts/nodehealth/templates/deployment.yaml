@@ -1,0 +1,102 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-nodehealth
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: nodehealth
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nodehealth
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nodehealth
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: manager
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            {{- if .Values.leaderElection }}
+            - --leader-elect
+            {{- end }}
+            - --health-probe-bind-address=:8081
+            {{- if .Values.metrics.enabled }}
+            - --metrics-bind-address=:{{ .Values.metrics.port }}
+            - --metrics-secure={{ .Values.metrics.secure }}
+            {{- else }}
+            - --metrics-bind-address=0
+            {{- end }}
+            - --unhealthy-conditions={{ .Values.controller.unhealthyConditions }}
+            - --unhealthy-taint-key={{ .Values.controller.unhealthyTaintKey }}
+            - --suspected-taint-key={{ .Values.controller.suspectedTaintKey }}
+            {{- if .Values.controller.poolSelector }}
+            - --pool-selector={{ .Values.controller.poolSelector }}
+            {{- end }}
+            - --max-unhealthy-percent={{ .Values.controller.maxUnhealthyPercent }}
+            - --max-unhealthy-min={{ .Values.controller.maxUnhealthyMin }}
+            - --auto-clear-healthy={{ .Values.controller.autoClearHealthy }}
+            - --min-distinct-tasks={{ .Values.controller.minDistinctTasks }}
+            - --aggregation-window={{ .Values.controller.aggregationWindow }}
+            - --diagnostic-namespace={{ .Release.Namespace }}
+            {{- if .Values.controller.diagnosticImage }}
+            - --diagnostic-image={{ .Values.controller.diagnosticImage }}
+            {{- end }}
+            {{- if .Values.controller.diagnosticCommand }}
+            - {{ printf "--diagnostic-command=%s" .Values.controller.diagnosticCommand | quote }}
+            {{- end }}
+            - --diagnostic-gpu-count={{ .Values.controller.diagnosticGPUCount }}
+            - --diagnostic-timeout-seconds={{ .Values.controller.diagnosticTimeoutSeconds }}
+            - --extra-toleration-keys={{ .Values.controller.extraTolerationKeys }}
+            - --min-metric-value={{ .Values.controller.minMetricValue }}
+          ports:
+            - name: health
+              containerPort: 8081
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+            {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -1,0 +1,232 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package nodehealth implements the standalone cluster-level node health
+// controller (P1 deterministic NPD/DCGM quarantine + P2 suspected report
+// aggregation, blast-radius cap, and active diagnostic benchmark verification).
+package nodehealth
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const (
+	// DefaultUnhealthyTaintKey is applied to confirmed unhealthy nodes.
+	DefaultUnhealthyTaintKey = "scclabs.dev/node-unhealthy"
+
+	// DefaultSuspectedTaintKey is applied while a suspected node undergoes diagnostic verification.
+	DefaultSuspectedTaintKey = "scclabs.dev/node-suspected"
+
+	// ReportLabel links a diagnostic batch Job and its Pod back to the owning NodeReport.
+	ReportLabel = "nodehealth.scclabs.dev/report"
+
+	// NodeLabel identifies the target Node of a diagnostic batch Job for per-node deduplication.
+	NodeLabel = "nodehealth.scclabs.dev/node"
+
+	// ManagedByLabel scopes the controller-runtime cache for diagnostic Jobs and Pods.
+	ManagedByLabel = "nodehealth.scclabs.dev/managed-by"
+
+	// ManagedByValue is the value of ManagedByLabel on controller-owned diagnostic objects.
+	ManagedByValue = "nodehealth-controller"
+
+	// ReportFinalizer ensures suspected taints are cleaned up if an active report is deleted.
+	ReportFinalizer = "nodehealth.scclabs.dev/finalizer"
+
+	// TaintValueTrue is the default value written to quarantine taints.
+	TaintValueTrue = "true"
+)
+
+// ConditionRule matches a deterministic NodeCondition marking a node unhealthy.
+// Format: "ConditionType" (unhealthy when True) or "ConditionType=True|False|Unknown".
+type ConditionRule struct {
+	Type            corev1.NodeConditionType
+	UnhealthyStatus corev1.ConditionStatus
+}
+
+// ParseConditionRules parses comma-split rule entries with strict status validation.
+func ParseConditionRules(entries []string) ([]ConditionRule, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	rules := make([]ConditionRule, 0, len(entries))
+	for _, raw := range entries {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		condType, statusStr, hasEq := strings.Cut(s, "=")
+		condType = strings.TrimSpace(condType)
+		if condType == "" {
+			return nil, fmt.Errorf("invalid condition rule %q: empty condition type", raw)
+		}
+		status := corev1.ConditionTrue
+		if hasEq {
+			switch strings.ToLower(strings.TrimSpace(statusStr)) {
+			case "true":
+				status = corev1.ConditionTrue
+			case "false":
+				status = corev1.ConditionFalse
+			case "unknown":
+				status = corev1.ConditionUnknown
+			default:
+				return nil, fmt.Errorf("invalid condition rule %q: status must be True, False, or Unknown", raw)
+			}
+		}
+		rules = append(rules, ConditionRule{
+			Type:            corev1.NodeConditionType(condType),
+			UnhealthyStatus: status,
+		})
+	}
+	return rules, nil
+}
+
+// MatchesUnhealthyCondition returns the first matching unhealthy condition rule, if any.
+func MatchesUnhealthyCondition(node *corev1.Node, rules []ConditionRule) (ConditionRule, bool) {
+	for _, rule := range rules {
+		for _, c := range node.Status.Conditions {
+			if c.Type == rule.Type && c.Status == rule.UnhealthyStatus {
+				return rule, true
+			}
+		}
+	}
+	return ConditionRule{}, false
+}
+
+// QuarantineBudget bounds the fraction of pool nodes that may be automatically
+// quarantined at once, preventing cascading false-positive outages.
+type QuarantineBudget struct {
+	// MaxUnhealthyPercent caps quarantined nodes as a percentage of pool size (default 5).
+	MaxUnhealthyPercent int
+	// MinAllowed is the floor on allowed quarantined nodes so small pools (e.g. 3 nodes)
+	// can still isolate at least 1 faulty node (default 1). Set 0 to disable the floor.
+	MinAllowed int
+	// PoolSelector optionally restricts the pool to matching nodes (e.g. GPU nodes).
+	PoolSelector labels.Selector
+	// UnhealthyTaintKey and SuspectedTaintKey count toward the quarantined total.
+	UnhealthyTaintKey string
+	SuspectedTaintKey string
+}
+
+func (b QuarantineBudget) unhealthyKey() string {
+	if b.UnhealthyTaintKey != "" {
+		return b.UnhealthyTaintKey
+	}
+	return DefaultUnhealthyTaintKey
+}
+
+func (b QuarantineBudget) suspectedKey() string {
+	if b.SuspectedTaintKey != "" {
+		return b.SuspectedTaintKey
+	}
+	return DefaultSuspectedTaintKey
+}
+
+// IsQuarantined reports whether the node already holds either quarantine taint.
+func (b QuarantineBudget) IsQuarantined(n *corev1.Node) bool {
+	return HasTaint(n, b.unhealthyKey()) || HasTaint(n, b.suspectedKey())
+}
+
+// CanQuarantine checks whether quarantining targetNode stays within budget.
+// Already-quarantined nodes always pass (escalating suspected -> unhealthy does not
+// consume an additional slot).
+func (b QuarantineBudget) CanQuarantine(ctx context.Context, c client.Reader, targetNode *corev1.Node) (bool, string, error) {
+	if b.IsQuarantined(targetNode) {
+		return true, "", nil
+	}
+	var list corev1.NodeList
+	var opts []client.ListOption
+	if b.PoolSelector != nil {
+		opts = append(opts, client.MatchingLabelsSelector{Selector: b.PoolSelector})
+	}
+	if err := c.List(ctx, &list, opts...); err != nil {
+		return false, "", err
+	}
+	total := len(list.Items)
+	if total == 0 {
+		return true, "", nil
+	}
+	quarantined := 0
+	for i := range list.Items {
+		if b.IsQuarantined(&list.Items[i]) {
+			quarantined++
+		}
+	}
+	pct := b.MaxUnhealthyPercent
+	if pct <= 0 {
+		pct = 5
+	}
+	// Ceiling division ensures a non-zero percentage always permits at least 1
+	// node in a non-empty pool even when MinAllowed is 0.
+	allowed := max((total*pct+99)/100, b.MinAllowed)
+	if quarantined >= allowed {
+		return false, fmt.Sprintf("quarantine budget reached: %d/%d pool nodes already quarantined (limit %d, %d%%)",
+			quarantined, total, allowed, pct), nil
+	}
+	return true, "", nil
+}
+
+// HasTaint reports whether node has a taint with the given key.
+func HasTaint(node *corev1.Node, key string) bool {
+	for _, t := range node.Spec.Taints {
+		if t.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsureTaint adds a NoSchedule taint with key=value if absent, returning true if mutated.
+func EnsureTaint(node *corev1.Node, key, value string) bool {
+	for i := range node.Spec.Taints {
+		if node.Spec.Taints[i].Key == key {
+			if node.Spec.Taints[i].Value == value && node.Spec.Taints[i].Effect == corev1.TaintEffectNoSchedule {
+				return false
+			}
+			node.Spec.Taints[i].Value = value
+			node.Spec.Taints[i].Effect = corev1.TaintEffectNoSchedule
+			return true
+		}
+	}
+	node.Spec.Taints = append(node.Spec.Taints, corev1.Taint{
+		Key:    key,
+		Value:  value,
+		Effect: corev1.TaintEffectNoSchedule,
+	})
+	return true
+}
+
+// RemoveTaint removes all taints matching key, returning true if mutated.
+func RemoveTaint(node *corev1.Node, key string) bool {
+	out := node.Spec.Taints[:0]
+	removed := false
+	for _, t := range node.Spec.Taints {
+		if t.Key == key {
+			removed = true
+			continue
+		}
+		out = append(out, t)
+	}
+	if removed {
+		node.Spec.Taints = out
+	}
+	return removed
+}

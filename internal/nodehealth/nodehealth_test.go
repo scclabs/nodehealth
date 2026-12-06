@@ -1,0 +1,507 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package nodehealth
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+	"github.com/scclabs/nodehealth/internal/metrics"
+)
+
+const (
+	testNode1      = "gn-1"
+	testNode2      = "gn-2"
+	testXidCond    = "GPUXidError"
+	testRep1       = "rep-1"
+	testRep2       = "rep-2"
+	testRep3       = "rep-3"
+	testDiagImage  = "busybox:1.36"
+	testNCCLReason = "NCCLTimeout"
+	testSlowReason = "SlowNode"
+)
+
+func testScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := nhv1alpha1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func makeNode(name string, conds ...corev1.NodeCondition) *corev1.Node {
+	all := append([]corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}, conds...)
+	return &corev1.Node{
+		Name:   name,
+		Status: corev1.NodeStatus{Conditions: all},
+	}
+}
+
+func TestParseConditionRulesStrict(t *testing.T) {
+	rules, err := ParseConditionRules([]string{testXidCond, "GPUHealthy=False", "RDMADown=True"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(rules) != 3 || rules[0].UnhealthyStatus != corev1.ConditionTrue || rules[1].UnhealthyStatus != corev1.ConditionFalse {
+		t.Fatalf("unexpected rules: %+v", rules)
+	}
+	if _, err := ParseConditionRules([]string{"GPUHealthy=Nope"}); err == nil {
+		t.Fatal("expected error for invalid status")
+	}
+}
+
+func TestDiagnosticJobNameHashesLongPrefixWithoutCollision(t *testing.T) {
+	prefix := strings.Repeat("traintask-llama-70b-pretrain-round-1-", 2)
+	nameA := DiagnosticJobName(prefix + "node-01")
+	nameB := DiagnosticJobName(prefix + "node-02")
+	if len(nameA) > 63 || len(nameB) > 63 {
+		t.Fatalf("job names exceed 63 chars: %d vs %d", len(nameA), len(nameB))
+	}
+	if nameA == nameB {
+		t.Fatalf("expected distinct truncated names, both got %q", nameA)
+	}
+}
+
+func TestParseDiagnosticMetricJSONAndNCCL(t *testing.T) {
+	m, ok := ParseDiagnosticMetric("noise\n# Avg bus bandwidth    : 192.40 \n")
+	if !ok || m.Name != "avg-bus-bandwidth" || m.Value != "192.4" || m.Unit != "GB/s" {
+		t.Fatalf("unexpected NCCL parse result: %+v, ok=%v", m, ok)
+	}
+	mj, ok := ParseDiagnosticMetric(`{"metric":{"name":"ib-bw","value":380.5,"unit":"Gb/s"}}`)
+	if !ok || mj.Name != "ib-bw" || mj.Value != "380.5" || mj.Unit != "Gb/s" {
+		t.Fatalf("unexpected JSON parse result: %+v, ok=%v", mj, ok)
+	}
+}
+
+func TestQuarantineBudgetCeilingWithZeroMinAllowed(t *testing.T) {
+	s := testScheme(t)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(makeNode(testNode1), makeNode(testNode2), makeNode("gn-3")).Build()
+	budget := QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 0}
+	ok, reason, err := budget.CanQuarantine(context.Background(), c, makeNode(testNode1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("expected 5%% ceiling on 3-node pool to allow 1 quarantine, blocked: %s", reason)
+	}
+}
+
+func TestNodeConditionReconcilerQuarantinesAndRequeuesOnBudget(t *testing.T) {
+	s := testScheme(t)
+	n1 := makeNode(testNode1, corev1.NodeCondition{Type: testXidCond, Status: corev1.ConditionTrue})
+	n2 := makeNode(testNode2, corev1.NodeCondition{Type: testXidCond, Status: corev1.ConditionTrue})
+	n3 := makeNode("gn-3")
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(n1, n2, n3).Build()
+
+	rules, err := ParseConditionRules([]string{testXidCond + "=True"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &NodeConditionReconciler{
+		Client:              c,
+		UnhealthyConditions: rules,
+		Budget:              QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+		AutoClearHealthy:    true,
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
+		t.Fatal(err)
+	}
+	var got1 corev1.Node
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testNode1}, &got1); err != nil {
+		t.Fatal(err)
+	}
+	if !HasTaint(&got1, DefaultUnhealthyTaintKey) {
+		t.Fatalf("expected %s taint on %s", DefaultUnhealthyTaintKey, testNode1)
+	}
+
+	res, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("expected positive RequeueAfter when blocked by budget, got %+v", res)
+	}
+	var got2 corev1.Node
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testNode2}, &got2); err != nil {
+		t.Fatal(err)
+	}
+	if HasTaint(&got2, DefaultUnhealthyTaintKey) {
+		t.Fatalf("%s should be blocked by quarantine budget", testNode2)
+	}
+
+	got1.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+	if err := c.Status().Update(context.Background(), &got1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testNode1}, &got1); err != nil {
+		t.Fatal(err)
+	}
+	if HasTaint(&got1, DefaultUnhealthyTaintKey) {
+		t.Fatalf("expected taint cleared on recovered %s", testNode1)
+	}
+}
+
+func TestNodeReportAggregationUsesIndexAndNodeAffinity(t *testing.T) {
+	s := testScheme(t)
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	n1 := makeNode(testNode1)
+	n2 := makeNode(testNode2)
+	rep1 := &nhv1alpha1.NodeReport{
+		Name: testRep1, CreationTimestamp: metav1.NewTime(now),
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: testNode1,
+			Severity: nhv1alpha1.SeveritySuspected,
+			TaskRef:  "ns/task-a",
+			Reason:   testNCCLReason,
+		},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithIndex(&nhv1alpha1.NodeReport{}, NodeNameIndexField, ExtractNodeReportNodeName).
+		WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+		WithObjects(n1, n2, rep1).
+		Build()
+
+	r := &NodeReportReconciler{
+		Client:              c,
+		Scheme:              s,
+		UseNodeIndex:        true,
+		MinDistinctTasks:    2,
+		AggregationWindow:   30 * time.Minute,
+		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		DiagnosticNamespace: defaultDiagNamespace,
+		DiagnosticImage:     testDiagImage,
+		DiagnosticCommand:   []string{"echo ok"},
+		DiagnosticGPUCount:  8,
+		MinMetricValue:      150,
+		LogReader: func(_ context.Context, _, _, _ string) (string, error) {
+			return `# Avg bus bandwidth    : 185.50`, nil
+		},
+		Now: func() time.Time { return now },
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
+		t.Fatal(err)
+	}
+	var gotRep1 nhv1alpha1.NodeReport
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testRep1}, &gotRep1); err != nil {
+		t.Fatal(err)
+	}
+	if gotRep1.Status.Phase != nhv1alpha1.ReportPhasePending || gotRep1.Status.DistinctTasks != 1 {
+		t.Fatalf("phase=%q distinct=%d, want Pending/1", gotRep1.Status.Phase, gotRep1.Status.DistinctTasks)
+	}
+
+	rep2 := &nhv1alpha1.NodeReport{
+		Name: testRep2, CreationTimestamp: metav1.NewTime(now),
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: testNode1,
+			Severity: nhv1alpha1.SeveritySuspected,
+			TaskRef:  "ns/task-b",
+			Reason:   testNCCLReason,
+		},
+	}
+	if err := c.Create(context.Background(), rep2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
+		t.Fatal(err)
+	}
+
+	var jobs batchv1.JobList
+	if err := c.List(context.Background(), &jobs, client.InNamespace(defaultDiagNamespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("expected 1 deduplicated diagnostic Job for %s, got %d", testNode1, len(jobs.Items))
+	}
+
+	// Verify Job uses scheduler-queued NodeAffinity rather than direct PodSpec.NodeName.
+	podSpec := jobs.Items[0].Spec.Template.Spec
+	if podSpec.NodeName != "" {
+		t.Fatalf("diagnostic Pod must not bypass kube-scheduler via NodeName=%q", podSpec.NodeName)
+	}
+	if podSpec.Affinity == nil || podSpec.Affinity.NodeAffinity == nil ||
+		podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		t.Fatal("diagnostic Pod must set required NodeAffinity")
+	}
+	terms := podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	if len(terms) != 1 || terms[0].MatchExpressions[0].Values[0] != testNode1 {
+		t.Fatalf("unexpected NodeAffinity terms: %+v", terms)
+	}
+
+	diagPod := &corev1.Pod{
+		Name:      "diag-rep-2-pod",
+		Namespace: defaultDiagNamespace,
+		Labels:    map[string]string{ManagedByLabel: ManagedByValue, "job-name": jobs.Items[0].Name},
+	}
+	if err := c.Create(context.Background(), diagPod); err != nil {
+		t.Fatal(err)
+	}
+	jobs.Items[0].Status.Succeeded = 1
+	if err := c.Status().Update(context.Background(), &jobs.Items[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep2}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{testRep1, testRep2} {
+		var rep nhv1alpha1.NodeReport
+		if err := c.Get(context.Background(), types.NamespacedName{Name: name}, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.Status.Phase != nhv1alpha1.ReportPhaseCleared {
+			t.Fatalf("report %s phase = %q, want Cleared", name, rep.Status.Phase)
+		}
+		if controllerutil.ContainsFinalizer(&rep, ReportFinalizer) {
+			t.Fatalf("report %s still holds finalizer after terminal phase", name)
+		}
+	}
+	var gotNode corev1.Node
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testNode1}, &gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if HasTaint(&gotNode, DefaultSuspectedTaintKey) || HasTaint(&gotNode, DefaultUnhealthyTaintKey) {
+		t.Fatalf("expected cleared node to have no quarantine taints, got %+v", gotNode.Spec.Taints)
+	}
+}
+
+func TestSuspectedWithoutDiagnosticImageDoesNotQuarantine(t *testing.T) {
+	s := testScheme(t)
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	n1 := makeNode(testNode1)
+	rep1 := &nhv1alpha1.NodeReport{
+		Name: testRep1, CreationTimestamp: metav1.NewTime(now),
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: testNode1,
+			Severity: nhv1alpha1.SeveritySuspected,
+			Reason:   testNCCLReason,
+		},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+		WithObjects(n1, rep1).
+		Build()
+
+	r := &NodeReportReconciler{
+		Client:           c,
+		Scheme:           s,
+		MinDistinctTasks: 1,
+		Budget:           QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		DiagnosticImage:  "",
+		Now:              func() time.Time { return now },
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
+		t.Fatal(err)
+	}
+	var gotNode corev1.Node
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testNode1}, &gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if HasTaint(&gotNode, DefaultUnhealthyTaintKey) || HasTaint(&gotNode, DefaultSuspectedTaintKey) {
+		t.Fatalf("suspected report with empty DiagnosticImage must not quarantine node, taints=%+v", gotNode.Spec.Taints)
+	}
+}
+
+func TestDeletingDiagnosingReportCleansSuspectedTaint(t *testing.T) {
+	s := testScheme(t)
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	n1 := makeNode(testNode1)
+	EnsureTaint(n1, DefaultSuspectedTaintKey, TaintValueTrue)
+	delTime := metav1.NewTime(now)
+	rep := &nhv1alpha1.NodeReport{
+		Name:              testRep1,
+		Finalizers:        []string{ReportFinalizer},
+		DeletionTimestamp: &delTime,
+		Spec:              nhv1alpha1.NodeReportSpec{NodeName: testNode1, Severity: nhv1alpha1.SeveritySuspected, Reason: testSlowReason},
+		Status:            nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseDiagnosing},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+		WithObjects(n1, rep).
+		Build()
+
+	r := &NodeReportReconciler{Client: c, Scheme: s, Now: func() time.Time { return now }}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
+		t.Fatal(err)
+	}
+	var gotNode corev1.Node
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testNode1}, &gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if HasTaint(&gotNode, DefaultSuspectedTaintKey) {
+		t.Fatalf("expected suspected taint removed when diagnosing report deleted, taints=%+v", gotNode.Spec.Taints)
+	}
+}
+
+func TestAlreadyUnhealthyNodeNeverMarkedCleared(t *testing.T) {
+	s := testScheme(t)
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	n2 := makeNode(testNode2)
+	EnsureTaint(n2, DefaultUnhealthyTaintKey, TaintValueTrue)
+	rep3 := &nhv1alpha1.NodeReport{
+		Name: testRep3, CreationTimestamp: metav1.NewTime(now),
+		Spec: nhv1alpha1.NodeReportSpec{NodeName: testNode2, Severity: nhv1alpha1.SeveritySuspected, Reason: testSlowReason},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+		WithObjects(n2, rep3).
+		Build()
+
+	r := &NodeReportReconciler{
+		Client:          c,
+		Scheme:          s,
+		DiagnosticImage: testDiagImage,
+		Now:             func() time.Time { return now },
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep3}); err != nil {
+		t.Fatal(err)
+	}
+	var got nhv1alpha1.NodeReport
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testRep3}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != nhv1alpha1.ReportPhaseConfirmedUnhealthy {
+		t.Fatalf("phase = %q, want ConfirmedUnhealthy when node already holds permanent taint", got.Status.Phase)
+	}
+}
+
+func TestNodeReportBelowThresholdEscalates(t *testing.T) {
+	s := testScheme(t)
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	n2 := makeNode(testNode2)
+	rep3 := &nhv1alpha1.NodeReport{
+		Name: testRep3, CreationTimestamp: metav1.NewTime(now),
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: testNode2,
+			Severity: nhv1alpha1.SeverityConfirmed,
+			Reason:   testSlowReason,
+		},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+		WithObjects(n2, rep3).
+		Build()
+
+	r := &NodeReportReconciler{
+		Client:              c,
+		Scheme:              s,
+		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		DiagnosticNamespace: defaultDiagNamespace,
+		DiagnosticImage:     testDiagImage,
+		DiagnosticCommand:   []string{"echo ok"},
+		MinMetricValue:      150,
+		LogReader: func(_ context.Context, _, _, _ string) (string, error) {
+			return `# Avg bus bandwidth    : 42.10`, nil
+		},
+		Now: func() time.Time { return now },
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep3}); err != nil {
+		t.Fatal(err)
+	}
+	var job3 batchv1.Job
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: defaultDiagNamespace, Name: "diag-" + testRep3}, &job3); err != nil {
+		t.Fatal(err)
+	}
+	pod3 := &corev1.Pod{
+		Name:      "diag-rep-3-pod",
+		Namespace: defaultDiagNamespace,
+		Labels:    map[string]string{ManagedByLabel: ManagedByValue, "job-name": "diag-" + testRep3},
+	}
+	if err := c.Create(context.Background(), pod3); err != nil {
+		t.Fatal(err)
+	}
+	job3.Status.Succeeded = 1
+	if err := c.Status().Update(context.Background(), &job3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep3}); err != nil {
+		t.Fatal(err)
+	}
+	var gotRep nhv1alpha1.NodeReport
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testRep3}, &gotRep); err != nil {
+		t.Fatal(err)
+	}
+	if gotRep.Status.Phase != nhv1alpha1.ReportPhaseConfirmedUnhealthy {
+		t.Fatalf("phase = %q, want ConfirmedUnhealthy", gotRep.Status.Phase)
+	}
+	var got2 corev1.Node
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testNode2}, &got2); err != nil {
+		t.Fatal(err)
+	}
+	if HasTaint(&got2, DefaultSuspectedTaintKey) || !HasTaint(&got2, DefaultUnhealthyTaintKey) {
+		t.Fatalf("expected %s escalated to permanent unhealthy taint, got %+v", testNode2, got2.Spec.Taints)
+	}
+}
+
+func TestCollectorEmitsQuarantinedAndReportGauges(t *testing.T) {
+	s := testScheme(t)
+	n1 := makeNode(testNode1)
+	EnsureTaint(n1, DefaultUnhealthyTaintKey, TaintValueTrue)
+	n2 := makeNode(testNode2)
+	EnsureTaint(n2, DefaultSuspectedTaintKey, TaintValueTrue)
+	rep := &nhv1alpha1.NodeReport{
+		Name:   testRep1,
+		Spec:   nhv1alpha1.NodeReportSpec{NodeName: testNode2, Reason: testNCCLReason},
+		Status: nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseDiagnosing},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(n1, n2, rep).Build()
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(&metrics.Collector{
+		Reader:            c,
+		UnhealthyTaintKey: DefaultUnhealthyTaintKey,
+		SuspectedTaintKey: DefaultSuspectedTaintKey,
+	})
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mfs) != 2 {
+		t.Fatalf("expected 2 metric families, got %d", len(mfs))
+	}
+}
