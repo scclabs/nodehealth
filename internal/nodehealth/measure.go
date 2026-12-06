@@ -21,9 +21,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 )
@@ -44,24 +45,79 @@ func DefaultDiagnosticCommand() []string {
 // appending a short SHA-256 suffix when truncation is required so reports sharing
 // a long prefix never collide.
 func DiagnosticJobName(reportName string) string {
-	full := "diag-" + reportName
-	if len(full) <= maxK8sNameLen {
-		return strings.TrimRight(full, "-")
+	return truncateWithHash("diag-"+reportName, reportName, "diag", true)
+}
+
+// DiagnosticJobNameWithUID returns a deterministic <=63 char Job name scoped to
+// a specific NodeReport UID, used when a stale completed Job with the base name
+// still exists within its TTL window.
+func DiagnosticJobNameWithUID(reportName, uid string) string {
+	if uid == "" {
+		return DiagnosticJobName(reportName)
 	}
-	sum := sha256.Sum256([]byte(reportName))
+	shortUID := uid
+	if len(shortUID) > 6 {
+		shortUID = shortUID[:6]
+	}
+	return truncateWithHash("diag-"+reportName+"-"+shortUID, reportName+"/"+uid, "diag", true)
+}
+
+// SafeLabelValue normalizes s into a valid <=63 character Kubernetes label value,
+// appending a deterministic SHA-256 hash suffix if truncation or sanitization is needed.
+func SafeLabelValue(s string) string {
+	if s != "" && len(validation.IsValidLabelValue(s)) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	sanitized := strings.Trim(b.String(), "-_.")
+	return truncateWithHash(sanitized, s, "nh", false)
+}
+
+func truncateWithHash(candidate, hashInput, fallbackHead string, allowExact bool) string {
+	if allowExact && candidate != "" && len(candidate) <= maxK8sNameLen {
+		trimmed := strings.TrimRight(candidate, "-_.")
+		if trimmed != "" && len(validation.IsValidLabelValue(trimmed)) == 0 {
+			return trimmed
+		}
+	}
+	sum := sha256.Sum256([]byte(hashInput))
 	hash := hex.EncodeToString(sum[:])[:6]
 	headMax := max(maxK8sNameLen-1-len(hash), 1)
-	head := strings.TrimRight(full[:headMax], "-")
+	head := candidate
+	if len(head) > headMax {
+		head = head[:headMax]
+	}
+	head = strings.TrimRight(head, "-_.")
 	if head == "" {
-		head = "diag"
+		head = fallbackHead
 	}
 	return head + "-" + hash
 }
 
 // ParseDiagnosticMetric extracts the last reported diagnostic measurement (JSON
-// metric marker or nccl-tests summary line) from container output.
+// metric marker or nccl-tests summary line) from container output without
+// allocating a slice of all log lines.
 func ParseDiagnosticMetric(output string) (*nhv1alpha1.DiagnosticMetric, bool) {
-	for _, raw := range slices.Backward(strings.Split(output, "\n")) {
+	rem := output
+	for rem != "" {
+		idx := strings.LastIndexByte(rem, '\n')
+		var raw string
+		if idx >= 0 {
+			raw = rem[idx+1:]
+			rem = rem[:idx]
+		} else {
+			raw = rem
+			rem = ""
+		}
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue

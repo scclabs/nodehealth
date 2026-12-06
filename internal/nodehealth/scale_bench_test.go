@@ -1,0 +1,362 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package nodehealth
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	toolscache "k8s.io/client-go/tools/cache"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+	"github.com/scclabs/nodehealth/internal/metrics"
+)
+
+func benchScheme(b *testing.B) *runtime.Scheme {
+	b.Helper()
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		b.Fatal(err)
+	}
+	if err := nhv1alpha1.AddToScheme(s); err != nil {
+		b.Fatal(err)
+	}
+	return s
+}
+
+func makeHeavyNodes(n int) []client.Object {
+	objs := make([]client.Object, n)
+	images := make([]corev1.ContainerImage, 40)
+	for j := range images {
+		images[j] = corev1.ContainerImage{
+			Names:     []string{fmt.Sprintf("registry.example.com/ml/training-image-%02d:v1.2.%d", j, j)},
+			SizeBytes: 5 * 1024 * 1024 * 1024,
+		}
+	}
+	lastApplied := strings.Repeat(`{"key":"value","nested":{"a":1,"b":2}},`, 40)
+	for i := range n {
+		node := &corev1.Node{
+			Name:   fmt.Sprintf("gpu-node-%05d", i),
+			Labels: map[string]string{"node-role.kubernetes.io/gpu": "true", HostnameLabel: fmt.Sprintf("gpu-node-%05d", i)},
+			Annotations: map[string]string{
+				"kubectl.kubernetes.io/last-applied-configuration": lastApplied,
+			},
+			ManagedFields: []metav1.ManagedFieldsEntry{{
+				Manager:    "kubelet",
+				Operation:  metav1.ManagedFieldsOperationUpdate,
+				APIVersion: "v1",
+				FieldsType: "FieldsV1",
+				FieldsV1:   metav1.NewFieldsV1(`{"f:status":{"f:addresses":{},"f:conditions":{},"f:images":{},"f:nodeInfo":{}}}`),
+			}},
+			Spec: corev1.NodeSpec{
+				PodCIDR:  fmt.Sprintf("10.244.%d.0/24", i%256),
+				PodCIDRs: []string{fmt.Sprintf("10.244.%d.0/24", i%256)},
+			},
+			Status: corev1.NodeStatus{
+				Images: images,
+				Conditions: []corev1.NodeCondition{
+					{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Message: "kubelet is posting ready status", Reason: "KubeletReady"},
+					{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionFalse, Message: "kubelet has sufficient memory available"},
+					{Type: corev1.NodeDiskPressure, Status: corev1.ConditionFalse, Message: "kubelet has no disk pressure"},
+					{Type: corev1.NodePIDPressure, Status: corev1.ConditionFalse, Message: "kubelet has sufficient PID available"},
+					{Type: "GPUXidError", Status: corev1.ConditionFalse, Message: "No fatal GPU Xid error detected"},
+					{Type: "RDMALinkDown", Status: corev1.ConditionFalse, Message: "RDMA link is healthy"},
+				},
+				Addresses: []corev1.NodeAddress{
+					{Type: corev1.NodeInternalIP, Address: fmt.Sprintf("10.0.%d.%d", i/256, i%256)},
+					{Type: corev1.NodeHostName, Address: fmt.Sprintf("gpu-node-%05d", i)},
+				},
+			},
+		}
+		if i == 0 {
+			EnsureTaint(node, DefaultUnhealthyTaintKey, TaintValueTrue)
+		}
+		objs[i] = node
+	}
+	return objs
+}
+
+func makeBenchReports(n int, now time.Time) []client.Object {
+	objs := make([]client.Object, n)
+	for i := range n {
+		nodeIdx := i / 2
+		objs[i] = &nhv1alpha1.NodeReport{
+			Name:              fmt.Sprintf("rep-%05d", i),
+			CreationTimestamp: metav1.NewTime(now),
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: fmt.Sprintf("gpu-node-%05d", nodeIdx),
+				Severity: nhv1alpha1.SeveritySuspected,
+				TaskRef:  fmt.Sprintf("ns/task-%d", i%3),
+				Reason:   "NCCLTimeout",
+			},
+			Status: nhv1alpha1.NodeReportStatus{
+				Phase: nhv1alpha1.ReportPhasePending,
+			},
+		}
+	}
+	return objs
+}
+
+func BenchmarkQuarantineBudget_CanQuarantine(b *testing.B) {
+	for _, n := range []int{100, 10000} {
+		b.Run(fmt.Sprintf("%d_nodes_scan_fallback", n), func(b *testing.B) {
+			s := benchScheme(b)
+			nodes := makeHeavyNodes(n)
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(nodes...).Build()
+			budget := QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1}
+			target := nodes[n-1].(*corev1.Node)
+			ctx := context.Background()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				ok, _, err := budget.CanQuarantine(ctx, c, target)
+				if err != nil || !ok {
+					b.Fatalf("unexpected result: ok=%v err=%v", ok, err)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("%d_nodes_tracker_o1", n), func(b *testing.B) {
+			nodes := makeHeavyNodes(n)
+			tracker := NewPoolTracker(nil, DefaultUnhealthyTaintKey, DefaultSuspectedTaintKey)
+			for _, obj := range nodes {
+				tracker.UpdateNode(obj.(*corev1.Node))
+			}
+			budget := QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1, Tracker: tracker}
+			target := nodes[n-1].(*corev1.Node)
+			ctx := context.Background()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				ok, _, err := budget.CanQuarantine(ctx, nil, target)
+				if err != nil || !ok {
+					b.Fatalf("unexpected result: ok=%v err=%v", ok, err)
+				}
+				budget.ReleaseReservation(target.Name)
+			}
+		})
+	}
+}
+
+func BenchmarkNodeCondition_HeartbeatSteadyState(b *testing.B) {
+	for _, n := range []int{100, 10000} {
+		b.Run(fmt.Sprintf("%d_nodes_unfiltered_reconcile", n), func(b *testing.B) {
+			s := benchScheme(b)
+			nodes := makeHeavyNodes(n)
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(nodes...).Build()
+			rules, _ := ParseConditionRules([]string{"GPUXidError=True", "RDMALinkDown=True", testGPUHealthyFalseCond})
+			r := &NodeConditionReconciler{
+				Client:              c,
+				UnhealthyConditions: rules,
+				Budget:              QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+			}
+			ctx := context.Background()
+			req := ctrl.Request{Name: nodes[n-1].GetName()}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("%d_nodes_predicate_filtered", n), func(b *testing.B) {
+			nodes := makeHeavyNodes(n)
+			rules, _ := ParseConditionRules([]string{"GPUXidError=True", "RDMALinkDown=True", testGPUHealthyFalseCond})
+			r := &NodeConditionReconciler{UnhealthyConditions: rules}
+			pred := r.EventPredicate()
+			oldNode := nodes[n-1].(*corev1.Node)
+			newNode := oldNode.DeepCopy()
+			newNode.Status.Conditions[0].LastHeartbeatTime = metav1.Now()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if pred.Update(event.UpdateEvent{ObjectOld: oldNode, ObjectNew: newNode}) {
+					b.Fatal("expected heartbeat filtered out")
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkNodeReport_ListForNode(b *testing.B) {
+	for _, n := range []int{100, 10000} {
+		b.Run(fmt.Sprintf("%d_reports_unindexed", n), func(b *testing.B) {
+			s := benchScheme(b)
+			now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+			reps := makeBenchReports(n, now)
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(reps...).Build()
+			r := &NodeReportReconciler{Client: c, UseNodeIndex: false}
+			ctx := context.Background()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				items, err := r.listReportsForNode(ctx, "gpu-node-00010")
+				if err != nil || len(items) == 0 {
+					b.Fatalf("items=%d err=%v", len(items), err)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("%d_reports_informer_indexer", n), func(b *testing.B) {
+			now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+			reps := makeBenchReports(n, now)
+			indexer := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{
+				NodeNameIndexField: func(obj any) ([]string, error) {
+					rep := obj.(*nhv1alpha1.NodeReport)
+					if rep.Spec.NodeName == "" {
+						return nil, nil
+					}
+					return []string{rep.Spec.NodeName}, nil
+				},
+			})
+			for _, obj := range reps {
+				if err := indexer.Add(obj); err != nil {
+					b.Fatal(err)
+				}
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				items, err := indexer.ByIndex(NodeNameIndexField, "gpu-node-00010")
+				if err != nil || len(items) == 0 {
+					b.Fatalf("items=%d err=%v", len(items), err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMetricsCollector(b *testing.B) {
+	for _, n := range []int{100, 10000} {
+		b.Run(fmt.Sprintf("%d_nodes_and_reports_scan", n), func(b *testing.B) {
+			s := benchScheme(b)
+			now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+			objs := append(makeHeavyNodes(n), makeBenchReports(n, now)...)
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
+			reg := prometheus.NewRegistry()
+			reg.MustRegister(&metrics.Collector{
+				Reader:            c,
+				UnhealthyTaintKey: DefaultUnhealthyTaintKey,
+				SuspectedTaintKey: DefaultSuspectedTaintKey,
+			})
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := reg.Gather(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("%d_nodes_and_reports_tracker_o1", n), func(b *testing.B) {
+			now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+			nodes := makeHeavyNodes(n)
+			reps := makeBenchReports(n, now)
+			poolTracker := NewPoolTracker(nil, DefaultUnhealthyTaintKey, DefaultSuspectedTaintKey)
+			for _, obj := range nodes {
+				poolTracker.UpdateNode(obj.(*corev1.Node))
+			}
+			repTracker := NewReportTracker()
+			for _, obj := range reps {
+				repTracker.UpdateReport(obj.(*nhv1alpha1.NodeReport))
+			}
+			reg := prometheus.NewRegistry()
+			reg.MustRegister(&metrics.Collector{
+				NodeStats:         poolTracker,
+				ReportStats:       repTracker,
+				UnhealthyTaintKey: DefaultUnhealthyTaintKey,
+				SuspectedTaintKey: DefaultSuspectedTaintKey,
+			})
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := reg.Gather(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkNodeCacheCopy(b *testing.B) {
+	for _, n := range []int{100, 10000} {
+		b.Run(fmt.Sprintf("%d_nodes_raw", n), func(b *testing.B) {
+			nodes := makeHeavyNodes(n)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				for _, obj := range nodes {
+					_ = obj.(*corev1.Node).DeepCopy()
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("%d_nodes_transformed", n), func(b *testing.B) {
+			nodes := makeHeavyNodes(n)
+			transformed := make([]*corev1.Node, len(nodes))
+			for i, obj := range nodes {
+				res, err := TransformNodeForCache(obj.(*corev1.Node).DeepCopy())
+				if err != nil {
+					b.Fatal(err)
+				}
+				transformed[i] = res.(*corev1.Node)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				for _, node := range transformed {
+					_ = node.DeepCopy()
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkParseDiagnosticMetric(b *testing.B) {
+	var sb strings.Builder
+	for i := range 500 {
+		fmt.Fprintf(&sb, "# %10d  %10d  float  sum  -1  0.00  185.12  184.90  0  0.00  186.00  185.50  0\n", 8<<20, i)
+	}
+	sb.WriteString("# Avg bus bandwidth    : 185.50\n")
+	payload := sb.String()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		m, ok := ParseDiagnosticMetric(payload)
+		if !ok || m.Value != "185.5" {
+			b.Fatalf("unexpected parse: %+v ok=%v", m, ok)
+		}
+	}
+}

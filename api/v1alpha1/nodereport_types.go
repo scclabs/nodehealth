@@ -32,6 +32,7 @@ const (
 )
 
 // NodeReportPhase tracks the lifecycle of a node health report.
+// +kubebuilder:validation:Enum=Pending;BlockedByBudget;Diagnosing;Cleared;ConfirmedUnhealthy
 type NodeReportPhase string
 
 const (
@@ -55,9 +56,12 @@ type DiagnosticMetric struct {
 }
 
 // NodeReportSpec describes a suspected or confirmed node fault report.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable after creation"
 type NodeReportSpec struct {
 	// NodeName is the Kubernetes Node being reported.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
 	NodeName string `json:"nodeName"`
 
 	// Severity controls whether the report requires multi-task aggregation and
@@ -67,16 +71,19 @@ type NodeReportSpec struct {
 	Severity NodeReportSeverity `json:"severity,omitempty"`
 
 	// Source identifies who filed the report (e.g. "user", "trainjob", "npd", "dcgm").
+	// +kubebuilder:validation:MaxLength=128
 	// +optional
 	Source string `json:"source,omitempty"`
 
 	// TaskRef identifies the affected workload (e.g. "namespace/traintask") used
 	// to count distinct affected tasks before quarantining a suspected node.
+	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	TaskRef string `json:"taskRef,omitempty"`
 
 	// Reason is a short machine-readable fault classification (e.g. "NCCLTimeout", "SlowNode").
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
 	Reason string `json:"reason"`
 
 	// Evidence carries optional diagnostic details (error line, Xid, etc.).

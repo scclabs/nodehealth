@@ -4,7 +4,22 @@ set -euo pipefail
 src="config/rbac/role.yaml"
 dst="charts/nodehealth/templates/rbac.yaml"
 
-rules="$(sed -n '/^rules:/,$p' "$src" | tail -n +2 | sed 's/^/  /')"
+# Split ClusterRole rules (first document) and Role rules (second document) from controller-gen output.
+cluster_rules="$(awk '
+  /^kind: ClusterRole$/ { in_cluster=1; in_role=0; next }
+  /^kind: Role$/        { in_cluster=0; in_role=1; next }
+  /^---$/               { in_cluster=0; in_role=0; next }
+  in_cluster && /^rules:/ { show=1; next }
+  in_cluster && show    { print "  " $0 }
+' "$src")"
+
+ns_rules="$(awk '
+  /^kind: ClusterRole$/ { in_cluster=1; in_role=0; show=0; next }
+  /^kind: Role$/        { in_cluster=0; in_role=1; show=0; next }
+  /^---$/               { in_cluster=0; in_role=0; show=0; next }
+  in_role && /^rules:/  { show=1; next }
+  in_role && show       { print "  " $0 }
+' "$src")"
 
 {
   cat <<'EOF'
@@ -23,11 +38,8 @@ metadata:
   name: {{ .Release.Name }}-nodehealth
 rules:
 EOF
-  printf '%s\n' "$rules"
+  printf '%s\n' "$cluster_rules"
   cat <<'EOF'
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -36,6 +48,33 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
+  name: {{ .Release.Name }}-nodehealth
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-nodehealth
+  namespace: {{ .Release.Namespace }}
+rules:
+EOF
+  printf '%s\n' "$ns_rules"
+  cat <<'EOF'
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-nodehealth
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
   name: {{ .Release.Name }}-nodehealth
 subjects:
   - kind: ServiceAccount

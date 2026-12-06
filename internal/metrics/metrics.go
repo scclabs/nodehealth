@@ -45,14 +45,33 @@ var (
 	registerOnce sync.Once
 )
 
+// NodeStatsProvider returns point-in-time quarantined node counts without
+// scanning the entire cluster NodeList.
+type NodeStatsProvider interface {
+	QuarantinedNodeCounts() (unhealthy, suspected int)
+}
+
+// ReportStatsProvider returns point-in-time NodeReport counts per phase
+// without scanning the entire NodeReportList.
+type ReportStatsProvider interface {
+	ReportPhaseCounts() map[nhv1alpha1.NodeReportPhase]int
+}
+
 // Register registers counters and the live node/report collector on the
 // controller-runtime Prometheus registry.
-func Register(reader client.Reader, unhealthyKey, suspectedKey string) {
+func Register(
+	reader client.Reader,
+	nodeStats NodeStatsProvider,
+	reportStats ReportStatsProvider,
+	unhealthyKey, suspectedKey string,
+) {
 	registerOnce.Do(func() {
 		ctrlmetrics.Registry.MustRegister(BudgetBlocksTotal, DiagnosticsTotal)
-		if reader != nil {
+		if reader != nil || (nodeStats != nil && reportStats != nil) {
 			ctrlmetrics.Registry.MustRegister(&Collector{
 				Reader:            reader,
+				NodeStats:         nodeStats,
+				ReportStats:       reportStats,
 				UnhealthyTaintKey: unhealthyKey,
 				SuspectedTaintKey: suspectedKey,
 			})
@@ -81,9 +100,11 @@ var (
 	)
 )
 
-// Collector emits point-in-time gauges from the manager's informer cache.
+// Collector emits point-in-time gauges from O(1) trackers or the informer cache.
 type Collector struct {
 	Reader            client.Reader
+	NodeStats         NodeStatsProvider
+	ReportStats       ReportStatsProvider
 	UnhealthyTaintKey string
 	SuspectedTaintKey string
 }
@@ -98,35 +119,51 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	ctx := context.Background()
 
-	var nodes corev1.NodeList
-	if err := c.Reader.List(ctx, &nodes); err == nil {
-		var unhealthy, suspected float64
-		for i := range nodes.Items {
-			for _, t := range nodes.Items[i].Spec.Taints {
-				switch t.Key {
-				case c.UnhealthyTaintKey:
-					unhealthy++
-				case c.SuspectedTaintKey:
-					suspected++
+	if c.NodeStats != nil {
+		unhealthy, suspected := c.NodeStats.QuarantinedNodeCounts()
+		ch <- prometheus.MustNewConstMetric(quarantinedNodesDesc, prometheus.GaugeValue, float64(unhealthy), "unhealthy")
+		ch <- prometheus.MustNewConstMetric(quarantinedNodesDesc, prometheus.GaugeValue, float64(suspected), "suspected")
+	} else if c.Reader != nil {
+		var nodes corev1.NodeList
+		if err := c.Reader.List(ctx, &nodes); err == nil {
+			var unhealthy, suspected float64
+			for i := range nodes.Items {
+				for _, t := range nodes.Items[i].Spec.Taints {
+					switch t.Key {
+					case c.UnhealthyTaintKey:
+						unhealthy++
+					case c.SuspectedTaintKey:
+						suspected++
+					}
 				}
 			}
+			ch <- prometheus.MustNewConstMetric(quarantinedNodesDesc, prometheus.GaugeValue, unhealthy, "unhealthy")
+			ch <- prometheus.MustNewConstMetric(quarantinedNodesDesc, prometheus.GaugeValue, suspected, "suspected")
 		}
-		ch <- prometheus.MustNewConstMetric(quarantinedNodesDesc, prometheus.GaugeValue, unhealthy, "unhealthy")
-		ch <- prometheus.MustNewConstMetric(quarantinedNodesDesc, prometheus.GaugeValue, suspected, "suspected")
 	}
 
-	var reports nhv1alpha1.NodeReportList
-	if err := c.Reader.List(ctx, &reports); err == nil {
-		counts := make(map[nhv1alpha1.NodeReportPhase]float64, len(allReportPhases))
-		for i := range reports.Items {
-			p := reports.Items[i].Status.Phase
-			if p == "" {
-				p = nhv1alpha1.ReportPhasePending
-			}
-			counts[p]++
-		}
+	if c.ReportStats != nil {
+		counts := c.ReportStats.ReportPhaseCounts()
 		for _, p := range allReportPhases {
-			ch <- prometheus.MustNewConstMetric(reportsDesc, prometheus.GaugeValue, counts[p], string(p))
+			ch <- prometheus.MustNewConstMetric(reportsDesc, prometheus.GaugeValue, float64(counts[p]), string(p))
+		}
+		return
+	}
+
+	if c.Reader != nil {
+		var reports nhv1alpha1.NodeReportList
+		if err := c.Reader.List(ctx, &reports); err == nil {
+			counts := make(map[nhv1alpha1.NodeReportPhase]float64, len(allReportPhases))
+			for i := range reports.Items {
+				p := reports.Items[i].Status.Phase
+				if p == "" {
+					p = nhv1alpha1.ReportPhasePending
+				}
+				counts[p]++
+			}
+			for _, p := range allReportPhases {
+				ch <- prometheus.MustNewConstMetric(reportsDesc, prometheus.GaugeValue, counts[p], string(p))
+			}
 		}
 	}
 }

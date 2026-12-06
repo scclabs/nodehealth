@@ -102,6 +102,8 @@ func TestNodeReportDefaultsAndValidation(t *testing.T) {
 		spec map[string]any
 	}{
 		{"empty nodeName", map[string]any{"nodeName": "", "reason": "NCCLTimeout"}},
+		{"invalid nodeName uppercase", map[string]any{"nodeName": "GN-1", "reason": "NCCLTimeout"}},
+		{"invalid nodeName slash", map[string]any{"nodeName": "ns/gn-1", "reason": "NCCLTimeout"}},
 		{"empty reason", map[string]any{"nodeName": "gn-1", "reason": ""}},
 		{"invalid severity", map[string]any{"nodeName": "gn-1", "reason": "Xid", "severity": "Critical"}},
 		{"evidence too long", map[string]any{"nodeName": "gn-1", "reason": "Xid", "evidence": strings.Repeat("x", 2049)}},
@@ -119,5 +121,19 @@ func TestNodeReportDefaultsAndValidation(t *testing.T) {
 				t.Fatalf("got err = %v, want Invalid", err)
 			}
 		})
+	}
+
+	// Verify spec immutability prevents cross-node tampering or severity escalation after creation.
+	got.Spec.NodeName = "gn-2"
+	if err := k8sClient.Update(ctx(t), &got); err == nil || !apierrors.IsInvalid(err) {
+		t.Fatalf("expected Invalid error when mutating spec.nodeName, got %v", err)
+	}
+	// Re-fetch and verify status updates still succeed.
+	if err := k8sClient.Get(ctx(t), client.ObjectKey{Name: "defaulted-report"}, &got); err != nil {
+		t.Fatalf("re-get NodeReport: %v", err)
+	}
+	got.Status.Phase = nhv1alpha1.ReportPhasePending
+	if err := k8sClient.Status().Update(ctx(t), &got); err != nil {
+		t.Fatalf("status update failed on immutable-spec NodeReport: %v", err)
 	}
 }

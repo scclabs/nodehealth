@@ -67,11 +67,14 @@ spec:
                 type: string
               nodeName:
                 description: NodeName is the Kubernetes Node being reported.
+                maxLength: 253
                 minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                 type: string
               reason:
                 description: Reason is a short machine-readable fault classification
                   (e.g. "NCCLTimeout", "SlowNode").
+                maxLength: 128
                 minLength: 1
                 type: string
               severity:
@@ -91,16 +94,21 @@ spec:
               source:
                 description: Source identifies who filed the report (e.g. "user",
                   "trainjob", "npd", "dcgm").
+                maxLength: 128
                 type: string
               taskRef:
                 description: |-
                   TaskRef identifies the affected workload (e.g. "namespace/traintask") used
                   to count distinct affected tasks before quarantining a suspected node.
+                maxLength: 253
                 type: string
             required:
             - nodeName
             - reason
             type: object
+            x-kubernetes-validations:
+            - message: spec is immutable after creation
+              rule: self == oldSelf
           status:
             description: NodeReportStatus records aggregation progress, diagnostic
               execution, and final verdict.
@@ -200,6 +208,12 @@ spec:
                 type: integer
               phase:
                 description: Phase is the current report lifecycle phase.
+                enum:
+                - Pending
+                - BlockedByBudget
+                - Diagnosing
+                - Cleared
+                - ConfirmedUnhealthy
                 type: string
             type: object
         type: object

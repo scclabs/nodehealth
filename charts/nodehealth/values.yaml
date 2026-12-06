@@ -30,6 +30,7 @@ controller:
   maxUnhealthyPercent: 5
   maxUnhealthyMin: 1
   autoClearHealthy: false
+  allowControlPlane: false
   minDistinctTasks: 2
   aggregationWindow: "30m"
   diagnosticImage: ""
@@ -38,6 +39,9 @@ controller:
   diagnosticTimeoutSeconds: 300
   extraTolerationKeys: "nvidia.com/gpu"
   minMetricValue: 0
+  maxConcurrentReconciles: 4
+  kubeAPIQPS: 50
+  kubeAPIBurst: 100
 
 resources:
   limits:
