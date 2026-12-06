@@ -1,0 +1,46 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-npd-config
+  namespace: {{ .Release.Namespace }}
+data:
+  gpu-rdma-monitor.json: |
+    {
+      "plugin": "kmsg",
+      "logPath": "/dev/kmsg",
+      "lookback": "5m",
+      "bufferSize": 10,
+      "source": "gpu-rdma-kernel-monitor",
+      "conditions": [
+        {
+          "type": "GPUXidError",
+          "reason": "GPUHealthy",
+          "message": "No fatal GPU Xid error detected"
+        },
+        {
+          "type": "RDMALinkDown",
+          "reason": "RDMALinkUp",
+          "message": "RDMA link is healthy"
+        }
+      ],
+      "rules": [
+        {
+          "type": "permanent",
+          "condition": "GPUXidError",
+          "reason": "FatalGPUXid",
+          "pattern": "NVRM: Xid \\(PCI:[^)]+\\): (31|48|63|64|74|79|94|95),"
+        },
+        {
+          "type": "permanent",
+          "condition": "GPUXidError",
+          "reason": "GPUFellOffBus",
+          "pattern": "NVRM: GPU .* Fell off the bus"
+        },
+        {
+          "type": "permanent",
+          "condition": "RDMALinkDown",
+          "reason": "RDMAPortDown",
+          "pattern": "(mlx5_core|ib_[a-z0-9_]+).*([Ll]ink down|port [0-9]+ down)"
+        }
+      ]
+    }

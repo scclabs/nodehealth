@@ -1,0 +1,154 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// NodeReportSeverity distinguishes suspected faults (require aggregation +
+// diagnostic verification) from confirmed faults.
+// +kubebuilder:validation:Enum=Suspected;Confirmed
+type NodeReportSeverity string
+
+const (
+	SeveritySuspected NodeReportSeverity = "Suspected"
+	SeverityConfirmed NodeReportSeverity = "Confirmed"
+)
+
+// NodeReportPhase tracks the lifecycle of a node health report.
+type NodeReportPhase string
+
+const (
+	ReportPhasePending            NodeReportPhase = "Pending"
+	ReportPhaseBlockedByBudget    NodeReportPhase = "BlockedByBudget"
+	ReportPhaseDiagnosing         NodeReportPhase = "Diagnosing"
+	ReportPhaseCleared            NodeReportPhase = "Cleared"
+	ReportPhaseConfirmedUnhealthy NodeReportPhase = "ConfirmedUnhealthy"
+)
+
+// IsTerminal reports whether the report has reached a final verdict.
+func (p NodeReportPhase) IsTerminal() bool {
+	return p == ReportPhaseCleared || p == ReportPhaseConfirmedUnhealthy
+}
+
+// DiagnosticMetric holds one parsed metric produced by a diagnostic benchmark job.
+type DiagnosticMetric struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+	Unit  string `json:"unit,omitempty"`
+}
+
+// NodeReportSpec describes a suspected or confirmed node fault report.
+type NodeReportSpec struct {
+	// NodeName is the Kubernetes Node being reported.
+	// +kubebuilder:validation:MinLength=1
+	NodeName string `json:"nodeName"`
+
+	// Severity controls whether the report requires multi-task aggregation and
+	// diagnostic verification (Suspected) or represents a confirmed fault (Confirmed).
+	// +kubebuilder:default=Suspected
+	// +optional
+	Severity NodeReportSeverity `json:"severity,omitempty"`
+
+	// Source identifies who filed the report (e.g. "user", "trainjob", "npd", "dcgm").
+	// +optional
+	Source string `json:"source,omitempty"`
+
+	// TaskRef identifies the affected workload (e.g. "namespace/traintask") used
+	// to count distinct affected tasks before quarantining a suspected node.
+	// +optional
+	TaskRef string `json:"taskRef,omitempty"`
+
+	// Reason is a short machine-readable fault classification (e.g. "NCCLTimeout", "SlowNode").
+	// +kubebuilder:validation:MinLength=1
+	Reason string `json:"reason"`
+
+	// Evidence carries optional diagnostic details (error line, Xid, etc.).
+	// +kubebuilder:validation:MaxLength=2048
+	// +optional
+	Evidence string `json:"evidence,omitempty"`
+
+	// SkipDiagnostic skips the active diagnostic benchmark when Severity is Confirmed,
+	// immediately applying the permanent unhealthy taint.
+	// +optional
+	SkipDiagnostic bool `json:"skipDiagnostic,omitempty"`
+}
+
+// NodeReportStatus records aggregation progress, diagnostic execution, and final verdict.
+type NodeReportStatus struct {
+	// Phase is the current report lifecycle phase.
+	Phase NodeReportPhase `json:"phase,omitempty"`
+
+	// Message explains the current phase or verdict.
+	Message string `json:"message,omitempty"`
+
+	// DistinctTasks is the number of distinct tasks that reported this node within
+	// the aggregation window.
+	DistinctTasks int32 `json:"distinctTasks,omitempty"`
+
+	// DiagnosticJob is the namespace/name of the batch Job verifying the node.
+	DiagnosticJob string `json:"diagnosticJob,omitempty"`
+
+	// Metric holds the benchmark metric parsed from the diagnostic Job.
+	Metric *DiagnosticMetric `json:"metric,omitempty"`
+
+	// CompletedAt records when the report reached a terminal phase.
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+
+	// ObservedGeneration is the last spec generation reconciled.
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Conditions are standard Kubernetes conditions.
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Cluster,shortName=nr
+// +kubebuilder:printcolumn:name="Node",type=string,JSONPath=`.spec.nodeName`
+// +kubebuilder:printcolumn:name="Severity",type=string,JSONPath=`.spec.severity`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.spec.reason`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+
+// NodeReport represents a suspected or confirmed node health incident managed
+// by the standalone nodehealth controller.
+type NodeReport struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   NodeReportSpec   `json:"spec,omitempty"`
+	Status NodeReportStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// NodeReportList contains a list of NodeReport.
+type NodeReportList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []NodeReport `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(func(scheme *runtime.Scheme) error {
+		scheme.AddKnownTypes(SchemeGroupVersion, &NodeReport{}, &NodeReportList{})
+		return nil
+	})
+}
