@@ -18,6 +18,7 @@ package nodehealth
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
@@ -49,6 +51,7 @@ const (
 	testDiagImage           = "busybox:1.36"
 	testNCCLReason          = "NCCLTimeout"
 	testSlowReason          = "SlowNode"
+	testJobNameLabel        = "job-name"
 )
 
 func testScheme(t *testing.T) *runtime.Scheme {
@@ -273,7 +276,7 @@ func TestNodeReportAggregationUsesIndexAndNodeAffinity(t *testing.T) {
 	diagPod := &corev1.Pod{
 		Name:      "diag-rep-2-pod",
 		Namespace: defaultDiagNamespace,
-		Labels:    map[string]string{ManagedByLabel: ManagedByValue, "job-name": jobs.Items[0].Name},
+		Labels:    map[string]string{ManagedByLabel: ManagedByValue, testJobNameLabel: jobs.Items[0].Name},
 	}
 	if err := c.Create(context.Background(), diagPod); err != nil {
 		t.Fatal(err)
@@ -452,7 +455,7 @@ func TestNodeReportBelowThresholdEscalates(t *testing.T) {
 	pod3 := &corev1.Pod{
 		Name:      "diag-rep-3-pod",
 		Namespace: defaultDiagNamespace,
-		Labels:    map[string]string{ManagedByLabel: ManagedByValue, "job-name": "diag-" + testRep3},
+		Labels:    map[string]string{ManagedByLabel: ManagedByValue, testJobNameLabel: "diag-" + testRep3},
 	}
 	if err := c.Create(context.Background(), pod3); err != nil {
 		t.Fatal(err)
@@ -504,5 +507,128 @@ func TestCollectorEmitsQuarantinedAndReportGauges(t *testing.T) {
 	}
 	if len(mfs) != 2 {
 		t.Fatalf("expected 2 metric families, got %d", len(mfs))
+	}
+}
+
+func TestDeletingReportKeepsFinalizerOnTransientNodeGetError(t *testing.T) {
+	s := testScheme(t)
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	n1 := makeNode(testNode1)
+	EnsureTaint(n1, DefaultSuspectedTaintKey, TaintValueTrue)
+	delTime := metav1.NewTime(now)
+	rep := &nhv1alpha1.NodeReport{
+		Name:              testRep1,
+		Finalizers:        []string{ReportFinalizer},
+		DeletionTimestamp: &delTime,
+		Spec:              nhv1alpha1.NodeReportSpec{NodeName: testNode1, Severity: nhv1alpha1.SeveritySuspected, Reason: testSlowReason},
+		Status:            nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseDiagnosing},
+	}
+	failNodeGet := true
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+		WithObjects(n1, rep).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, isNode := obj.(*corev1.Node); isNode && failNodeGet {
+					return errors.New("transient apiserver timeout")
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	r := &NodeReportReconciler{Client: c, Scheme: s, Now: func() time.Time { return now }}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err == nil {
+		t.Fatal("expected transient node Get error to be returned so finalizer is retained")
+	}
+	var gotRep nhv1alpha1.NodeReport
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testRep1}, &gotRep); err != nil {
+		t.Fatal(err)
+	}
+	if !controllerutil.ContainsFinalizer(&gotRep, ReportFinalizer) {
+		t.Fatal("expected finalizer retained after transient node Get error")
+	}
+
+	failNodeGet = false
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
+		t.Fatalf("expected retry to succeed after transient error cleared: %v", err)
+	}
+	var gotNode corev1.Node
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testNode1}, &gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if HasTaint(&gotNode, DefaultSuspectedTaintKey) {
+		t.Fatalf("expected suspected taint removed on retry, taints=%+v", gotNode.Spec.Taints)
+	}
+}
+
+func TestDiagnosticLogReadErrorRetriesInsteadOfQuarantining(t *testing.T) {
+	s := testScheme(t)
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	n1 := makeNode(testNode1)
+	EnsureTaint(n1, DefaultSuspectedTaintKey, TaintValueTrue)
+	jobName := DiagnosticJobName(testRep1)
+	job := &batchv1.Job{
+		Name:        jobName,
+		Namespace:   defaultDiagNamespace,
+		Labels:      map[string]string{ManagedByLabel: ManagedByValue, NodeLabel: testNode1},
+		Annotations: map[string]string{NodeNameAnnotation: testNode1},
+		Status:      batchv1.JobStatus{Succeeded: 1},
+	}
+	pod := &corev1.Pod{
+		Name:      "diag-rep-1-pod",
+		Namespace: defaultDiagNamespace,
+		Labels:    map[string]string{ManagedByLabel: ManagedByValue, testJobNameLabel: jobName},
+	}
+	rep := &nhv1alpha1.NodeReport{
+		Name:              testRep1,
+		CreationTimestamp: metav1.NewTime(now),
+		Finalizers:        []string{ReportFinalizer},
+		Spec:              nhv1alpha1.NodeReportSpec{NodeName: testNode1, Severity: nhv1alpha1.SeverityConfirmed, Reason: testSlowReason},
+		Status:            nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseDiagnosing, DiagnosticJob: defaultDiagNamespace + "/" + jobName},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+		WithObjects(n1, job, pod, rep).
+		Build()
+
+	failLogs := true
+	r := &NodeReportReconciler{
+		Client:              c,
+		Scheme:              s,
+		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		DiagnosticNamespace: defaultDiagNamespace,
+		DiagnosticImage:     testDiagImage,
+		MinMetricValue:      150,
+		LogReader: func(_ context.Context, _, _, _ string) (string, error) {
+			if failLogs {
+				return "", errors.New("kubelet log stream timeout")
+			}
+			return `# Avg bus bandwidth : 190.0`, nil
+		},
+		Now: func() time.Time { return now },
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err == nil {
+		t.Fatal("expected transient LogReader error to trigger retry instead of quarantining node")
+	}
+	var gotNode corev1.Node
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testNode1}, &gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if HasTaint(&gotNode, DefaultUnhealthyTaintKey) {
+		t.Fatalf("healthy node must not be permanently quarantined on transient log error: %+v", gotNode.Spec.Taints)
+	}
+
+	failLogs = false
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
+		t.Fatalf("expected retry to clear node after log read succeeds: %v", err)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testNode1}, &gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if HasTaint(&gotNode, DefaultSuspectedTaintKey) || HasTaint(&gotNode, DefaultUnhealthyTaintKey) {
+		t.Fatalf("expected node cleared on retry, taints=%+v", gotNode.Spec.Taints)
 	}
 }

@@ -327,6 +327,8 @@ func (r *NodeReportReconciler) handleDeletion(ctx context.Context, report *nhv1a
 						return patchErr
 					}
 				}
+			} else if !apierrors.IsNotFound(err) {
+				return err
 			}
 			if report.Status.DiagnosticJob != "" {
 				if ns, name, ok := strings.Cut(report.Status.DiagnosticJob, "/"); ok {
@@ -561,13 +563,18 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	diagNS, jobName string,
 	now time.Time,
 ) (ctrl.Result, error) {
-	passed, metric, evalMsg := r.evaluateDiagnosticOutput(ctx, diagNS, jobName)
+	passed, metric, evalMsg, evalErr := r.evaluateDiagnosticOutput(ctx, diagNS, jobName)
+	if evalErr != nil {
+		return ctrl.Result{}, evalErr
+	}
 	report.Status.Metric = metric
 
 	// Re-check node in case Layer 1 applied a permanent unhealthy taint mid-diagnosis.
 	var freshNode corev1.Node
 	if err := r.Get(ctx, types.NamespacedName{Name: node.Name}, &freshNode); err == nil {
 		node = &freshNode
+	} else if !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
 	}
 
 	if passed && !HasTaint(node, r.unhealthyKey()) {
@@ -797,16 +804,25 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 	}
 }
 
-func (r *NodeReportReconciler) evaluateDiagnosticOutput(ctx context.Context, namespace, jobName string) (bool, *nhv1alpha1.DiagnosticMetric, string) {
+func (r *NodeReportReconciler) evaluateDiagnosticOutput(ctx context.Context, namespace, jobName string) (bool, *nhv1alpha1.DiagnosticMetric, string, error) {
 	var parsed *nhv1alpha1.DiagnosticMetric
 	if r.LogReader != nil {
 		var pods corev1.PodList
 		if err := r.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{
 			ManagedByLabel: ManagedByValue,
 			"job-name":     jobName,
-		}); err == nil && len(pods.Items) > 0 {
+		}); err != nil {
+			if r.MinMetricValue > 0 {
+				return false, nil, "", err
+			}
+		} else if len(pods.Items) > 0 {
 			podName := selectDiagnosticPod(pods.Items)
-			if raw, logErr := r.LogReader(ctx, namespace, podName, diagnosticContainerName); logErr == nil && raw != "" {
+			raw, logErr := r.LogReader(ctx, namespace, podName, diagnosticContainerName)
+			if logErr != nil {
+				if r.MinMetricValue > 0 && !apierrors.IsNotFound(logErr) {
+					return false, nil, "", logErr
+				}
+			} else if raw != "" {
 				if m, ok := ParseDiagnosticMetric(raw); ok {
 					parsed = m
 				}
@@ -814,18 +830,18 @@ func (r *NodeReportReconciler) evaluateDiagnosticOutput(ctx context.Context, nam
 		}
 	}
 	if r.MinMetricValue <= 0 {
-		return true, parsed, "Diagnostic job passed; suspected taint cleared"
+		return true, parsed, "Diagnostic job passed; suspected taint cleared", nil
 	}
 	if parsed == nil {
-		return false, nil, fmt.Sprintf("Diagnostic job produced no parseable metric (required >= %.2f)", r.MinMetricValue)
+		return false, nil, fmt.Sprintf("Diagnostic job produced no parseable metric (required >= %.2f)", r.MinMetricValue), nil
 	}
 	val, ok := ParseFloat(parsed.Value)
 	if !ok || val < r.MinMetricValue {
 		return false, parsed, fmt.Sprintf("Diagnostic metric %s=%s %s below threshold %.2f; node quarantined",
-			parsed.Name, parsed.Value, parsed.Unit, r.MinMetricValue)
+			parsed.Name, parsed.Value, parsed.Unit, r.MinMetricValue), nil
 	}
 	return true, parsed, fmt.Sprintf("Diagnostic metric %s=%s %s met threshold %.2f; suspected taint cleared",
-		parsed.Name, parsed.Value, parsed.Unit, r.MinMetricValue)
+		parsed.Name, parsed.Value, parsed.Unit, r.MinMetricValue), nil
 }
 
 func selectDiagnosticPod(pods []corev1.Pod) string {
