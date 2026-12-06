@@ -71,6 +71,7 @@ func main() {
 		maxUnhealthyPercent      int
 		maxUnhealthyMin          int
 		autoClearHealthy         bool
+		allowControlPlane        bool
 		minDistinctTasks         int
 		aggregationWindow        time.Duration
 		diagnosticNamespace      string
@@ -80,6 +81,9 @@ func main() {
 		diagnosticTimeoutSeconds int64
 		extraTolerationKeys      string
 		minMetricValue           float64
+		maxConcurrentReconciles  int
+		kubeAPIQPS               float64
+		kubeAPIBurst             int
 	)
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
@@ -98,11 +102,13 @@ func main() {
 	flag.StringVar(&poolSelectorStr, "pool-selector", "",
 		"Optional label selector restricting the node pool (e.g. 'node-role.kubernetes.io/gpu=true').")
 	flag.IntVar(&maxUnhealthyPercent, "max-unhealthy-percent", 5,
-		"Maximum percentage of pool nodes that may be automatically quarantined at once.")
+		"Maximum percentage of pool nodes that may be automatically quarantined at once (1-100).")
 	flag.IntVar(&maxUnhealthyMin, "max-unhealthy-min", 1,
 		"Minimum number of quarantined nodes allowed even in small pools.")
 	flag.BoolVar(&autoClearHealthy, "auto-clear-healthy", false,
 		"Automatically remove unhealthy-taint-key when deterministic unhealthy conditions clear.")
+	flag.BoolVar(&allowControlPlane, "allow-control-plane", false,
+		"Allow quarantining control-plane/master nodes (disabled by default for cluster safety).")
 	flag.IntVar(&minDistinctTasks, "min-distinct-tasks", 2,
 		"Distinct task reports required within aggregation-window before quarantining a suspected node.")
 	flag.DurationVar(&aggregationWindow, "aggregation-window", 30*time.Minute,
@@ -121,12 +127,31 @@ func main() {
 		"Comma-separated extra taint keys tolerated by diagnostic Jobs.")
 	flag.Float64Var(&minMetricValue, "min-metric-value", 0,
 		"Minimum benchmark metric required to clear a suspected node (0 skips threshold check).")
+	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 4,
+		"Maximum concurrent reconciles per controller.")
+	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50,
+		"Client-side QPS limit for requests to the Kubernetes API server.")
+	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 100,
+		"Client-side burst limit for requests to the Kubernetes API server.")
 
 	opts := zap.Options{Development: false}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	if maxUnhealthyPercent < 0 || maxUnhealthyPercent > 100 {
+		setupLog.Error(nil, "Invalid flag: max-unhealthy-percent must be between 0 and 100", "value", maxUnhealthyPercent)
+		os.Exit(1)
+	}
+	if maxUnhealthyMin < 0 {
+		setupLog.Error(nil, "Invalid flag: max-unhealthy-min must be >= 0", "value", maxUnhealthyMin)
+		os.Exit(1)
+	}
+	if kubeAPIQPS <= 0 || kubeAPIBurst <= 0 {
+		setupLog.Error(nil, "Invalid flag: kube-api-qps and kube-api-burst must be > 0")
+		os.Exit(1)
+	}
 
 	condRules, err := nodehealth.ParseConditionRules(splitList(unhealthyConditions))
 	if err != nil {
@@ -158,10 +183,14 @@ func main() {
 		metricsOpts.FilterProvider = filters.WithAuthenticationAndAuthorization
 	}
 
+	restCfg := ctrl.GetConfigOrDie()
+	restCfg.QPS = float32(kubeAPIQPS)
+	restCfg.Burst = kubeAPIBurst
+
 	diagSelector := labels.SelectorFromSet(labels.Set{
 		nodehealth.ManagedByLabel: nodehealth.ManagedByValue,
 	})
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                        scheme,
 		Metrics:                       metricsOpts,
 		HealthProbeBindAddress:        probeAddr,
@@ -169,11 +198,15 @@ func main() {
 		LeaderElectionID:              "nodehealth.scclabs.dev",
 		LeaderElectionReleaseOnCancel: true,
 		Cache: cache.Options{
-			DefaultTransform: cache.TransformStripManagedFields(),
+			DefaultTransform: nodehealth.TransformStripHeavyMetadata,
 			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Node{}: {
+					Transform: nodehealth.TransformNodeForCache,
+				},
 				&corev1.Pod{}: {
 					Namespaces: map[string]cache.Config{diagnosticNamespace: {}},
 					Label:      diagSelector,
+					Transform:  nodehealth.TransformPodForCache,
 				},
 				&batchv1.Job{}: {
 					Namespaces: map[string]cache.Config{diagnosticNamespace: {}},
@@ -187,7 +220,24 @@ func main() {
 		os.Exit(1)
 	}
 
-	metrics.Register(mgr.GetCache(), unhealthyTaintKey, suspectedTaintKey)
+	poolTracker := nodehealth.NewPoolTracker(poolSel, unhealthyTaintKey, suspectedTaintKey)
+	reportTracker := nodehealth.NewReportTracker()
+	if nodeInformer, err := mgr.GetCache().GetInformer(context.Background(), &corev1.Node{}); err != nil {
+		setupLog.Error(err, "Failed to register Node informer handler")
+		os.Exit(1)
+	} else if _, err := nodeInformer.AddEventHandler(poolTracker); err != nil {
+		setupLog.Error(err, "Failed to attach PoolTracker to Node informer")
+		os.Exit(1)
+	}
+	if repInformer, err := mgr.GetCache().GetInformer(context.Background(), &nhv1alpha1.NodeReport{}); err != nil {
+		setupLog.Error(err, "Failed to register NodeReport informer handler")
+		os.Exit(1)
+	} else if _, err := repInformer.AddEventHandler(reportTracker); err != nil {
+		setupLog.Error(err, "Failed to attach ReportTracker to NodeReport informer")
+		os.Exit(1)
+	}
+
+	metrics.Register(mgr.GetCache(), poolTracker, reportTracker, unhealthyTaintKey, suspectedTaintKey)
 
 	kubeClient, err := kubernetes.NewForConfig(mgr.GetConfig())
 	if err != nil {
@@ -212,15 +262,18 @@ func main() {
 		PoolSelector:        poolSel,
 		UnhealthyTaintKey:   unhealthyTaintKey,
 		SuspectedTaintKey:   suspectedTaintKey,
+		Tracker:             poolTracker,
 	}
 
 	if err := (&nodehealth.NodeConditionReconciler{
-		Client:              mgr.GetClient(),
-		UnhealthyConditions: condRules,
-		UnhealthyTaintKey:   unhealthyTaintKey,
-		PoolSelector:        poolSel,
-		Budget:              budget,
-		AutoClearHealthy:    autoClearHealthy,
+		Client:                  mgr.GetClient(),
+		UnhealthyConditions:     condRules,
+		UnhealthyTaintKey:       unhealthyTaintKey,
+		PoolSelector:            poolSel,
+		Budget:                  budget,
+		AutoClearHealthy:        autoClearHealthy,
+		AllowControlPlane:       allowControlPlane,
+		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-conditions")
 		os.Exit(1)
@@ -238,6 +291,8 @@ func main() {
 		AggregationWindow:        aggregationWindow,
 		UnhealthyTaintKey:        unhealthyTaintKey,
 		SuspectedTaintKey:        suspectedTaintKey,
+		PoolSelector:             poolSel,
+		AllowControlPlane:        allowControlPlane,
 		Budget:                   budget,
 		DiagnosticNamespace:      diagnosticNamespace,
 		DiagnosticImage:          diagnosticImage,
@@ -246,6 +301,7 @@ func main() {
 		DiagnosticTimeoutSeconds: diagnosticTimeoutSeconds,
 		ExtraTolerationKeys:      splitList(extraTolerationKeys),
 		MinMetricValue:           minMetricValue,
+		MaxConcurrentReconciles:  maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-reports")
 		os.Exit(1)

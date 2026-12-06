@@ -1,0 +1,97 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package nodehealth
+
+import (
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+const lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+
+// TransformStripHeavyMetadata strips managedFields and last-applied-configuration
+// annotations from any cached Kubernetes object to reduce informer memory usage.
+func TransformStripHeavyMetadata(obj any) (any, error) {
+	if accessor, ok := obj.(metav1.Object); ok {
+		accessor.SetManagedFields(nil)
+		if ann := accessor.GetAnnotations(); len(ann) > 0 {
+			delete(ann, lastAppliedAnnotation)
+			if len(ann) == 0 {
+				accessor.SetAnnotations(nil)
+			}
+		}
+	}
+	return obj, nil
+}
+
+// TransformNodeForCache strips unused heavy Node fields (images, volumes,
+// addresses, nodeInfo, condition messages/timestamps, and metadata bloat) while
+// preserving fields required for reconciliation (Name, Labels, DeletionTimestamp,
+// Spec.Taints, Spec.Unschedulable, and Condition Type/Status pairs).
+func TransformNodeForCache(obj any) (any, error) {
+	if _, err := TransformStripHeavyMetadata(obj); err != nil {
+		return obj, err
+	}
+	node, ok := obj.(*corev1.Node)
+	if !ok {
+		return obj, nil
+	}
+	node.Spec.PodCIDR = ""
+	node.Spec.PodCIDRs = nil
+	node.Spec.ProviderID = ""
+
+	if len(node.Status.Conditions) > 0 {
+		compact := make([]corev1.NodeCondition, len(node.Status.Conditions))
+		for i, c := range node.Status.Conditions {
+			compact[i] = corev1.NodeCondition{
+				Type:   c.Type,
+				Status: c.Status,
+			}
+		}
+		node.Status.Conditions = compact
+	}
+	node.Status.Images = nil
+	node.Status.VolumesAttached = nil
+	node.Status.VolumesInUse = nil
+	node.Status.Addresses = nil
+	node.Status.Capacity = nil
+	node.Status.Allocatable = nil
+	node.Status.NodeInfo = corev1.NodeSystemInfo{}
+	node.Status.DaemonEndpoints = corev1.NodeDaemonEndpoints{}
+	node.Status.RuntimeHandlers = nil
+	node.Status.Features = nil
+	node.Status.DeclaredFeatures = nil
+	return node, nil
+}
+
+// TransformPodForCache strips heavy Pod fields (container specs, env, volumes,
+// conditions, and container statuses) while preserving ObjectMeta and Status.Phase
+// needed to select diagnostic pods for log reading.
+func TransformPodForCache(obj any) (any, error) {
+	if _, err := TransformStripHeavyMetadata(obj); err != nil {
+		return obj, err
+	}
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		return obj, nil
+	}
+	nodeName := pod.Spec.NodeName
+	pod.Spec = corev1.PodSpec{NodeName: nodeName}
+	phase := pod.Status.Phase
+	pod.Status = corev1.PodStatus{Phase: phase}
+	return pod, nil
+}

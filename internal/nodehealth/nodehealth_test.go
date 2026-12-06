@@ -39,15 +39,16 @@ import (
 )
 
 const (
-	testNode1      = "gn-1"
-	testNode2      = "gn-2"
-	testXidCond    = "GPUXidError"
-	testRep1       = "rep-1"
-	testRep2       = "rep-2"
-	testRep3       = "rep-3"
-	testDiagImage  = "busybox:1.36"
-	testNCCLReason = "NCCLTimeout"
-	testSlowReason = "SlowNode"
+	testNode1               = "gn-1"
+	testNode2               = "gn-2"
+	testXidCond             = "GPUXidError"
+	testGPUHealthyFalseCond = "GPUHealthy=False"
+	testRep1                = "rep-1"
+	testRep2                = "rep-2"
+	testRep3                = "rep-3"
+	testDiagImage           = "busybox:1.36"
+	testNCCLReason          = "NCCLTimeout"
+	testSlowReason          = "SlowNode"
 )
 
 func testScheme(t *testing.T) *runtime.Scheme {
@@ -71,7 +72,7 @@ func makeNode(name string, conds ...corev1.NodeCondition) *corev1.Node {
 }
 
 func TestParseConditionRulesStrict(t *testing.T) {
-	rules, err := ParseConditionRules([]string{testXidCond, "GPUHealthy=False", "RDMADown=True"})
+	rules, err := ParseConditionRules([]string{testXidCond, testGPUHealthyFalseCond, "RDMADown=True"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

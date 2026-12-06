@@ -53,7 +53,45 @@ const (
 
 	// TaintValueTrue is the default value written to quarantine taints.
 	TaintValueTrue = "true"
+
+	controlPlaneRoleLabel = "node-role.kubernetes.io/control-plane"
+	legacyMasterRoleLabel = "node-role.kubernetes.io/master"
 )
+
+// ResolveTaintKey returns key when non-empty, otherwise fallback.
+func ResolveTaintKey(key, fallback string) string {
+	if key != "" {
+		return key
+	}
+	return fallback
+}
+
+// IsControlPlaneNode reports whether node carries a Kubernetes control-plane or master role label.
+func IsControlPlaneNode(node *corev1.Node) bool {
+	if node == nil || len(node.Labels) == 0 {
+		return false
+	}
+	if _, ok := node.Labels[controlPlaneRoleLabel]; ok {
+		return true
+	}
+	_, ok := node.Labels[legacyMasterRoleLabel]
+	return ok
+}
+
+// BudgetLimit computes the maximum number of nodes allowed to be quarantined for a pool of size total.
+func BudgetLimit(total, maxPercent, minAllowed int) (allowed, pct int) {
+	pct = maxPercent
+	if pct <= 0 {
+		pct = 5
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	floor := max(minAllowed, 0)
+	// Ceiling division ensures a non-zero percentage always permits at least 1
+	// node in a non-empty pool even when MinAllowed is 0.
+	return max((total*pct+99)/100, floor), pct
+}
 
 // ConditionRule matches a deterministic NodeCondition marking a node unhealthy.
 // Format: "ConditionType" (unhealthy when True) or "ConditionType=True|False|Unknown".
@@ -124,20 +162,17 @@ type QuarantineBudget struct {
 	// UnhealthyTaintKey and SuspectedTaintKey count toward the quarantined total.
 	UnhealthyTaintKey string
 	SuspectedTaintKey string
+	// Tracker optionally backs O(1) budget checks and optimistic reservations
+	// across concurrent reconcilers without scanning all cluster Nodes.
+	Tracker *PoolTracker
 }
 
 func (b QuarantineBudget) unhealthyKey() string {
-	if b.UnhealthyTaintKey != "" {
-		return b.UnhealthyTaintKey
-	}
-	return DefaultUnhealthyTaintKey
+	return ResolveTaintKey(b.UnhealthyTaintKey, DefaultUnhealthyTaintKey)
 }
 
 func (b QuarantineBudget) suspectedKey() string {
-	if b.SuspectedTaintKey != "" {
-		return b.SuspectedTaintKey
-	}
-	return DefaultSuspectedTaintKey
+	return ResolveTaintKey(b.SuspectedTaintKey, DefaultSuspectedTaintKey)
 }
 
 // IsQuarantined reports whether the node already holds either quarantine taint.
@@ -145,12 +180,29 @@ func (b QuarantineBudget) IsQuarantined(n *corev1.Node) bool {
 	return HasTaint(n, b.unhealthyKey()) || HasTaint(n, b.suspectedKey())
 }
 
+// ReleaseReservation releases an optimistic budget reservation when a node patch fails.
+func (b QuarantineBudget) ReleaseReservation(nodeName string) {
+	if b.Tracker != nil {
+		b.Tracker.ReleaseReservation(nodeName)
+	}
+}
+
 // CanQuarantine checks whether quarantining targetNode stays within budget.
 // Already-quarantined nodes always pass (escalating suspected -> unhealthy does not
 // consume an additional slot).
 func (b QuarantineBudget) CanQuarantine(ctx context.Context, c client.Reader, targetNode *corev1.Node) (bool, string, error) {
+	if targetNode == nil {
+		return false, "target node is nil", nil
+	}
 	if b.IsQuarantined(targetNode) {
 		return true, "", nil
+	}
+	if b.PoolSelector != nil && !b.PoolSelector.Matches(labels.Set(targetNode.Labels)) {
+		return false, fmt.Sprintf("node %s does not match pool selector", targetNode.Name), nil
+	}
+	if b.Tracker != nil {
+		ok, reason := b.Tracker.Reserve(targetNode, b.MaxUnhealthyPercent, b.MinAllowed)
+		return ok, reason, nil
 	}
 	var list corev1.NodeList
 	var opts []client.ListOption
@@ -162,6 +214,9 @@ func (b QuarantineBudget) CanQuarantine(ctx context.Context, c client.Reader, ta
 	}
 	total := len(list.Items)
 	if total == 0 {
+		if b.PoolSelector != nil {
+			return false, "no nodes match pool selector", nil
+		}
 		return true, "", nil
 	}
 	quarantined := 0
@@ -170,13 +225,7 @@ func (b QuarantineBudget) CanQuarantine(ctx context.Context, c client.Reader, ta
 			quarantined++
 		}
 	}
-	pct := b.MaxUnhealthyPercent
-	if pct <= 0 {
-		pct = 5
-	}
-	// Ceiling division ensures a non-zero percentage always permits at least 1
-	// node in a non-empty pool even when MinAllowed is 0.
-	allowed := max((total*pct+99)/100, b.MinAllowed)
+	allowed, pct := BudgetLimit(total, b.MaxUnhealthyPercent, b.MinAllowed)
 	if quarantined >= allowed {
 		return false, fmt.Sprintf("quarantine budget reached: %d/%d pool nodes already quarantined (limit %d, %d%%)",
 			quarantined, total, allowed, pct), nil

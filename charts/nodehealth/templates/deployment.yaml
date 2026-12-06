@@ -47,6 +47,7 @@ spec:
             - --max-unhealthy-percent={{ .Values.controller.maxUnhealthyPercent }}
             - --max-unhealthy-min={{ .Values.controller.maxUnhealthyMin }}
             - --auto-clear-healthy={{ .Values.controller.autoClearHealthy }}
+            - --allow-control-plane={{ default false .Values.controller.allowControlPlane }}
             - --min-distinct-tasks={{ .Values.controller.minDistinctTasks }}
             - --aggregation-window={{ .Values.controller.aggregationWindow }}
             - --diagnostic-namespace={{ .Release.Namespace }}
@@ -60,6 +61,9 @@ spec:
             - --diagnostic-timeout-seconds={{ .Values.controller.diagnosticTimeoutSeconds }}
             - --extra-toleration-keys={{ .Values.controller.extraTolerationKeys }}
             - --min-metric-value={{ .Values.controller.minMetricValue }}
+            - --max-concurrent-reconciles={{ default 4 .Values.controller.maxConcurrentReconciles }}
+            - --kube-api-qps={{ default 50 .Values.controller.kubeAPIQPS }}
+            - --kube-api-burst={{ default 100 .Values.controller.kubeAPIBurst }}
           ports:
             - name: health
               containerPort: 8081
