@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -92,10 +93,10 @@ func ExtractNodeReportNodeName(rawObj client.Object) []string {
 	return []string{rep.Spec.NodeName}
 }
 
-// NodeReportReconciler (Layer 2 + Layer 3 / P2) aggregates suspected node
+// NodeReportReconciler (Layer 2 + Layer 3 / L2/L3) aggregates suspected node
 // reports, enforces the blast-radius budget, runs a single NodeAffinity-pinned
-// diagnostic Job per node bypassing Kueue, and either clears the node or
-// escalates to permanent quarantine.
+// diagnostic Job per node, and either clears the node or escalates to
+// permanent quarantine.
 type NodeReportReconciler struct {
 	client.Client
 	Scheme    *runtime.Scheme
@@ -114,17 +115,18 @@ type NodeReportReconciler struct {
 	Budget            QuarantineBudget
 
 	// Diagnostic Job template settings.
-	DiagnosticNamespace        string
-	DiagnosticImage            string
-	DiagnosticCommand          []string
-	DiagnosticGPUCount         int32
-	DiagnosticShmSize          string
-	DiagnosticExtraResources   corev1.ResourceList
-	DiagnosticAllowIPCLock     bool
-	DiagnosticHostNetwork      bool
-	DiagnosticImagePullSecrets []string
-	DiagnosticTimeoutSeconds   int64
-	ExtraTolerationKeys        []string
+	DiagnosticNamespace           string
+	DiagnosticImage               string
+	DiagnosticCommand             []string
+	DiagnosticGPUCount            int32
+	DiagnosticAcceleratorResource string
+	DiagnosticShmSize             string
+	DiagnosticExtraResources      corev1.ResourceList
+	DiagnosticAllowIPCLock        bool
+	DiagnosticHostNetwork         bool
+	DiagnosticImagePullSecrets    []string
+	DiagnosticTimeoutSeconds      int64
+	ExtraTolerationKeys           []string
 
 	// MinMetricValue asserts that the parsed benchmark metric meets this threshold
 	// when > 0. Zero skips threshold checking and treats Job exit 0 as Pass.
@@ -162,6 +164,14 @@ type NodeReportReconciler struct {
 
 	// Now is overridable for tests.
 	Now func() time.Time
+
+	// nodeDiagLocks serializes per-node diagnostic Job lookup and creation
+	// across concurrent workers to prevent duplicate Jobs on the same node.
+	nodeDiagLocks sync.Map
+
+	// activeNodeJobs tracks the in-flight diagnostic Job ("ns/name") per node
+	// so concurrent reconcilers immediately reuse it even before informer sync.
+	activeNodeJobs sync.Map
 }
 
 // Reconcile drives one NodeReport through aggregation, quarantine, diagnostic Job, and verdict.
@@ -280,7 +290,7 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 	if taintAdded {
-		metrics.QuarantineActionsTotal.WithLabelValues("L2", "taint_suspected", report.Spec.Reason, "false").Inc()
+		metrics.RecordQuarantineAction("L2", "taint_suspected", report.Spec.Reason, false)
 	}
 
 	// Step 6: Deduplicated per-node diagnostic Job and verdict.
@@ -387,7 +397,7 @@ func (r *NodeReportReconciler) checkBudgetAndDryRun(
 
 	if r.DryRun {
 		eff.Budget.ReleaseReservation(node.Name)
-		metrics.QuarantineActionsTotal.WithLabelValues("L2", "taint_suspected", report.Spec.Reason, "true").Inc()
+		metrics.RecordQuarantineAction("L2", "taint_suspected", report.Spec.Reason, true)
 		msg := fmt.Sprintf("Dry-run: would quarantine node %s (reason=%s)", node.Name, report.Spec.Reason)
 		report.Status.Phase = nhv1alpha1.ReportPhasePending
 		report.Status.Message = msg
@@ -413,7 +423,7 @@ func (r *NodeReportReconciler) reconcileConfirmedImmediate(
 		eff.Budget.ReleaseReservation(node.Name)
 		return ctrl.Result{}, err
 	}
-	metrics.QuarantineActionsTotal.WithLabelValues("L2", "escalate_unhealthy", report.Spec.Reason, "false").Inc()
+	metrics.RecordQuarantineAction("L2", "escalate_unhealthy", report.Spec.Reason, false)
 	msg := fmt.Sprintf("Confirmed fault (%s); applied %s taint", report.Spec.Reason, r.unhealthyKey())
 	r.notify(notify.EventPayload{
 		Event:     notify.EventNodeQuarantined,
@@ -570,6 +580,7 @@ func (r *NodeReportReconciler) handleDeletion(ctx context.Context, report *nhv1a
 					_ = r.Delete(ctx, &batchv1.Job{
 						Name: name, Namespace: ns,
 					}, &client.DeleteOptions{PropagationPolicy: &prop})
+					r.clearActiveNodeJob(report.Spec.NodeName, report.Status.DiagnosticJob)
 				}
 			}
 		}
@@ -619,6 +630,21 @@ func (r *NodeReportReconciler) ensureSuspectedTaint(ctx context.Context, node *c
 	return taintAdded, nil
 }
 
+func (r *NodeReportReconciler) lockNodeDiag(nodeName string) func() {
+	v, _ := r.nodeDiagLocks.LoadOrStore(nodeName, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (r *NodeReportReconciler) clearActiveNodeJob(nodeName, jobRef string) {
+	if jobRef != "" {
+		r.activeNodeJobs.CompareAndDelete(nodeName, jobRef)
+		return
+	}
+	r.activeNodeJobs.Delete(nodeName)
+}
+
 func (r *NodeReportReconciler) reconcileDiagnosticJob(
 	ctx context.Context,
 	report *nhv1alpha1.NodeReport,
@@ -629,33 +655,33 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 	now time.Time,
 ) (ctrl.Result, error) {
 	diagNS := r.diagnosticNamespace()
+	unlock := r.lockNodeDiag(node.Name)
 	job, err := r.findOrAttachDiagnosticJob(ctx, report, node.Name, diagNS)
+	if err == nil && job == nil {
+		job, err = r.createDiagnosticJob(ctx, report, diagNS, prof)
+	}
+	unlock()
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if job == nil {
-		job, err = r.createDiagnosticJob(ctx, report, diagNS, prof)
-		if err != nil {
+		jobName := DiagnosticJobName(report.Name)
+		if report.Status.DiagnosticJob != "" {
+			_, jobName, _ = strings.Cut(report.Status.DiagnosticJob, "/")
+		}
+		report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
+		report.Status.DiagnosticJob = diagNS + "/" + jobName
+		report.Status.Message = fmt.Sprintf("Diagnostic job %s/%s running on node %s", diagNS, jobName, node.Name)
+		r.setReadyCondition(report, metav1.ConditionFalse, "Diagnosing", report.Status.Message)
+		r.event(report, corev1.EventTypeNormal, "DiagnosticStarted", report.Status.Message)
+		if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
 			return ctrl.Result{}, err
 		}
-		if job == nil {
-			jobName := DiagnosticJobName(report.Name)
-			if report.Status.DiagnosticJob != "" {
-				_, jobName, _ = strings.Cut(report.Status.DiagnosticJob, "/")
-			}
-			report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
-			report.Status.DiagnosticJob = diagNS + "/" + jobName
-			report.Status.Message = fmt.Sprintf("Diagnostic job %s/%s running on node %s", diagNS, jobName, node.Name)
-			r.setReadyCondition(report, metav1.ConditionFalse, "Diagnosing", report.Status.Message)
-			r.event(report, corev1.EventTypeNormal, "DiagnosticStarted", report.Status.Message)
-			if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{RequeueAfter: diagPollRequeue}, nil
-		}
+		return ctrl.Result{RequeueAfter: diagPollRequeue}, nil
 	}
 
-	report.Status.DiagnosticJob = job.Namespace + "/" + job.Name
+	jobRef := job.Namespace + "/" + job.Name
+	report.Status.DiagnosticJob = jobRef
 	succeeded, failed := jobOutcome(job)
 	if !succeeded && !failed {
 		report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
@@ -667,13 +693,15 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 		return ctrl.Result{RequeueAfter: diagPollRequeue}, nil
 	}
 
+	r.clearActiveNodeJob(node.Name, jobRef)
+
 	if failed {
 		isVerify := report.Spec.Action == nhv1alpha1.ActionVerify
 		if !isVerify {
 			if err := r.escalateNode(ctx, node, report.Spec.Reason, "L3/nodereport/"+report.Name, now); err != nil {
 				return ctrl.Result{}, err
 			}
-			metrics.QuarantineActionsTotal.WithLabelValues("L3", "escalate_unhealthy", report.Spec.Reason, "false").Inc()
+			metrics.RecordQuarantineAction("L3", "escalate_unhealthy", report.Spec.Reason, false)
 		}
 		metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
 		if !job.CreationTimestamp.IsZero() {
@@ -707,7 +735,9 @@ func (r *NodeReportReconciler) createDiagnosticJob(
 	jobName := DiagnosticJobName(report.Name)
 	desired := r.buildDiagnosticJob(report, diagNS, jobName, prof)
 	if err := r.Create(ctx, desired); err == nil {
-		report.Status.DiagnosticJob = diagNS + "/" + jobName
+		jobRef := diagNS + "/" + jobName
+		report.Status.DiagnosticJob = jobRef
+		r.activeNodeJobs.Store(report.Spec.NodeName, jobRef)
 		return nil, nil
 	} else if !apierrors.IsAlreadyExists(err) {
 		return nil, err
@@ -721,6 +751,7 @@ func (r *NodeReportReconciler) createDiagnosticJob(
 	uidMismatch := report.UID != "" && existing.Annotations[ReportUIDAnnotation] != "" &&
 		existing.Annotations[ReportUIDAnnotation] != string(report.UID)
 	if jobTargetsNode(&existing, report.Spec.NodeName) && (!succeeded && !failed) && !uidMismatch {
+		r.activeNodeJobs.Store(report.Spec.NodeName, existing.Namespace+"/"+existing.Name)
 		return &existing, nil
 	}
 
@@ -730,7 +761,9 @@ func (r *NodeReportReconciler) createDiagnosticJob(
 		if uidJobName != jobName {
 			uidDesired := r.buildDiagnosticJob(report, diagNS, uidJobName, prof)
 			if err := r.Create(ctx, uidDesired); err == nil {
-				report.Status.DiagnosticJob = diagNS + "/" + uidJobName
+				jobRef := diagNS + "/" + uidJobName
+				report.Status.DiagnosticJob = jobRef
+				r.activeNodeJobs.Store(report.Spec.NodeName, jobRef)
 				return nil, nil
 			} else if !apierrors.IsAlreadyExists(err) {
 				return nil, err
@@ -738,6 +771,9 @@ func (r *NodeReportReconciler) createDiagnosticJob(
 			var existingUID batchv1.Job
 			if err := r.Get(ctx, types.NamespacedName{Namespace: diagNS, Name: uidJobName}, &existingUID); err != nil {
 				return nil, err
+			}
+			if s, f := jobOutcome(&existingUID); !s && !f {
+				r.activeNodeJobs.Store(report.Spec.NodeName, existingUID.Namespace+"/"+existingUID.Name)
 			}
 			return &existingUID, nil
 		}
@@ -768,6 +804,24 @@ func (r *NodeReportReconciler) findOrAttachDiagnosticJob(
 		}
 	}
 
+	if v, ok := r.activeNodeJobs.Load(nodeName); ok {
+		if cachedRef, ok := v.(string); ok {
+			if ns, name, cutOK := strings.Cut(cachedRef, "/"); cutOK {
+				var cached batchv1.Job
+				err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &cached)
+				if err == nil {
+					succeeded, failed := jobOutcome(&cached)
+					if cached.DeletionTimestamp.IsZero() && jobTargetsNode(&cached, nodeName) && !succeeded && !failed {
+						return &cached, nil
+					}
+					r.clearActiveNodeJob(nodeName, cachedRef)
+				} else if !apierrors.IsNotFound(err) {
+					return nil, err
+				}
+			}
+		}
+	}
+
 	var jobs batchv1.JobList
 	if err := r.List(ctx, &jobs, client.InNamespace(diagNS), client.MatchingLabels{
 		ManagedByLabel: ManagedByValue,
@@ -782,6 +836,7 @@ func (r *NodeReportReconciler) findOrAttachDiagnosticJob(
 		}
 		succeeded, failed := jobOutcome(j)
 		if !succeeded && !failed {
+			r.activeNodeJobs.Store(nodeName, j.Namespace+"/"+j.Name)
 			return j, nil
 		}
 	}
@@ -819,7 +874,8 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	prof DiagnosticProfileConfig,
 	now time.Time,
 ) (ctrl.Result, error) {
-	passed, metric, allMetrics, evalMsg, evalErr := r.evaluateDiagnosticOutput(ctx, job.Namespace, job.Name, prof)
+	isVerify := report.Spec.Action == nhv1alpha1.ActionVerify
+	passed, metric, allMetrics, evalMsg, evalErr := r.evaluateDiagnosticOutput(ctx, job.Namespace, job.Name, prof, isVerify)
 	if evalErr != nil {
 		return ctrl.Result{}, evalErr
 	}
@@ -840,7 +896,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 		return ctrl.Result{}, err
 	}
 
-	if report.Spec.Action == nhv1alpha1.ActionVerify {
+	if isVerify {
 		if passed {
 			orig := node.DeepCopy()
 			removedUnhealthy := RemoveTaint(node, r.unhealthyKey())
@@ -851,7 +907,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 					return ctrl.Result{}, err
 				}
 			}
-			metrics.QuarantineActionsTotal.WithLabelValues("L3", "clear_taint", report.Spec.Reason, "false").Inc()
+			metrics.RecordQuarantineAction("L3", "clear_taint", report.Spec.Reason, false)
 			metrics.DiagnosticsTotal.WithLabelValues("cleared").Inc()
 			observeDuration("cleared")
 			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "VerifiedCleared", evalMsg, now, false)
@@ -880,7 +936,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 			return ctrl.Result{}, err
 		}
 		if removed || clearedAnn {
-			metrics.QuarantineActionsTotal.WithLabelValues("L3", "clear_taint", report.Spec.Reason, "false").Inc()
+			metrics.RecordQuarantineAction("L3", "clear_taint", report.Spec.Reason, false)
 		}
 		metrics.DiagnosticsTotal.WithLabelValues("cleared").Inc()
 		observeDuration("cleared")
@@ -903,7 +959,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	if err := r.escalateNode(ctx, node, report.Spec.Reason, "L3/nodereport/"+report.Name, now); err != nil {
 		return ctrl.Result{}, err
 	}
-	metrics.QuarantineActionsTotal.WithLabelValues("L3", "escalate_unhealthy", report.Spec.Reason, "false").Inc()
+	metrics.RecordQuarantineAction("L3", "escalate_unhealthy", report.Spec.Reason, false)
 	metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
 	observeDuration("confirmed_unhealthy")
 	r.notify(notify.EventPayload{
@@ -1034,9 +1090,16 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 	if len(profiles) > 0 {
 		prof = profiles[0]
 	}
-	cmd := prof.Command
-	if len(cmd) == 0 {
-		cmd = DefaultDiagnosticCommand()
+	var containerCmd, containerArgs []string
+	if len(prof.Args) > 0 || len(prof.Command) > 1 {
+		containerCmd = prof.Command
+		containerArgs = prof.Args
+	} else {
+		cmd := prof.Command
+		if len(cmd) == 0 {
+			cmd = DefaultDiagnosticCommand()
+		}
+		containerCmd = []string{"/bin/sh", "-c", strings.Join(cmd, "\n")}
 	}
 	timeout := prof.TimeoutSeconds
 	if timeout <= 0 {
@@ -1058,9 +1121,14 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 		resources.Limits = corev1.ResourceList{}
 	}
 	if prof.GPUCount > 0 {
+		accelRes := prof.AcceleratorResource
+		if accelRes == "" {
+			accelRes = DefaultAcceleratorResource
+		}
+		resName := corev1.ResourceName(accelRes)
 		qty := *resource.NewQuantity(int64(prof.GPUCount), resource.DecimalSI)
-		resources.Requests["nvidia.com/gpu"] = qty
-		resources.Limits["nvidia.com/gpu"] = qty.DeepCopy()
+		resources.Requests[resName] = qty
+		resources.Limits[resName] = qty.DeepCopy()
 	}
 	for k, v := range prof.ExtraResources {
 		resources.Requests[k] = v.DeepCopy()
@@ -1151,11 +1219,13 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 					Containers: []corev1.Container{{
 						Name:         diagnosticContainerName,
 						Image:        prof.Image,
-						Command:      []string{"/bin/sh", "-c", strings.Join(cmd, "\n")},
+						Command:      containerCmd,
+						Args:         containerArgs,
 						Resources:    resources,
 						VolumeMounts: volumeMounts,
 						SecurityContext: &corev1.SecurityContext{
 							AllowPrivilegeEscalation: new(false),
+							ReadOnlyRootFilesystem:   new(true),
 							Capabilities:             capabilities,
 						},
 					}},
@@ -1169,6 +1239,7 @@ func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 	ctx context.Context,
 	namespace, jobName string,
 	prof DiagnosticProfileConfig,
+	isVerify bool,
 ) (bool, *nhv1alpha1.DiagnosticMetric, []nhv1alpha1.DiagnosticMetric, string, error) {
 	var parsed *nhv1alpha1.DiagnosticMetric
 	var allMetrics []nhv1alpha1.DiagnosticMetric
@@ -1197,8 +1268,12 @@ func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 			}
 		}
 	}
+	clearDesc := "suspected taint cleared"
+	if isVerify {
+		clearDesc = "unhealthy taint cleared"
+	}
 	if prof.MinMetricValue <= 0 {
-		return true, parsed, allMetrics, "Diagnostic job passed; suspected taint cleared", nil
+		return true, parsed, allMetrics, fmt.Sprintf("Diagnostic job passed; %s", clearDesc), nil
 	}
 	opSymbol := ">="
 	if strings.EqualFold(strings.TrimSpace(prof.MetricOperator), MetricOperatorLTE) {
@@ -1212,8 +1287,8 @@ func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 		return false, parsed, allMetrics, fmt.Sprintf("Diagnostic metric %s=%s %s failed threshold (%s %.2f); node quarantined",
 			parsed.Name, parsed.Value, parsed.Unit, opSymbol, prof.MinMetricValue), nil
 	}
-	return true, parsed, allMetrics, fmt.Sprintf("Diagnostic metric %s=%s %s met threshold (%s %.2f); suspected taint cleared",
-		parsed.Name, parsed.Value, parsed.Unit, opSymbol, prof.MinMetricValue), nil
+	return true, parsed, allMetrics, fmt.Sprintf("Diagnostic metric %s=%s %s met threshold (%s %.2f); %s",
+		parsed.Name, parsed.Value, parsed.Unit, opSymbol, prof.MinMetricValue, clearDesc), nil
 }
 
 func selectDiagnosticPod(pods []corev1.Pod) string {
@@ -1316,18 +1391,23 @@ func (r *NodeReportReconciler) defaultProfileConfig() DiagnosticProfileConfig {
 	if op == "" {
 		op = MetricOperatorGTE
 	}
+	accelRes := r.DiagnosticAcceleratorResource
+	if accelRes == "" {
+		accelRes = DefaultAcceleratorResource
+	}
 	return DiagnosticProfileConfig{
-		Image:            r.DiagnosticImage,
-		Command:          r.DiagnosticCommand,
-		GPUCount:         r.DiagnosticGPUCount,
-		ShmSize:          r.DiagnosticShmSize,
-		ExtraResources:   r.DiagnosticExtraResources,
-		AllowIPCLock:     r.DiagnosticAllowIPCLock,
-		HostNetwork:      r.DiagnosticHostNetwork,
-		ImagePullSecrets: r.DiagnosticImagePullSecrets,
-		TimeoutSeconds:   r.DiagnosticTimeoutSeconds,
-		MinMetricValue:   r.MinMetricValue,
-		MetricOperator:   op,
+		Image:               r.DiagnosticImage,
+		Command:             r.DiagnosticCommand,
+		GPUCount:            r.DiagnosticGPUCount,
+		AcceleratorResource: accelRes,
+		ShmSize:             r.DiagnosticShmSize,
+		ExtraResources:      r.DiagnosticExtraResources,
+		AllowIPCLock:        r.DiagnosticAllowIPCLock,
+		HostNetwork:         r.DiagnosticHostNetwork,
+		ImagePullSecrets:    r.DiagnosticImagePullSecrets,
+		TimeoutSeconds:      r.DiagnosticTimeoutSeconds,
+		MinMetricValue:      r.MinMetricValue,
+		MetricOperator:      op,
 	}
 }
 

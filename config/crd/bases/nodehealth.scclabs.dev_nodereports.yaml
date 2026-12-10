@@ -96,6 +96,7 @@ spec:
                 - Confirmed
                 type: string
               skipDiagnostic:
+                default: false
                 description: |-
                   SkipDiagnostic skips the active diagnostic benchmark when Severity is Confirmed,
                   immediately applying the permanent unhealthy taint.
@@ -118,6 +119,8 @@ spec:
             x-kubernetes-validations:
             - message: spec is immutable after creation
               rule: self == oldSelf
+            - message: skipDiagnostic cannot be true when action is Verify
+              rule: self.action != 'Verify' || !self.skipDiagnostic
           status:
             description: NodeReportStatus records aggregation progress, diagnostic
               execution, and final verdict.

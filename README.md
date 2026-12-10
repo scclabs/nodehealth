@@ -1,6 +1,6 @@
 # NodeHealth
 
-Kubernetes 集群级 GPU/RDMA 节点故障隔离、灰故障交叉聚合与主动压测自愈算子（API Group：`nodehealth.scclabs.dev/v1alpha1`），支持可选内置 `node-problem-detector`（NPD）Subchart 规则集。
+Kubernetes 集群级 GPU/RDMA 节点故障隔离、灰故障交叉聚合与主动压测自愈算子（API Group：`nodehealth.scclabs.dev/v1alpha1`）。通过标准 Kubernetes `NodeCondition` / `Taint` / `NodeReport` / Webhook 协议与 NPD、DCGM、告警系统及外部调度器完全解耦。
 
 ## 核心能力
 
@@ -16,11 +16,10 @@ Kubernetes 集群级 GPU/RDMA 节点故障隔离、灰故障交叉聚合与主�
 helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
   --version 0.3.0 \
   --namespace nodehealth-system --create-namespace \
-  --set controller.poolSelector="node-role.kubernetes.io/gpu=true" \
-  --set npd.enabled=true
+  --set controller.poolSelector="node-role.kubernetes.io/gpu=true"
 ```
 
-若集群已部署独立 NPD 或 GPU Operator，保持默认 `npd.enabled=false` 即可。
+若需配合 `node-problem-detector`（NPD）上报 GPU Xid / RDMA 断链等内核事件，请独立部署官方 NPD Chart 并参考 [docs/integrations/npd-rules-example.yaml](docs/integrations/npd-rules-example.yaml) 加载自定义规则。
 
 ## `NodeReport` CRD
 
@@ -31,7 +30,7 @@ helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
 - `spec.severity`（可选，默认 `Suspected`，枚举 `Suspected` / `Confirmed`）：`Suspected` 需经多任务聚合与诊断压测；`Confirmed` 可选配置 `skipDiagnostic: true` 直接封锁。
 - `spec.taskRef`（可选，≤253 字符）：受影响工作负载标识（如 `namespace/traintask`），空值统一折叠计为单一来源，防止匿名刷票绕过 `minDistinctTasks` 阈值。
 - `spec.source` / `spec.evidence` / `spec.skipDiagnostic`：来源标签、诊断证据（≤2048 字符）及是否跳过压测。
-- `spec.action`（可选，默认 `Report`，枚举 `Report` / `Verify`）：`Verify` 用于对已带 `scclabs.dev/node-unhealthy` 的维修节点执行复检压测，仅当 L1 条件恢复且诊断通过后才移除永久污点放行节点。
+- `spec.action`（可选，默认 `Report`，枚举 `Report` / `Verify`）：`Verify` 用于对已带 `scclabs.dev/node-unhealthy` 的维修节点执行复检压测，仅当 L1 条件恢复且诊断通过后才移除永久污点放行节点；CRD CEL 强制禁止 `action: Verify` 与 `skipDiagnostic: true` 组合绕过压测。
 - **终态 TTL 自动回收（GC）**：通过 `--report-ttl`（`controller.reportTTL`，默认 `72h`，`0` 关闭）自动清理已进入终态且无 Finalizer 的 `NodeReport`。
 
 ## `NodeHealthPolicy` CRD
@@ -39,7 +38,7 @@ helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
 `NodeHealthPolicy` 为集群级多节点池策略资源（`scope: Cluster`，简称 `nhp`），用于异构 GPU/RDMA 集群按 `nodeSelector` 与 `priority` 划分独立节点池：
 
 - 为每个节点池独立配置 `QuarantineBudget`（`maxUnhealthyPercent` / `maxUnhealthyMin`）、L1 `unhealthyConditions` 与 L2 聚合参数。
-- 支持按故障原因分级配置诊断套件（镜像、命令、GPU 数量、SHM/RDMA 资源与指标阈值），未命中任何策略时自动回退全局 CLI/Helm 默认配置。
+- 支持按故障原因分级配置诊断套件（镜像、命令/无 Shell 直连参数 `args`、GPU 数量、SHM/RDMA 资源与指标阈值），未命中任何策略时自动回退全局 CLI/Helm 默认配置。
 
 ## 关键配置与安全机制
 
@@ -48,9 +47,10 @@ helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
 - **Dry-Run 演练模式**：启用 `--dry-run`（`controller.dryRun=true`）后完整执行规则匹配、聚合与预算校验，但不修改 Node 污点、不创建诊断 `Job`，仅输出事件、日志与带 `dry_run="true"` 标签的指标。
 - **运维逃生舱与隔离溯源注解**：节点打上 `nodehealth.scclabs.dev/exempt: "true"` 可豁免自动隔离；隔离时自动写入 `quarantine-reason`、`quarantine-source` 与 `quarantined-at` 注解，解封时自动清理。
 - **防抖动与震荡保护**：支持 L1 条件持续保持时长（`--condition-hold-duration` / `controller.conditionHoldDuration`）、诊断通过后冷却期（`--diagnostic-cooldown` / `controller.diagnosticCooldown`）以及时间窗内诊断频次熔断（`--flapping-window`、`--max-diagnostics-per-window`）。
-- **诊断 Job 硬件压测增强与沙箱隔离**：诊断 `Job` 默认关闭 `automountServiceAccountToken`，启用 `seccompProfile: RuntimeDefault`、`allowPrivilegeEscalation: false` 与 `capabilities.drop: ["ALL"]`，仅通过 `NodeAffinity` 调度至目标节点；支持按需配置 `/dev/shm`（`diagnosticShmSize`）、RDMA 扩展资源（`diagnosticExtraResources`）、`IPC_LOCK`（`diagnosticAllowIPCLock`）、`hostNetwork`（`diagnosticHostNetwork`）、私有镜像拉取凭据（`diagnosticImagePullSecrets`）及多指标/`gte`/`lte` 阈值校验（`diagnosticMetricOperator`）。
+- **诊断 Job 硬件压测增强与沙箱隔离**：诊断 `Job` 默认关闭 `automountServiceAccountToken`，启用 `seccompProfile: RuntimeDefault`、`allowPrivilegeEscalation: false` 与 `capabilities.drop: ["ALL"]`，仅通过 `NodeAffinity` 调度至目标节点；支持通过 `--allowed-diagnostic-image-prefixes`（`controller.allowedDiagnosticImagePrefixes`）限制允许的诊断镜像前缀白名单、通过 `--diagnostic-accelerator-resource`（`controller.diagnosticAcceleratorResource`，默认 `nvidia.com/gpu`）适配不同厂商加速器、在 `DiagnosticProfile.args` 中配置无 Shell 直连执行模式（消除 `/bin/sh -c` 注入面），并按需配置 `/dev/shm`（`diagnosticShmSize`）、RDMA 扩展资源（`diagnosticExtraResources`）、`IPC_LOCK`（`diagnosticAllowIPCLock`）、`hostNetwork`（`diagnosticHostNetwork`）、私有镜像拉取凭据（`diagnosticImagePullSecrets`）及多指标/`gte`/`lte` 阈值校验（`diagnosticMetricOperator`）。
 - **可选安全驱逐（Safe Drain）**：默认关闭（`controller.drain.enabled=false`）；启用后仅对确诊 `scclabs.dev/node-unhealthy` 节点通过 Eviction API 尊重 PDB 执行并发受控排空（支持 `maxConcurrentDrains`、`timeout`、`skipNamespaces`），严禁驱逐 `node-suspected` 节点。
-- **外部告警 Webhook 通知**：配置 `controller.webhook.url` 后异步非阻塞推送隔离、熔断、诊断、驱逐与震荡事件（支持 `clusterName`、事件过滤 `events`、`timeout` 及通过 Secret 只读挂载的 HMAC 签名密钥 `secretName`/`secretKey`，默认强制 HTTPS）。
+- **外部告警 Webhook 通知与 SSRF 防护**：配置 `controller.webhook.url` 后异步非阻塞推送隔离、熔断、诊断、驱逐与震荡事件（支持 `clusterName`、事件过滤 `events`、`timeout` 及通过 Secret 只读挂载的 HMAC 签名密钥 `secretName`/`secretKey`，默认强制 HTTPS 并阻断私网/回环/元数据 IP，内网部署可按需通过 `--webhook-allow-private-ips` / `controller.webhook.allowPrivateIPs` 放行）。
+- **网络隔离（NetworkPolicy）与安全指标采集**：支持启用 `networkPolicy.enabled=true`（及 `networkPolicy.webhookCIDRs`）将控制器入站收敛至健康检查 `:8081` 与指标端口、出站收敛至 DNS / API Server / 授权 Webhook CIDR；`metrics.serviceMonitor.tlsConfig` 支持配置 `caFile`/`serverName` 进行完整 TLS 校验。
 - **大规模缓存与事件裁剪**：节点缓存裁剪 `Images`、`VolumesAttached`、`Addresses`、`NodeInfo`、`ManagedFields` 及 `last-applied-configuration`；`NodeConditionReconciler` 与 `NodeReportReconciler` 均配备事件 Predicate 过滤稳态心跳与自身状态回环更新，并支持 `--max-concurrent-reconciles`、`--kube-api-qps`、`--kube-api-burst` 调优。
 
 ## 监控指标与可观测性

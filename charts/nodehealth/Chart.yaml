@@ -1,10 +1,6 @@
 apiVersion: v2
 name: nodehealth
-description: Standalone GPU/RDMA node health quarantine, active diagnostic controller, and optional NPD subchart
+description: Standalone GPU/RDMA node health quarantine and active diagnostic controller
 type: application
 version: 0.3.0
 appVersion: "0.3.0"
-dependencies:
-  - name: node-problem-detector
-    version: "0.2.0"
-    condition: npd.enabled

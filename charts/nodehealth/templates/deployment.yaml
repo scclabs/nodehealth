@@ -30,6 +30,7 @@ spec:
           args:
             {{- if .Values.leaderElection }}
             - --leader-elect
+            - --leader-election-id={{ default "nodehealth.scclabs.dev" .Values.leaderElectionID }}
             {{- end }}
             - --health-probe-bind-address=:8081
             {{- if .Values.metrics.enabled }}
@@ -58,12 +59,16 @@ spec:
             - --aggregation-window={{ .Values.controller.aggregationWindow }}
             - --diagnostic-namespace={{ .Release.Namespace }}
             {{- if .Values.controller.diagnosticImage }}
-            - --diagnostic-image={{ .Values.controller.diagnosticImage }}
+            - {{ printf "--diagnostic-image=%s" .Values.controller.diagnosticImage | quote }}
             {{- end }}
             {{- if .Values.controller.diagnosticCommand }}
             - {{ printf "--diagnostic-command=%s" .Values.controller.diagnosticCommand | quote }}
             {{- end }}
             - --diagnostic-gpu-count={{ .Values.controller.diagnosticGPUCount }}
+            - {{ printf "--diagnostic-accelerator-resource=%s" (default "nvidia.com/gpu" .Values.controller.diagnosticAcceleratorResource) | quote }}
+            {{- if .Values.controller.allowedDiagnosticImagePrefixes }}
+            - {{ printf "--allowed-diagnostic-image-prefixes=%s" .Values.controller.allowedDiagnosticImagePrefixes | quote }}
+            {{- end }}
             - --diagnostic-timeout-seconds={{ .Values.controller.diagnosticTimeoutSeconds }}
             {{- if .Values.controller.diagnosticShmSize }}
             - --diagnostic-shm-size={{ .Values.controller.diagnosticShmSize }}
@@ -92,8 +97,9 @@ spec:
             - --drain-skip-namespaces={{ default "kube-system,nodehealth-system" .Values.controller.drain.skipNamespaces }}
             {{- end }}
             {{- if and .Values.controller.webhook .Values.controller.webhook.url }}
-            - --webhook-url={{ .Values.controller.webhook.url }}
+            - {{ printf "--webhook-url=%s" .Values.controller.webhook.url | quote }}
             - --webhook-allow-http={{ default false .Values.controller.webhook.allowHTTP }}
+            - --webhook-allow-private-ips={{ default false .Values.controller.webhook.allowPrivateIPs }}
             - --webhook-timeout={{ default "5s" .Values.controller.webhook.timeout }}
             {{- if .Values.controller.webhook.events }}
             - --webhook-events={{ .Values.controller.webhook.events }}

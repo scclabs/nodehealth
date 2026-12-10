@@ -18,13 +18,19 @@ package nodehealth
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 )
@@ -85,6 +91,7 @@ func TestPolicyPriorityAndTieBreaking(t *testing.T) {
 	if err := store.UpsertPolicy(highA); err != nil {
 		t.Fatal(err)
 	}
+	store.ReindexNodes([]corev1.Node{*node})
 	resolved, ok = store.ResolveForNode(node)
 	if !ok || resolved.PolicyName != "a-high" {
 		t.Fatalf("expected a-high on tie-break, got policy=%q ok=%v", resolved.PolicyName, ok)
@@ -103,6 +110,7 @@ func TestPolicyPriorityAndTieBreaking(t *testing.T) {
 
 	// Deleting a-high promotes b-high and re-indexes the node into b-high.
 	store.DeletePolicy("a-high")
+	store.ReindexNodes([]corev1.Node{*node})
 	resolved, ok = store.ResolveForNode(node)
 	if !ok || resolved.PolicyName != testPolicyBHigh {
 		t.Fatalf("expected b-high after deleting a-high, got policy=%q ok=%v", resolved.PolicyName, ok)
@@ -457,5 +465,355 @@ func TestRulesConditionDetailAndCacheTransitionTime(t *testing.T) {
 	rule, cond, ok := MatchesUnhealthyConditionWithDetail(tn, rules)
 	if !ok || rule.Type != testXidCond || !cond.LastTransitionTime.Equal(&transitionTime) {
 		t.Fatalf("unexpected match detail: rule=%+v cond=%+v ok=%v", rule, cond, ok)
+	}
+}
+
+func TestAnnotationWhitelistInTransformNodeForCache(t *testing.T) {
+	raw := &corev1.Node{
+		Name: testGPUNode1,
+		Annotations: map[string]string{
+			ExemptAnnotation:                        annotationValueTrue,
+			QuarantineReasonAnnotation:              "GPUXidError",
+			"flannel.alpha.coreos.com/backend-data": `{"VNI":1}`,
+			"csi.volume.kubernetes.io/nodeid":       `{"driver":"abc"}`,
+			lastAppliedAnnotation:                   `{"kind":"Node"}`,
+		},
+	}
+
+	transformed, err := TransformNodeForCache(raw.DeepCopy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tn := transformed.(*corev1.Node)
+	if len(tn.Annotations) != 2 {
+		t.Fatalf("expected 2 nodehealth annotations kept, got %d: %+v", len(tn.Annotations), tn.Annotations)
+	}
+	if tn.Annotations[ExemptAnnotation] != annotationValueTrue || tn.Annotations[QuarantineReasonAnnotation] != "GPUXidError" {
+		t.Fatalf("unexpected kept annotations: %+v", tn.Annotations)
+	}
+
+	// When only external annotations exist, Annotations must be set to nil.
+	onlyExternal := &corev1.Node{
+		Name: "n-ext",
+		Annotations: map[string]string{
+			"cilium.io/network-identity":   "12345",
+			"node.alpha.kubernetes.io/ttl": "0",
+		},
+	}
+	transformedExt, err := TransformNodeForCache(onlyExternal.DeepCopy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transformedExt.(*corev1.Node).Annotations != nil {
+		t.Fatalf("expected Annotations=nil when no nodehealth keys exist, got %+v", transformedExt.(*corev1.Node).Annotations)
+	}
+}
+
+func TestPolicyGenerationIdempotencyAndPreserveReservations(t *testing.T) {
+	defaults := ResolvedPolicy{
+		Budget: QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+	}
+	store := NewPolicyStore(defaults, nil)
+
+	const policyName = "gen-idempotent-pool"
+	pol := &nhv1alpha1.NodeHealthPolicy{
+		Name:       policyName,
+		Generation: 1,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			Priority: 100,
+			NodeSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{testPoolKey: testPoolH100},
+			},
+			Budget: &nhv1alpha1.BudgetSpec{
+				MaxUnhealthyPercent: new(int32(5)),
+				MinAllowed:          new(int32(1)),
+			},
+		},
+	}
+	needsReindex, err := store.UpsertPolicyChanged(pol)
+	if err != nil || !needsReindex {
+		t.Fatalf("expected initial upsert needsReindex=true, got needsReindex=%v err=%v", needsReindex, err)
+	}
+
+	n1 := &corev1.Node{Name: "gen-node-1", Labels: map[string]string{testPoolKey: testPoolH100}}
+	n2 := &corev1.Node{Name: "gen-node-2", Labels: map[string]string{testPoolKey: testPoolH100}}
+	store.UpdateNode(n1)
+	store.UpdateNode(n2)
+
+	// Take the only budget slot via optimistic reservation on n1.
+	resolved, ok := store.ResolveForNode(n1)
+	if !ok {
+		t.Fatal("expected n1 to match gen-idempotent-pool")
+	}
+	allowed, _, err := resolved.Budget.CanQuarantine(context.Background(), nil, n1)
+	if err != nil || !allowed {
+		t.Fatalf("expected n1 reservation allowed, got allowed=%v err=%v", allowed, err)
+	}
+
+	// Re-upserting with the same Generation must be a lock-free O(1) no-op and preserve the reservation.
+	needsReindex, err = store.UpsertPolicyChanged(pol)
+	if err != nil || needsReindex {
+		t.Fatalf("expected same-generation upsert to be no-op, got needsReindex=%v err=%v", needsReindex, err)
+	}
+	resolved, _ = store.ResolveForNode(n2)
+	allowed, _, err = resolved.Budget.CanQuarantine(context.Background(), nil, n2)
+	if err != nil || allowed {
+		t.Fatalf("expected n2 blocked because n1 reservation was preserved, got allowed=%v err=%v", allowed, err)
+	}
+
+	// Updating a non-selector field (Generation=2) must reuse PoolTracker and preserve n1's reservation.
+	polV2 := pol.DeepCopy()
+	polV2.Generation = 2
+	polV2.Spec.Aggregation = &nhv1alpha1.AggregationSpec{MinDistinctTasks: new(int32(3))}
+	needsReindex, err = store.UpsertPolicyChanged(polV2)
+	if err != nil || needsReindex {
+		t.Fatalf("expected non-selector update needsReindex=false, got needsReindex=%v err=%v", needsReindex, err)
+	}
+	resolved, _ = store.ResolveForNode(n2)
+	if resolved.MinDistinctTasks != 3 {
+		t.Fatalf("expected updated MinDistinctTasks=3, got %d", resolved.MinDistinctTasks)
+	}
+	allowed, _, err = resolved.Budget.CanQuarantine(context.Background(), nil, n2)
+	if err != nil || allowed {
+		t.Fatalf("expected n2 still blocked after non-selector update, got allowed=%v err=%v", allowed, err)
+	}
+	if n, _, _ := store.PolicyPoolStats(policyName); n != 2 {
+		t.Fatalf("expected pool size 2 preserved, got %d", n)
+	}
+}
+
+func TestPolicyQuarantinedNodeCountsMatchesPoolCapacity(t *testing.T) {
+	defaults := ResolvedPolicy{
+		Budget: QuarantineBudget{MaxUnhealthyPercent: 10, MinAllowed: 1},
+	}
+	store := NewPolicyStore(defaults, nil)
+
+	polA := &nhv1alpha1.NodeHealthPolicy{
+		Name:       "pool-a",
+		Generation: 1,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{testPoolKey: testPoolH100}},
+			Budget:       &nhv1alpha1.BudgetSpec{MaxUnhealthyPercent: new(int32(50)), MinAllowed: new(int32(1))},
+		},
+	}
+	polB := &nhv1alpha1.NodeHealthPolicy{
+		Name:       "pool-b",
+		Generation: 1,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{testPoolKey: testPoolA100}},
+			Budget:       &nhv1alpha1.BudgetSpec{MaxUnhealthyPercent: new(int32(50)), MinAllowed: new(int32(1))},
+		},
+	}
+	if err := store.UpsertPolicy(polA); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPolicy(polB); err != nil {
+		t.Fatal(err)
+	}
+
+	h1 := &corev1.Node{Name: "h1", Labels: map[string]string{testPoolKey: testPoolH100}}
+	EnsureTaint(h1, DefaultUnhealthyTaintKey, TaintValueTrue)
+	a1 := &corev1.Node{Name: "a1", Labels: map[string]string{testPoolKey: testPoolA100}}
+	EnsureTaint(a1, DefaultSuspectedTaintKey, TaintValueTrue)
+	// Unmanaged node tainted in defaultTracker only; must NOT be counted when policies are active.
+	cpu1 := &corev1.Node{Name: "cpu1", Labels: map[string]string{testPoolKey: testPoolCPU}}
+	EnsureTaint(cpu1, DefaultUnhealthyTaintKey, TaintValueTrue)
+
+	for _, n := range []*corev1.Node{h1, a1, cpu1} {
+		store.UpdateNode(n)
+	}
+
+	totalNodes, totalLimit := store.PoolCapacity()
+	if totalNodes != 2 || totalLimit != 2 {
+		t.Fatalf("expected PoolCapacity=(2, 2), got (%d, %d)", totalNodes, totalLimit)
+	}
+	unhealthy, suspected := store.QuarantinedNodeCounts()
+	if unhealthy != 1 || suspected != 1 {
+		t.Fatalf("expected QuarantinedNodeCounts=(1, 1) matching active policies, got (%d, %d)", unhealthy, suspected)
+	}
+}
+
+func TestPolicySecurityCeilingAndControllerReason(t *testing.T) {
+	defaults := ResolvedPolicy{
+		Budget: QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+	}
+	store := NewPolicyStore(defaults, nil)
+	store.SetSecurityConfig(PolicySecurityConfig{
+		AllowHostNetwork:     false,
+		AllowIPCLock:         false,
+		AllowedImagePrefixes: []string{"ghcr.io/scclabs/"},
+	})
+
+	cases := []struct {
+		name    string
+		profile nhv1alpha1.DiagnosticProfile
+	}{
+		{
+			name: "rejects hostNetwork",
+			profile: nhv1alpha1.DiagnosticProfile{
+				Name:        "p1",
+				Image:       "ghcr.io/scclabs/diag:v1",
+				HostNetwork: true,
+			},
+		},
+		{
+			name: "rejects allowIPCLock",
+			profile: nhv1alpha1.DiagnosticProfile{
+				Name:         "p2",
+				Image:        "ghcr.io/scclabs/diag:v1",
+				AllowIPCLock: true,
+			},
+		},
+		{
+			name: "rejects disallowed image prefix",
+			profile: nhv1alpha1.DiagnosticProfile{
+				Name:  "p3",
+				Image: "docker.io/evil/miner:latest",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pol := &nhv1alpha1.NodeHealthPolicy{
+				Name:       "sec-pol",
+				Generation: 1,
+				Spec: nhv1alpha1.NodeHealthPolicySpec{
+					Diagnostics: &nhv1alpha1.DiagnosticsSpec{
+						Profiles: []nhv1alpha1.DiagnosticProfile{tc.profile},
+					},
+				},
+			}
+			err := store.UpsertPolicy(pol)
+			if err == nil {
+				t.Fatal("expected SecurityPolicyError, got nil")
+			}
+			if _, ok := errors.AsType[*SecurityPolicyError](err); !ok {
+				t.Fatalf("expected *SecurityPolicyError, got %T: %v", err, err)
+			}
+		})
+	}
+
+	// Verify NodeHealthPolicyReconciler records Reason="SecurityPolicyViolation".
+	s := testScheme(t)
+	badPol := &nhv1alpha1.NodeHealthPolicy{
+		Name:       "bad-sec-pol",
+		Generation: 1,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			Diagnostics: &nhv1alpha1.DiagnosticsSpec{
+				Profiles: []nhv1alpha1.DiagnosticProfile{
+					{
+						Name:        "rdma",
+						Image:       "ghcr.io/scclabs/rdma:v1",
+						HostNetwork: true,
+					},
+				},
+			},
+		},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(badPol).
+		WithStatusSubresource(badPol).
+		Build()
+	rec := &NodeHealthPolicyReconciler{
+		Client:   c,
+		Policies: store,
+	}
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{Name: badPol.Name}); err != nil {
+		t.Fatal(err)
+	}
+	var got nhv1alpha1.NodeHealthPolicy
+	if err := c.Get(context.Background(), types.NamespacedName{Name: badPol.Name}, &got); err != nil {
+		t.Fatal(err)
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, conditionTypeReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "SecurityPolicyViolation" {
+		t.Fatalf("expected Ready=False Reason=SecurityPolicyViolation, got %+v", cond)
+	}
+
+	// Allowing the capabilities and matching prefix succeeds.
+	store.SetSecurityConfig(PolicySecurityConfig{
+		AllowHostNetwork:     true,
+		AllowIPCLock:         true,
+		AllowedImagePrefixes: []string{"ghcr.io/scclabs/"},
+	})
+	goodPol := &nhv1alpha1.NodeHealthPolicy{
+		Name:       "good-sec-pol",
+		Generation: 1,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			Diagnostics: &nhv1alpha1.DiagnosticsSpec{
+				Profiles: []nhv1alpha1.DiagnosticProfile{
+					{
+						Name:         "rdma",
+						Image:        "ghcr.io/scclabs/rdma:v1",
+						HostNetwork:  true,
+						AllowIPCLock: true,
+					},
+				},
+			},
+		},
+	}
+	if err := store.UpsertPolicy(goodPol); err != nil {
+		t.Fatalf("expected policy allowed when within security ceiling, got %v", err)
+	}
+}
+
+func TestPolicyDiagnosticProfileArgsAndAcceleratorResource(t *testing.T) {
+	// Default AcceleratorResource falls back to nvidia.com/gpu.
+	storeDefault := NewPolicyStore(ResolvedPolicy{
+		Budget: QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+	}, nil)
+	pol := &nhv1alpha1.NodeHealthPolicy{
+		Name:       "exec-pol",
+		Generation: 1,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{testPoolKey: testPoolGPU}},
+			Diagnostics: &nhv1alpha1.DiagnosticsSpec{
+				DefaultProfile: "nccl",
+				Profiles: []nhv1alpha1.DiagnosticProfile{
+					{
+						Name:     "nccl",
+						Image:    "ghcr.io/scclabs/nccl-exec:v1",
+						Command:  []string{"/usr/local/bin/all_reduce_perf"},
+						Args:     []string{"-b", "8", "-e", "128M", "-g", "8"},
+						GPUCount: 8,
+					},
+				},
+			},
+		},
+	}
+	if err := storeDefault.UpsertPolicy(pol); err != nil {
+		t.Fatal(err)
+	}
+	node := &corev1.Node{Name: testGPUNode1, Labels: map[string]string{testPoolKey: testPoolGPU}}
+	resolved, ok := storeDefault.ResolveForNode(node)
+	if !ok {
+		t.Fatal("expected policy match")
+	}
+	prof := resolved.SelectDiagnosticProfile("")
+	if !slices.Equal(prof.Args, []string{"-b", "8", "-e", "128M", "-g", "8"}) {
+		t.Fatalf("unexpected compiled Args: %+v", prof.Args)
+	}
+	if prof.AcceleratorResource != DefaultAcceleratorResource {
+		t.Fatalf("expected default AcceleratorResource=%q, got %q", DefaultAcceleratorResource, prof.AcceleratorResource)
+	}
+
+	// Custom AcceleratorResource inherited from defaults.DefaultProfile.
+	storeAMD := NewPolicyStore(ResolvedPolicy{
+		Budget: QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+		DefaultProfile: DiagnosticProfileConfig{
+			AcceleratorResource: "amd.com/gpu",
+		},
+	}, nil)
+	if err := storeAMD.UpsertPolicy(pol); err != nil {
+		t.Fatal(err)
+	}
+	resolvedAMD, ok := storeAMD.ResolveForNode(node)
+	if !ok {
+		t.Fatal("expected AMD policy match")
+	}
+	if got := resolvedAMD.SelectDiagnosticProfile("").AcceleratorResource; got != "amd.com/gpu" {
+		t.Fatalf("expected AcceleratorResource=amd.com/gpu, got %q", got)
 	}
 }

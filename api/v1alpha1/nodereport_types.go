@@ -67,6 +67,7 @@ type DiagnosticMetric struct {
 
 // NodeReportSpec describes a suspected or confirmed node fault report.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable after creation"
+// +kubebuilder:validation:XValidation:rule="self.action != 'Verify' || !self.skipDiagnostic",message="skipDiagnostic cannot be true when action is Verify"
 type NodeReportSpec struct {
 	// NodeName is the Kubernetes Node being reported.
 	// +kubebuilder:validation:MinLength=1
@@ -109,6 +110,7 @@ type NodeReportSpec struct {
 
 	// SkipDiagnostic skips the active diagnostic benchmark when Severity is Confirmed,
 	// immediately applying the permanent unhealthy taint.
+	// +kubebuilder:default=false
 	// +optional
 	SkipDiagnostic bool `json:"skipDiagnostic,omitempty"`
 }

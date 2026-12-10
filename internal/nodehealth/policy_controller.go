@@ -18,9 +18,11 @@ package nodehealth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -60,7 +62,16 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
 		if apierrors.IsNotFound(err) {
 			if r.Policies != nil {
+				prevCount := r.Policies.PolicyCount()
 				r.Policies.DeletePolicy(req.Name)
+				if r.Policies.PolicyCount() < prevCount && r.Policies.PolicyCount() > 0 {
+					var nodeList corev1.NodeList
+					if listErr := r.List(ctx, &nodeList); listErr != nil {
+						logger.Error(listErr, "Failed to list Nodes for policy reindex after delete", "policy", req.Name)
+					} else {
+						r.Policies.ReindexNodes(nodeList.Items)
+					}
+				}
 			}
 			return ctrl.Result{}, nil
 		}
@@ -73,13 +84,18 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	origStatus := policy.Status.DeepCopy()
 
-	if err := r.Policies.UpsertPolicy(&policy); err != nil {
+	needsReindex, err := r.Policies.UpsertPolicyChanged(&policy)
+	if err != nil {
 		logger.Error(err, "Failed to compile NodeHealthPolicy", "policy", policy.Name)
+		reason := "InvalidSpec"
+		if _, ok := errors.AsType[*SecurityPolicyError](err); ok {
+			reason = "SecurityPolicyViolation"
+		}
 		policy.Status.ObservedGeneration = policy.Generation
 		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
 			Type:               conditionTypeReady,
 			Status:             metav1.ConditionFalse,
-			Reason:             "InvalidSpec",
+			Reason:             reason,
 			Message:            err.Error(),
 			ObservedGeneration: policy.Generation,
 			LastTransitionTime: metav1.NewTime(r.now()),
@@ -90,6 +106,14 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			}
 		}
 		return ctrl.Result{}, nil
+	}
+
+	if needsReindex {
+		var nodeList corev1.NodeList
+		if listErr := r.List(ctx, &nodeList); listErr != nil {
+			return ctrl.Result{}, listErr
+		}
+		r.Policies.ReindexNodes(nodeList.Items)
 	}
 
 	poolNodes, quarantined, budgetLimit := r.Policies.PolicyPoolStats(policy.Name)

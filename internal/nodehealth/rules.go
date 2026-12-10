@@ -15,8 +15,9 @@ limitations under the License.
 */
 
 // Package nodehealth implements the standalone cluster-level node health
-// controller (P1 deterministic NPD/DCGM quarantine + P2 suspected report
-// aggregation, blast-radius cap, and active diagnostic benchmark verification).
+// controller (L1 deterministic NPD/DCGM quarantine, L2 suspected report
+// aggregation with blast-radius cap, and L3 active diagnostic benchmark
+// verification).
 package nodehealth
 
 import (
@@ -383,6 +384,9 @@ func (b QuarantineBudget) CanQuarantine(ctx context.Context, c client.Reader, ta
 	quarantined := 0
 	for i := range list.Items {
 		if b.IsQuarantined(&list.Items[i]) {
+			if list.Items[i].Name == targetNode.Name {
+				return true, "", nil
+			}
 			quarantined++
 		}
 	}

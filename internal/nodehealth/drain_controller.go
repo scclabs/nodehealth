@@ -48,9 +48,6 @@ const (
 	// NoDrainPodAnnotation skips evicting a Pod when set to "true".
 	NoDrainPodAnnotation = "nodehealth.scclabs.dev/no-drain"
 
-	// DrainExemptNodeAnnotation skips draining a Node when set to "true".
-	DrainExemptNodeAnnotation = "nodehealth.scclabs.dev/exempt"
-
 	// PodNodeNameIndexField is the field index key for listing Pods by spec.nodeName.
 	PodNodeNameIndexField = "spec.nodeName"
 
@@ -70,41 +67,13 @@ const (
 	drainSlotRequeue     = 15 * time.Second
 	drainPDBRequeue      = 15 * time.Second
 	drainPollRequeue     = 10 * time.Second
+	drainPodListPageSize = 500
 	drainResultSucceeded = "succeeded"
 	drainResultTimeout   = "timeout"
 	drainResultBlocked   = "blocked_by_pdb"
 )
 
 var defaultSkipDrainNamespaces = []string{"kube-system", "nodehealth-system"}
-
-// TransformPodForDrainCache strips heavy Pod fields while keeping ObjectMeta
-// (Name, Namespace, Annotations, OwnerReferences, DeletionTimestamp),
-// Spec.NodeName, and Status.Phase so 10k-scale clusters stay memory-safe
-// when optional safe drain is enabled.
-func TransformPodForDrainCache(obj any) (any, error) {
-	if _, err := TransformStripHeavyMetadata(obj); err != nil {
-		return obj, err
-	}
-	pod, ok := obj.(*corev1.Pod)
-	if !ok {
-		return obj, nil
-	}
-	if pod.Labels[ManagedByLabel] == ManagedByValue {
-		kept := map[string]string{ManagedByLabel: ManagedByValue}
-		if jobName := pod.Labels["job-name"]; jobName != "" {
-			kept["job-name"] = jobName
-		}
-		pod.Labels = kept
-	} else {
-		pod.Labels = nil
-	}
-	pod.Finalizers = nil
-	nodeName := pod.Spec.NodeName
-	pod.Spec = corev1.PodSpec{NodeName: nodeName}
-	phase := pod.Status.Phase
-	pod.Status = corev1.PodStatus{Phase: phase}
-	return pod, nil
-}
 
 // NodeDrainReconciler safely drains workload Pods from confirmed unhealthy
 // Nodes using the Kubernetes policy/v1 Eviction API. It strictly operates only
@@ -113,10 +82,20 @@ type NodeDrainReconciler struct {
 	client.Client
 	Recorder recorder.EventRecorder
 
+	// PodReader reads Pods on a single unhealthy Node directly from the API
+	// server (e.g. mgr.GetAPIReader()) without maintaining a cluster-wide Pod
+	// informer cache. When nil, falls back to Client.
+	PodReader client.Reader
+
+	// Policies resolves per-node pool membership from NodeHealthPolicy CRs
+	// and CLI defaults. When nil, PoolSelector is used directly.
+	Policies *PolicyStore
+
 	// UnhealthyTaintKey defaults to DefaultUnhealthyTaintKey.
 	UnhealthyTaintKey string
 
-	// PoolSelector optionally restricts draining to matching Nodes.
+	// PoolSelector optionally restricts draining to matching Nodes when
+	// Policies is nil.
 	PoolSelector labels.Selector
 
 	// AllowControlPlane allows draining control-plane/master Nodes when true.
@@ -135,10 +114,6 @@ type NodeDrainReconciler struct {
 
 	// MaxConcurrentReconciles controls worker concurrency (default 2).
 	MaxConcurrentReconciles int
-
-	// UsePodNodeIndex uses the spec.nodeName field index when listing Pods.
-	// Enabled automatically by SetupWithManager.
-	UsePodNodeIndex bool
 
 	// OnDrained is an optional callback invoked when a Node reaches Drained or Timeout.
 	OnDrained func(node, result, msg string)
@@ -250,6 +225,13 @@ func (r *NodeDrainReconciler) skipNamespaces() []string {
 	return r.SkipNamespaces
 }
 
+func (r *NodeDrainReconciler) podReader() client.Reader {
+	if r.PodReader != nil {
+		return r.PodReader
+	}
+	return r.Client
+}
+
 func (r *NodeDrainReconciler) isEligibleNode(node *corev1.Node) bool {
 	if node == nil {
 		return false
@@ -257,10 +239,14 @@ func (r *NodeDrainReconciler) isEligibleNode(node *corev1.Node) bool {
 	if !r.AllowControlPlane && IsControlPlaneNode(node) {
 		return false
 	}
-	if r.PoolSelector != nil && !r.PoolSelector.Matches(labels.Set(node.Labels)) {
+	if r.Policies != nil {
+		if _, matched := r.Policies.ResolveForNode(node); !matched {
+			return false
+		}
+	} else if r.PoolSelector != nil && !r.PoolSelector.Matches(labels.Set(node.Labels)) {
 		return false
 	}
-	if node.Annotations[DrainExemptNodeAnnotation] == annotationValueTrue {
+	if node.Annotations[ExemptAnnotation] == annotationValueTrue {
 		return false
 	}
 	return true
@@ -345,7 +331,7 @@ func (r *NodeDrainReconciler) handleTimeout(ctx context.Context, node *corev1.No
 		node.Annotations = make(map[string]string)
 	}
 	node.Annotations[DrainStateAnnotation] = DrainStateTimeout
-	if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+	if err := r.Patch(ctx, node, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.releaseSlot(node.Name)
@@ -364,7 +350,7 @@ func (r *NodeDrainReconciler) handleDrained(ctx context.Context, node *corev1.No
 		node.Annotations = make(map[string]string)
 	}
 	node.Annotations[DrainStateAnnotation] = DrainStateDrained
-	if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+	if err := r.Patch(ctx, node, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.releaseSlot(node.Name)
@@ -377,23 +363,30 @@ func (r *NodeDrainReconciler) handleDrained(ctx context.Context, node *corev1.No
 }
 
 func (r *NodeDrainReconciler) listNodePods(ctx context.Context, nodeName string) ([]corev1.Pod, error) {
-	var podList corev1.PodList
-	if r.UsePodNodeIndex {
-		if err := r.List(ctx, &podList, client.MatchingFields{PodNodeNameIndexField: nodeName}); err != nil {
+	reader := r.podReader()
+	var (
+		pods          []corev1.Pod
+		continueToken string
+	)
+	for {
+		var podList corev1.PodList
+		opts := []client.ListOption{
+			client.MatchingFields{PodNodeNameIndexField: nodeName},
+			client.Limit(drainPodListPageSize),
+		}
+		if continueToken != "" {
+			opts = append(opts, client.Continue(continueToken))
+		}
+		if err := reader.List(ctx, &podList, opts...); err != nil {
 			return nil, err
 		}
-		return podList.Items, nil
-	}
-	if err := r.List(ctx, &podList); err != nil {
-		return nil, err
-	}
-	matched := make([]corev1.Pod, 0, len(podList.Items))
-	for i := range podList.Items {
-		if podList.Items[i].Spec.NodeName == nodeName {
-			matched = append(matched, podList.Items[i])
+		pods = append(pods, podList.Items...)
+		if podList.Continue == "" {
+			break
 		}
+		continueToken = podList.Continue
 	}
-	return matched, nil
+	return pods, nil
 }
 
 func (r *NodeDrainReconciler) evictEligiblePods(ctx context.Context, node *corev1.Node, pods []corev1.Pod) (evictedAny, deletingEvictable, pdbBlocked, evictionFailed bool) {
@@ -507,18 +500,23 @@ func (r *NodeDrainReconciler) EventPredicate() predicate.Funcs {
 			if !ok1 || !ok2 {
 				return false
 			}
-			if HasTaint(oldNode, unhealthyKey) != HasTaint(newNode, unhealthyKey) {
+			oldHas := HasTaint(oldNode, unhealthyKey)
+			newHas := HasTaint(newNode, unhealthyKey)
+			if !oldHas && !newHas {
+				return newNode.Annotations[DrainStateAnnotation] != ""
+			}
+			if oldHas != newHas {
 				return true
 			}
-			if !HasTaint(newNode, unhealthyKey) {
+			newState := newNode.Annotations[DrainStateAnnotation]
+			if newState == DrainStateDrained || newState == DrainStateTimeout {
 				return false
 			}
-			if oldNode.Annotations[DrainExemptNodeAnnotation] != newNode.Annotations[DrainExemptNodeAnnotation] {
+			if oldNode.Annotations[ExemptAnnotation] != newNode.Annotations[ExemptAnnotation] {
 				return true
 			}
-			if oldNode.Annotations[DrainStateAnnotation] != newNode.Annotations[DrainStateAnnotation] {
-				state := newNode.Annotations[DrainStateAnnotation]
-				return state != DrainStateDrained && state != DrainStateTimeout
+			if oldNode.Annotations[DrainStateAnnotation] != newState {
+				return true
 			}
 			return !r.isEligibleNode(oldNode) && r.isEligibleNode(newNode)
 		},
@@ -533,19 +531,8 @@ func (r *NodeDrainReconciler) EventPredicate() predicate.Funcs {
 	}
 }
 
-// SetupWithManager registers the Pod spec.nodeName field index and the NodeDrainReconciler.
+// SetupWithManager registers the NodeDrainReconciler watching only Nodes.
 func (r *NodeDrainReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	r.UsePodNodeIndex = true
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &corev1.Pod{}, PodNodeNameIndexField, func(obj client.Object) []string {
-		pod, ok := obj.(*corev1.Pod)
-		if !ok || pod.Spec.NodeName == "" {
-			return nil
-		}
-		return []string{pod.Spec.NodeName}
-	}); err != nil {
-		return err
-	}
-
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("nodehealth-drain")
 	}

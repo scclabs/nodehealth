@@ -19,6 +19,8 @@ package metrics
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -29,7 +31,88 @@ import (
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 )
 
-const labelResult = "result"
+const (
+	labelResult = "result"
+
+	// ReasonOther is the fallback metric label value used when a reason is empty
+	// or exceeds the dynamic cardinality cap.
+	ReasonOther = "other"
+
+	maxDynamicReasons = 64
+)
+
+var builtinAllowedReasons = map[string]struct{}{
+	"GPUXidError":    {},
+	"RDMALinkDown":   {},
+	"GPUHealthy":     {},
+	"NCCLTimeout":    {},
+	"SlowNode":       {},
+	"HardwareFault":  {},
+	"GPUMemoryError": {},
+	"recovered":      {},
+	"verified":       {},
+	ReasonOther:      {},
+}
+
+type reasonNormalizer struct {
+	mu             sync.RWMutex
+	dynamicReasons map[string]struct{}
+	maxDynamic     int
+}
+
+func newReasonNormalizer() *reasonNormalizer {
+	return &reasonNormalizer{
+		dynamicReasons: make(map[string]struct{}, maxDynamicReasons),
+		maxDynamic:     maxDynamicReasons,
+	}
+}
+
+func (n *reasonNormalizer) normalize(reason string) string {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" {
+		return ReasonOther
+	}
+	if _, ok := builtinAllowedReasons[trimmed]; ok {
+		return trimmed
+	}
+
+	n.mu.RLock()
+	_, exists := n.dynamicReasons[trimmed]
+	n.mu.RUnlock()
+	if exists {
+		return trimmed
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if _, exists := n.dynamicReasons[trimmed]; exists {
+		return trimmed
+	}
+	if len(n.dynamicReasons) >= n.maxDynamic {
+		return ReasonOther
+	}
+	n.dynamicReasons[trimmed] = struct{}{}
+	return trimmed
+}
+
+var defaultReasonNormalizer = newReasonNormalizer()
+
+// NormalizeReason returns a cardinality-bounded Prometheus label value for reason.
+// Built-in standard reasons are always preserved; up to 64 distinct dynamic reasons
+// are admitted, and any further distinct values are mapped to "other".
+func NormalizeReason(reason string) string {
+	return defaultReasonNormalizer.normalize(reason)
+}
+
+// RecordQuarantineAction increments QuarantineActionsTotal with a cardinality-protected reason label.
+func RecordQuarantineAction(layer, action, reason string, dryRun bool) {
+	QuarantineActionsTotal.WithLabelValues(
+		layer,
+		action,
+		NormalizeReason(reason),
+		strconv.FormatBool(dryRun),
+	).Inc()
+}
 
 var (
 	// BudgetBlocksTotal counts quarantine attempts blocked by the blast-radius circuit breaker.
