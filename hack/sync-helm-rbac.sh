@@ -40,6 +40,14 @@ rules:
 EOF
   printf '%s\n' "$cluster_rules"
   cat <<'EOF'
+{{- if and .Values.controller.drain .Values.controller.drain.enabled }}
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

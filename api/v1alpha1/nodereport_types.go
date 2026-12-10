@@ -31,6 +31,16 @@ const (
 	SeverityConfirmed NodeReportSeverity = "Confirmed"
 )
 
+// NodeReportAction distinguishes standard fault reports from post-repair
+// verification requests.
+// +kubebuilder:validation:Enum=Report;Verify
+type NodeReportAction string
+
+const (
+	ActionReport NodeReportAction = "Report"
+	ActionVerify NodeReportAction = "Verify"
+)
+
 // NodeReportPhase tracks the lifecycle of a node health report.
 // +kubebuilder:validation:Enum=Pending;BlockedByBudget;Diagnosing;Cleared;ConfirmedUnhealthy
 type NodeReportPhase string
@@ -91,6 +101,12 @@ type NodeReportSpec struct {
 	// +optional
 	Evidence string `json:"evidence,omitempty"`
 
+	// Action controls whether the report files a new fault (Report) or requests
+	// post-repair diagnostic verification of an already-quarantined node (Verify).
+	// +kubebuilder:default=Report
+	// +optional
+	Action NodeReportAction `json:"action,omitempty"`
+
 	// SkipDiagnostic skips the active diagnostic benchmark when Severity is Confirmed,
 	// immediately applying the permanent unhealthy taint.
 	// +optional
@@ -114,6 +130,9 @@ type NodeReportStatus struct {
 
 	// Metric holds the benchmark metric parsed from the diagnostic Job.
 	Metric *DiagnosticMetric `json:"metric,omitempty"`
+
+	// Metrics holds all benchmark metrics parsed from the diagnostic Job.
+	Metrics []DiagnosticMetric `json:"metrics,omitempty"`
 
 	// CompletedAt records when the report reached a terminal phase.
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`

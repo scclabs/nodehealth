@@ -1,0 +1,143 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package nodehealth
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+)
+
+const defaultPolicyStatusRefresh = 30 * time.Second
+
+// +kubebuilder:rbac:groups=nodehealth.scclabs.dev,resources=nodehealthpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=nodehealth.scclabs.dev,resources=nodehealthpolicies/status,verbs=get;update;patch
+
+// NodeHealthPolicyReconciler compiles NodeHealthPolicy CRs into PolicyStore
+// and keeps each policy's live pool and budget status counters up to date.
+type NodeHealthPolicyReconciler struct {
+	client.Client
+
+	// Policies stores compiled NodeHealthPolicies and per-policy PoolTrackers.
+	Policies *PolicyStore
+
+	// StatusRefreshInterval controls periodic status requeuing (defaults to 30s).
+	StatusRefreshInterval time.Duration
+
+	// Now returns the current time; defaults to time.Now when nil.
+	Now func() time.Time
+}
+
+// Reconcile compiles a NodeHealthPolicy into PolicyStore and updates its status.
+func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+
+	var policy nhv1alpha1.NodeHealthPolicy
+	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
+		if apierrors.IsNotFound(err) {
+			if r.Policies != nil {
+				r.Policies.DeletePolicy(req.Name)
+			}
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	if r.Policies == nil {
+		return ctrl.Result{}, nil
+	}
+
+	origStatus := policy.Status.DeepCopy()
+
+	if err := r.Policies.UpsertPolicy(&policy); err != nil {
+		logger.Error(err, "Failed to compile NodeHealthPolicy", "policy", policy.Name)
+		policy.Status.ObservedGeneration = policy.Generation
+		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+			Type:               conditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			Reason:             "InvalidSpec",
+			Message:            err.Error(),
+			ObservedGeneration: policy.Generation,
+			LastTransitionTime: metav1.NewTime(r.now()),
+		})
+		if !equality.Semantic.DeepEqual(origStatus, &policy.Status) {
+			if updateErr := r.Status().Update(ctx, &policy); updateErr != nil {
+				return ctrl.Result{}, updateErr
+			}
+		}
+		return ctrl.Result{}, nil
+	}
+
+	poolNodes, quarantined, budgetLimit := r.Policies.PolicyPoolStats(policy.Name)
+	policy.Status.PoolNodes = int32(poolNodes)
+	policy.Status.QuarantinedNodes = int32(quarantined)
+	policy.Status.BudgetLimit = int32(budgetLimit)
+	policy.Status.ObservedGeneration = policy.Generation
+	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+		Type:               conditionTypeReady,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Reconciled",
+		Message:            fmt.Sprintf("policy active for %d pool nodes (%d quarantined, budget limit %d)", poolNodes, quarantined, budgetLimit),
+		ObservedGeneration: policy.Generation,
+		LastTransitionTime: metav1.NewTime(r.now()),
+	})
+
+	if !equality.Semantic.DeepEqual(origStatus, &policy.Status) {
+		if err := r.Status().Update(ctx, &policy); err != nil {
+			return ctrl.Result{}, err
+		}
+		logger.Info("Updated NodeHealthPolicy status",
+			"policy", policy.Name,
+			"poolNodes", poolNodes,
+			"quarantinedNodes", quarantined,
+			"budgetLimit", budgetLimit)
+	}
+
+	return ctrl.Result{RequeueAfter: r.statusRefreshInterval()}, nil
+}
+
+func (r *NodeHealthPolicyReconciler) statusRefreshInterval() time.Duration {
+	if r.StatusRefreshInterval > 0 {
+		return r.StatusRefreshInterval
+	}
+	return defaultPolicyStatusRefresh
+}
+
+func (r *NodeHealthPolicyReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+// SetupWithManager registers the NodeHealthPolicyReconciler.
+func (r *NodeHealthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&nhv1alpha1.NodeHealthPolicy{}).
+		Named("nodehealth-policies").
+		Complete(r)
+}

@@ -27,6 +27,12 @@ import (
 	toolscache "k8s.io/client-go/tools/cache"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+	"github.com/scclabs/nodehealth/internal/metrics"
+)
+
+var (
+	_ metrics.NodeStatsProvider    = (*PoolTracker)(nil)
+	_ metrics.PoolCapacityProvider = (*PoolTracker)(nil)
 )
 
 const defaultReservationTTL = 15 * time.Second
@@ -36,12 +42,14 @@ const defaultReservationTTL = 15 * time.Second
 // Prometheus scrapes never perform full-cluster NodeList scans and never exceed
 // the blast-radius budget during informer cache propagation lag.
 type PoolTracker struct {
-	mu                sync.RWMutex
-	poolSelector      labels.Selector
-	unhealthyTaintKey string
-	suspectedTaintKey string
-	reservationTTL    time.Duration
-	nowFn             func() time.Time
+	mu                  sync.RWMutex
+	poolSelector        labels.Selector
+	unhealthyTaintKey   string
+	suspectedTaintKey   string
+	maxUnhealthyPercent int
+	minAllowed          int
+	reservationTTL      time.Duration
+	nowFn               func() time.Time
 
 	poolNodes       map[string]struct{}
 	poolQuarantined map[string]struct{}
@@ -53,17 +61,27 @@ type PoolTracker struct {
 // NewPoolTracker constructs a PoolTracker for the given pool selector and taint keys.
 func NewPoolTracker(poolSelector labels.Selector, unhealthyKey, suspectedKey string) *PoolTracker {
 	return &PoolTracker{
-		poolSelector:      poolSelector,
-		unhealthyTaintKey: ResolveTaintKey(unhealthyKey, DefaultUnhealthyTaintKey),
-		suspectedTaintKey: ResolveTaintKey(suspectedKey, DefaultSuspectedTaintKey),
-		reservationTTL:    defaultReservationTTL,
-		nowFn:             time.Now,
-		poolNodes:         make(map[string]struct{}),
-		poolQuarantined:   make(map[string]struct{}),
-		unhealthySet:      make(map[string]struct{}),
-		suspectedSet:      make(map[string]struct{}),
-		reservations:      make(map[string]time.Time),
+		poolSelector:        poolSelector,
+		unhealthyTaintKey:   ResolveTaintKey(unhealthyKey, DefaultUnhealthyTaintKey),
+		suspectedTaintKey:   ResolveTaintKey(suspectedKey, DefaultSuspectedTaintKey),
+		maxUnhealthyPercent: 5,
+		minAllowed:          1,
+		reservationTTL:      defaultReservationTTL,
+		nowFn:               time.Now,
+		poolNodes:           make(map[string]struct{}),
+		poolQuarantined:     make(map[string]struct{}),
+		unhealthySet:        make(map[string]struct{}),
+		suspectedSet:        make(map[string]struct{}),
+		reservations:        make(map[string]time.Time),
 	}
+}
+
+// SetBudgetParams configures the blast-radius budget parameters used by PoolCapacity.
+func (t *PoolTracker) SetBudgetParams(maxPercent, minAllowed int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.maxUnhealthyPercent = maxPercent
+	t.minAllowed = minAllowed
 }
 
 // OnAdd implements toolscache.ResourceEventHandler.
@@ -143,6 +161,34 @@ func (t *PoolTracker) QuarantinedNodeCounts() (unhealthy, suspected int) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return len(t.unhealthySet), len(t.suspectedSet)
+}
+
+// PoolSize returns the current number of nodes in the tracked pool in O(1).
+func (t *PoolTracker) PoolSize() int {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return len(t.poolNodes)
+}
+
+// PoolQuarantinedCount returns the current number of quarantined nodes in the tracked pool in O(1).
+func (t *PoolTracker) PoolQuarantinedCount() int {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return len(t.poolQuarantined)
+}
+
+// PoolCapacity implements metrics.PoolCapacityProvider in O(1).
+func (t *PoolTracker) PoolCapacity() (totalNodes, budgetLimit int) {
+	t.mu.RLock()
+	total := len(t.poolNodes)
+	maxPct := t.maxUnhealthyPercent
+	minAllowed := t.minAllowed
+	t.mu.RUnlock()
+	if total == 0 {
+		return 0, 0
+	}
+	allowed, _ := BudgetLimit(total, maxPct, minAllowed)
+	return total, allowed
 }
 
 // Reserve checks the blast-radius budget in O(1) and atomically records an

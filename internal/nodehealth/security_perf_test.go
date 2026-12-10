@@ -112,13 +112,13 @@ func TestOutOfPoolNodeReportBlocked(t *testing.T) {
 	s := testScheme(t)
 	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 	gpuNode := makeNode(testNode1)
-	gpuNode.Labels = map[string]string{testPoolKey: "gpu"}
-	cpuNode := makeNode("cpu-1")
-	cpuNode.Labels = map[string]string{testPoolKey: "cpu"}
+	gpuNode.Labels = map[string]string{testPoolKey: testPoolGPU}
+	cpuNode := makeNode(testCPUNode1)
+	cpuNode.Labels = map[string]string{testPoolKey: testPoolCPU}
 	rep := &nhv1alpha1.NodeReport{
 		Name: "cpu-rep", CreationTimestamp: metav1.NewTime(now),
 		Spec: nhv1alpha1.NodeReportSpec{
-			NodeName:       "cpu-1",
+			NodeName:       testCPUNode1,
 			Severity:       nhv1alpha1.SeverityConfirmed,
 			SkipDiagnostic: true,
 			Reason:         "OutOfPoolAttempt",
@@ -130,7 +130,7 @@ func TestOutOfPoolNodeReportBlocked(t *testing.T) {
 		WithObjects(gpuNode, cpuNode, rep).
 		Build()
 
-	poolSel := labels.SelectorFromSet(labels.Set{testPoolKey: "gpu"})
+	poolSel := labels.SelectorFromSet(labels.Set{testPoolKey: testPoolGPU})
 	r := &NodeReportReconciler{
 		Client:       c,
 		Scheme:       s,
@@ -142,7 +142,7 @@ func TestOutOfPoolNodeReportBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gotCPU corev1.Node
-	if err := c.Get(context.Background(), types.NamespacedName{Name: "cpu-1"}, &gotCPU); err != nil {
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testCPUNode1}, &gotCPU); err != nil {
 		t.Fatal(err)
 	}
 	if HasTaint(&gotCPU, DefaultUnhealthyTaintKey) || HasTaint(&gotCPU, DefaultSuspectedTaintKey) {
@@ -303,7 +303,7 @@ func TestDiagnosticJobSecurityContextAndLongNames(t *testing.T) {
 	longReport := strings.Repeat("report-long-name-", 5) + "01"
 	rep := &nhv1alpha1.NodeReport{
 		Name: longReport, UID: types.UID("uid-12345"),
-		Spec: nhv1alpha1.NodeReportSpec{NodeName: longNode, Reason: "NCCLTimeout"},
+		Spec: nhv1alpha1.NodeReportSpec{NodeName: longNode, Reason: testNCCLReason},
 	}
 	r := &NodeReportReconciler{DiagnosticImage: testDiagImage}
 	job := r.buildDiagnosticJob(rep, defaultDiagNamespace, DiagnosticJobName(longReport))

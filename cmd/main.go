@@ -44,6 +44,7 @@ import (
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 	"github.com/scclabs/nodehealth/internal/metrics"
 	"github.com/scclabs/nodehealth/internal/nodehealth"
+	"github.com/scclabs/nodehealth/internal/notify"
 )
 
 var (
@@ -57,81 +58,156 @@ func init() {
 	utilruntime.Must(nhv1alpha1.AddToScheme(scheme))
 }
 
-func main() {
-	var (
-		metricsAddr              string
-		secureMetrics            bool
-		enableHTTP2              bool
-		probeAddr                string
-		enableLeaderElection     bool
-		unhealthyConditions      string
-		unhealthyTaintKey        string
-		suspectedTaintKey        string
-		poolSelectorStr          string
-		maxUnhealthyPercent      int
-		maxUnhealthyMin          int
-		autoClearHealthy         bool
-		allowControlPlane        bool
-		minDistinctTasks         int
-		aggregationWindow        time.Duration
-		diagnosticNamespace      string
-		diagnosticImage          string
-		diagnosticCommand        string
-		diagnosticGPUCount       int
-		diagnosticTimeoutSeconds int64
-		extraTolerationKeys      string
-		minMetricValue           float64
-		maxConcurrentReconciles  int
-		kubeAPIQPS               float64
-		kubeAPIBurst             int
-	)
+type managerConfig struct {
+	metricsAddr                string
+	secureMetrics              bool
+	enableHTTP2                bool
+	probeAddr                  string
+	enableLeaderElection       bool
+	unhealthyConditions        string
+	unhealthyTaintKey          string
+	suspectedTaintKey          string
+	poolSelectorStr            string
+	maxUnhealthyPercent        int
+	maxUnhealthyMin            int
+	autoClearHealthy           bool
+	allowControlPlane          bool
+	dryRun                     bool
+	reportTTL                  time.Duration
+	conditionHoldDuration      time.Duration
+	diagnosticCooldown         time.Duration
+	flappingWindow             time.Duration
+	maxDiagnosticsPerWindow    int
+	minDistinctTasks           int
+	aggregationWindow          time.Duration
+	diagnosticNamespace        string
+	diagnosticImage            string
+	diagnosticCommand          string
+	diagnosticGPUCount         int
+	diagnosticTimeoutSeconds   int64
+	diagnosticShmSize          string
+	diagnosticExtraResources   string
+	diagnosticAllowIPCLock     bool
+	diagnosticHostNetwork      bool
+	diagnosticImagePullSecrets string
+	diagnosticMetricOperator   string
+	extraTolerationKeys        string
+	minMetricValue             float64
+	clusterName                string
+	enableDrain                bool
+	maxConcurrentDrains        int
+	drainTimeout               time.Duration
+	drainSkipNamespaces        string
+	webhookURL                 string
+	webhookAllowHTTP           bool
+	webhookSecretFile          string
+	webhookEvents              string
+	webhookTimeout             time.Duration
+	maxConcurrentReconciles    int
+	kubeAPIQPS                 float64
+	kubeAPIBurst               int
+}
 
-	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
+type parsedConfig struct {
+	condRules []nodehealth.ConditionRule
+	poolSel   labels.Selector
+	extraRes  corev1.ResourceList
+	diagCmd   []string
+}
+
+func parseFlags() managerConfig {
+	var cfg managerConfig
+
+	flag.StringVar(&cfg.metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to (:8443 for HTTPS, :8080 for HTTP, or 0 to disable).")
-	flag.BoolVar(&secureMetrics, "metrics-secure", true,
+	flag.BoolVar(&cfg.secureMetrics, "metrics-secure", true,
 		"Serve the metrics endpoint securely via HTTPS with authentication/authorization.")
-	flag.BoolVar(&enableHTTP2, "enable-http2", false, "Enable HTTP/2 on the metrics server.")
-	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Health probe bind address.")
-	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election.")
-	flag.StringVar(&unhealthyConditions, "unhealthy-conditions", "GPUXidError=True,RDMALinkDown=True,GPUHealthy=False",
+	flag.BoolVar(&cfg.enableHTTP2, "enable-http2", false, "Enable HTTP/2 on the metrics server.")
+	flag.StringVar(&cfg.probeAddr, "health-probe-bind-address", ":8081", "Health probe bind address.")
+	flag.BoolVar(&cfg.enableLeaderElection, "leader-elect", false, "Enable leader election.")
+	flag.StringVar(&cfg.unhealthyConditions, "unhealthy-conditions", "GPUXidError=True,RDMALinkDown=True,GPUHealthy=False",
 		"Comma-separated deterministic NodeConditions that trigger permanent quarantine.")
-	flag.StringVar(&unhealthyTaintKey, "unhealthy-taint-key", nodehealth.DefaultUnhealthyTaintKey,
+	flag.StringVar(&cfg.unhealthyTaintKey, "unhealthy-taint-key", nodehealth.DefaultUnhealthyTaintKey,
 		"NoSchedule taint key applied to confirmed unhealthy nodes.")
-	flag.StringVar(&suspectedTaintKey, "suspected-taint-key", nodehealth.DefaultSuspectedTaintKey,
+	flag.StringVar(&cfg.suspectedTaintKey, "suspected-taint-key", nodehealth.DefaultSuspectedTaintKey,
 		"NoSchedule taint key applied while a suspected node undergoes diagnostic verification.")
-	flag.StringVar(&poolSelectorStr, "pool-selector", "",
+	flag.StringVar(&cfg.poolSelectorStr, "pool-selector", "",
 		"Optional label selector restricting the node pool (e.g. 'node-role.kubernetes.io/gpu=true').")
-	flag.IntVar(&maxUnhealthyPercent, "max-unhealthy-percent", 5,
+	flag.IntVar(&cfg.maxUnhealthyPercent, "max-unhealthy-percent", 5,
 		"Maximum percentage of pool nodes that may be automatically quarantined at once (1-100).")
-	flag.IntVar(&maxUnhealthyMin, "max-unhealthy-min", 1,
+	flag.IntVar(&cfg.maxUnhealthyMin, "max-unhealthy-min", 1,
 		"Minimum number of quarantined nodes allowed even in small pools.")
-	flag.BoolVar(&autoClearHealthy, "auto-clear-healthy", false,
+	flag.BoolVar(&cfg.autoClearHealthy, "auto-clear-healthy", false,
 		"Automatically remove unhealthy-taint-key when deterministic unhealthy conditions clear.")
-	flag.BoolVar(&allowControlPlane, "allow-control-plane", false,
+	flag.BoolVar(&cfg.allowControlPlane, "allow-control-plane", false,
 		"Allow quarantining control-plane/master nodes (disabled by default for cluster safety).")
-	flag.IntVar(&minDistinctTasks, "min-distinct-tasks", 2,
+	flag.BoolVar(&cfg.dryRun, "dry-run", false,
+		"Evaluate rules and budgets without mutating Node taints or launching diagnostic Jobs.")
+	flag.DurationVar(&cfg.reportTTL, "report-ttl", 72*time.Hour,
+		"TTL for automatically deleting terminal NodeReports (0 disables automatic GC).")
+	flag.DurationVar(&cfg.conditionHoldDuration, "condition-hold-duration", 0,
+		"Minimum duration a deterministic NodeCondition must remain unhealthy before quarantine.")
+	flag.DurationVar(&cfg.diagnosticCooldown, "diagnostic-cooldown", 0,
+		"Cooldown period after a node clears diagnostics before re-diagnosing suspected reports.")
+	flag.DurationVar(&cfg.flappingWindow, "flapping-window", 24*time.Hour,
+		"Time window for counting repeated diagnostic clearances to detect flapping nodes.")
+	flag.IntVar(&cfg.maxDiagnosticsPerWindow, "max-diagnostics-per-window", 0,
+		"Maximum diagnostic runs per node within flapping-window before halting auto-diagnostics (0 disables).")
+	flag.IntVar(&cfg.minDistinctTasks, "min-distinct-tasks", 2,
 		"Distinct task reports required within aggregation-window before quarantining a suspected node.")
-	flag.DurationVar(&aggregationWindow, "aggregation-window", 30*time.Minute,
+	flag.DurationVar(&cfg.aggregationWindow, "aggregation-window", 30*time.Minute,
 		"Time window for aggregating suspected NodeReports.")
-	flag.StringVar(&diagnosticNamespace, "diagnostic-namespace", "nodehealth-system",
+	flag.StringVar(&cfg.diagnosticNamespace, "diagnostic-namespace", "nodehealth-system",
 		"Namespace where diagnostic benchmark Jobs run.")
-	flag.StringVar(&diagnosticImage, "diagnostic-image", "",
+	flag.StringVar(&cfg.diagnosticImage, "diagnostic-image", "",
 		"Container image for active diagnostic benchmark Jobs.")
-	flag.StringVar(&diagnosticCommand, "diagnostic-command", "",
+	flag.StringVar(&cfg.diagnosticCommand, "diagnostic-command", "",
 		"Shell command executed by diagnostic benchmark Jobs (defaults to all_reduce_perf).")
-	flag.IntVar(&diagnosticGPUCount, "diagnostic-gpu-count", 0,
+	flag.IntVar(&cfg.diagnosticGPUCount, "diagnostic-gpu-count", 0,
 		"GPUs requested per diagnostic benchmark Job (0 for CPU/mock diagnostics).")
-	flag.Int64Var(&diagnosticTimeoutSeconds, "diagnostic-timeout-seconds", 300,
+	flag.Int64Var(&cfg.diagnosticTimeoutSeconds, "diagnostic-timeout-seconds", 300,
 		"ActiveDeadlineSeconds for diagnostic benchmark Jobs.")
-	flag.StringVar(&extraTolerationKeys, "extra-toleration-keys", "nvidia.com/gpu",
+	flag.StringVar(&cfg.diagnosticShmSize, "diagnostic-shm-size", "",
+		"Optional /dev/shm memory EmptyDir size limit for diagnostic Jobs (e.g. '2Gi').")
+	flag.StringVar(&cfg.diagnosticExtraResources, "diagnostic-extra-resources", "",
+		"Comma-separated extra k=v resources for diagnostic Jobs (e.g. 'rdma/rdma_shared_device_a=1').")
+	flag.BoolVar(&cfg.diagnosticAllowIPCLock, "diagnostic-allow-ipc-lock", false,
+		"Grant IPC_LOCK capability to diagnostic Jobs for RDMA/InfiniBand benchmarks.")
+	flag.BoolVar(&cfg.diagnosticHostNetwork, "diagnostic-host-network", false,
+		"Run diagnostic Jobs with hostNetwork=true for RDMA/InfiniBand benchmarks.")
+	flag.StringVar(&cfg.diagnosticImagePullSecrets, "diagnostic-image-pull-secrets", "",
+		"Comma-separated ImagePullSecret names for diagnostic Jobs.")
+	flag.StringVar(&cfg.diagnosticMetricOperator, "diagnostic-metric-operator", nodehealth.MetricOperatorGTE,
+		"Comparison operator for min-metric-value threshold: gte or lte.")
+	flag.StringVar(&cfg.extraTolerationKeys, "extra-toleration-keys", "nvidia.com/gpu",
 		"Comma-separated extra taint keys tolerated by diagnostic Jobs.")
-	flag.Float64Var(&minMetricValue, "min-metric-value", 0,
-		"Minimum benchmark metric required to clear a suspected node (0 skips threshold check).")
-	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 4,
+	flag.Float64Var(&cfg.minMetricValue, "min-metric-value", 0,
+		"Benchmark metric threshold required to clear a suspected node (0 skips threshold check).")
+	flag.StringVar(&cfg.clusterName, "cluster-name", "",
+		"Optional cluster identifier included in outbound webhook payloads.")
+	flag.BoolVar(&cfg.enableDrain, "enable-drain", false,
+		"Enable optional safe drain controller for confirmed unhealthy nodes only.")
+	flag.IntVar(&cfg.maxConcurrentDrains, "max-concurrent-drains", 2,
+		"Maximum number of unhealthy nodes drained concurrently when --enable-drain is true.")
+	flag.DurationVar(&cfg.drainTimeout, "drain-timeout", 30*time.Minute,
+		"Timeout per node for safe drain before marking DrainTimeout without force-deleting pods.")
+	flag.StringVar(&cfg.drainSkipNamespaces, "drain-skip-namespaces", "kube-system,nodehealth-system",
+		"Comma-separated namespaces skipped during safe drain.")
+	flag.StringVar(&cfg.webhookURL, "webhook-url", "",
+		"Optional webhook endpoint URL for asynchronous quarantine and drain notifications.")
+	flag.BoolVar(&cfg.webhookAllowHTTP, "webhook-allow-http", false,
+		"Allow plain HTTP webhook URLs (HTTPS is required by default).")
+	flag.StringVar(&cfg.webhookSecretFile, "webhook-secret-file", "",
+		"Optional file path containing the HMAC-SHA256 secret for webhook signing.")
+	flag.StringVar(&cfg.webhookEvents, "webhook-events", "",
+		"Comma-separated event names to deliver via webhook (defaults to quarantine/budget/diagnostic/drain events).")
+	flag.DurationVar(&cfg.webhookTimeout, "webhook-timeout", notify.DefaultTimeout,
+		"HTTP timeout for webhook delivery requests.")
+	flag.IntVar(&cfg.maxConcurrentReconciles, "max-concurrent-reconciles", 4,
 		"Maximum concurrent reconciles per controller.")
-	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50,
+	flag.Float64Var(&cfg.kubeAPIQPS, "kube-api-qps", 50,
 		"Client-side QPS limit for requests to the Kubernetes API server.")
-	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 100,
+	flag.IntVar(&cfg.kubeAPIBurst, "kube-api-burst", 100,
 		"Client-side burst limit for requests to the Kubernetes API server.")
 
 	opts := zap.Options{Development: false}
@@ -139,62 +215,124 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	return cfg
+}
 
-	if maxUnhealthyPercent < 0 || maxUnhealthyPercent > 100 {
-		setupLog.Error(nil, "Invalid flag: max-unhealthy-percent must be between 0 and 100", "value", maxUnhealthyPercent)
+func validateAndParseConfig(cfg managerConfig) parsedConfig {
+	if cfg.maxUnhealthyPercent < 0 || cfg.maxUnhealthyPercent > 100 {
+		setupLog.Error(nil, "Invalid flag: max-unhealthy-percent must be between 0 and 100", "value", cfg.maxUnhealthyPercent)
 		os.Exit(1)
 	}
-	if maxUnhealthyMin < 0 {
-		setupLog.Error(nil, "Invalid flag: max-unhealthy-min must be >= 0", "value", maxUnhealthyMin)
+	if cfg.maxUnhealthyMin < 0 {
+		setupLog.Error(nil, "Invalid flag: max-unhealthy-min must be >= 0", "value", cfg.maxUnhealthyMin)
 		os.Exit(1)
 	}
-	if kubeAPIQPS <= 0 || kubeAPIBurst <= 0 {
+	if cfg.kubeAPIQPS <= 0 || cfg.kubeAPIBurst <= 0 {
 		setupLog.Error(nil, "Invalid flag: kube-api-qps and kube-api-burst must be > 0")
 		os.Exit(1)
 	}
+	if cfg.diagnosticMetricOperator != "" &&
+		cfg.diagnosticMetricOperator != nodehealth.MetricOperatorGTE &&
+		cfg.diagnosticMetricOperator != nodehealth.MetricOperatorLTE {
+		setupLog.Error(nil, "Invalid flag: diagnostic-metric-operator must be gte or lte",
+			"value", cfg.diagnosticMetricOperator)
+		os.Exit(1)
+	}
 
-	condRules, err := nodehealth.ParseConditionRules(splitList(unhealthyConditions))
+	condRules, err := nodehealth.ParseConditionRules(splitList(cfg.unhealthyConditions))
 	if err != nil {
 		setupLog.Error(err, "Invalid flag", "flag", "unhealthy-conditions")
 		os.Exit(1)
 	}
 
 	var poolSel labels.Selector
-	if strings.TrimSpace(poolSelectorStr) != "" {
-		poolSel, err = labels.Parse(poolSelectorStr)
+	if strings.TrimSpace(cfg.poolSelectorStr) != "" {
+		poolSel, err = labels.Parse(cfg.poolSelectorStr)
 		if err != nil {
 			setupLog.Error(err, "Invalid flag", "flag", "pool-selector")
 			os.Exit(1)
 		}
 	}
 
+	extraRes, err := nodehealth.ParseResourceMap(splitList(cfg.diagnosticExtraResources))
+	if err != nil {
+		setupLog.Error(err, "Invalid flag", "flag", "diagnostic-extra-resources")
+		os.Exit(1)
+	}
+
+	var diagCmd []string
+	if strings.TrimSpace(cfg.diagnosticCommand) != "" {
+		diagCmd = []string{cfg.diagnosticCommand}
+	}
+
+	return parsedConfig{
+		condRules: condRules,
+		poolSel:   poolSel,
+		extraRes:  extraRes,
+		diagCmd:   diagCmd,
+	}
+}
+
+func buildNotifier(cfg managerConfig) (notify.Notifier, *notify.WebhookNotifier) {
+	if strings.TrimSpace(cfg.webhookURL) == "" {
+		return notify.NoopNotifier{}, nil
+	}
+	webhookNotifier, err := notify.NewWebhookNotifier(notify.WebhookConfig{
+		URL:         strings.TrimSpace(cfg.webhookURL),
+		AllowHTTP:   cfg.webhookAllowHTTP,
+		SecretFile:  strings.TrimSpace(cfg.webhookSecretFile),
+		Events:      splitList(cfg.webhookEvents),
+		Timeout:     cfg.webhookTimeout,
+		ClusterName: strings.TrimSpace(cfg.clusterName),
+		OnSent: func(ev, result string) {
+			metrics.WebhookEventsTotal.WithLabelValues(ev, result).Inc()
+		},
+		OnDropped: func(ev string) {
+			metrics.WebhookDroppedTotal.WithLabelValues(ev).Inc()
+		},
+	})
+	if err != nil {
+		setupLog.Error(err, "Invalid webhook configuration", "flag", "webhook-url")
+		os.Exit(1)
+	}
+	return webhookNotifier, webhookNotifier
+}
+
+func buildManagerOptions(cfg managerConfig) ctrl.Options {
 	var tlsOpts []func(*tls.Config)
-	if !enableHTTP2 {
+	if !cfg.enableHTTP2 {
 		tlsOpts = append(tlsOpts, func(c *tls.Config) {
 			c.NextProtos = []string{"http/1.1"}
 		})
 	}
 	metricsOpts := metricsserver.Options{
-		BindAddress:   metricsAddr,
-		SecureServing: secureMetrics,
+		BindAddress:   cfg.metricsAddr,
+		SecureServing: cfg.secureMetrics,
 		TLSOpts:       tlsOpts,
 	}
-	if secureMetrics {
+	if cfg.secureMetrics {
 		metricsOpts.FilterProvider = filters.WithAuthenticationAndAuthorization
 	}
-
-	restCfg := ctrl.GetConfigOrDie()
-	restCfg.QPS = float32(kubeAPIQPS)
-	restCfg.Burst = kubeAPIBurst
 
 	diagSelector := labels.SelectorFromSet(labels.Set{
 		nodehealth.ManagedByLabel: nodehealth.ManagedByValue,
 	})
-	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
+	podCacheCfg := cache.ByObject{
+		Namespaces: map[string]cache.Config{cfg.diagnosticNamespace: {}},
+		Label:      diagSelector,
+		Transform:  nodehealth.TransformPodForCache,
+	}
+	if cfg.enableDrain {
+		podCacheCfg = cache.ByObject{
+			Transform: nodehealth.TransformPodForDrainCache,
+		}
+	}
+
+	return ctrl.Options{
 		Scheme:                        scheme,
 		Metrics:                       metricsOpts,
-		HealthProbeBindAddress:        probeAddr,
-		LeaderElection:                enableLeaderElection,
+		HealthProbeBindAddress:        cfg.probeAddr,
+		LeaderElection:                cfg.enableLeaderElection,
 		LeaderElectionID:              "nodehealth.scclabs.dev",
 		LeaderElectionReleaseOnCancel: true,
 		Cache: cache.Options{
@@ -203,30 +341,33 @@ func main() {
 				&corev1.Node{}: {
 					Transform: nodehealth.TransformNodeForCache,
 				},
-				&corev1.Pod{}: {
-					Namespaces: map[string]cache.Config{diagnosticNamespace: {}},
-					Label:      diagSelector,
-					Transform:  nodehealth.TransformPodForCache,
-				},
+				&corev1.Pod{}: podCacheCfg,
 				&batchv1.Job{}: {
-					Namespaces: map[string]cache.Config{diagnosticNamespace: {}},
+					Namespaces: map[string]cache.Config{cfg.diagnosticNamespace: {}},
 					Label:      diagSelector,
 				},
 			},
 		},
-	})
-	if err != nil {
-		setupLog.Error(err, "Failed to start nodehealth manager")
-		os.Exit(1)
 	}
+}
 
-	poolTracker := nodehealth.NewPoolTracker(poolSel, unhealthyTaintKey, suspectedTaintKey)
-	reportTracker := nodehealth.NewReportTracker()
+func registerTrackerHandlers(
+	mgr ctrl.Manager,
+	policyStore *nodehealth.PolicyStore,
+	reportTracker *nodehealth.ReportTracker,
+) {
 	if nodeInformer, err := mgr.GetCache().GetInformer(context.Background(), &corev1.Node{}); err != nil {
 		setupLog.Error(err, "Failed to register Node informer handler")
 		os.Exit(1)
-	} else if _, err := nodeInformer.AddEventHandler(poolTracker); err != nil {
-		setupLog.Error(err, "Failed to attach PoolTracker to Node informer")
+	} else if _, err := nodeInformer.AddEventHandler(policyStore.NodeEventHandler()); err != nil {
+		setupLog.Error(err, "Failed to attach PolicyStore to Node informer")
+		os.Exit(1)
+	}
+	if polInformer, err := mgr.GetCache().GetInformer(context.Background(), &nhv1alpha1.NodeHealthPolicy{}); err != nil {
+		setupLog.Error(err, "Failed to register NodeHealthPolicy informer handler")
+		os.Exit(1)
+	} else if _, err := polInformer.AddEventHandler(policyStore); err != nil {
+		setupLog.Error(err, "Failed to attach PolicyStore to NodeHealthPolicy informer")
 		os.Exit(1)
 	}
 	if repInformer, err := mgr.GetCache().GetInformer(context.Background(), &nhv1alpha1.NodeReport{}); err != nil {
@@ -236,8 +377,170 @@ func main() {
 		setupLog.Error(err, "Failed to attach ReportTracker to NodeReport informer")
 		os.Exit(1)
 	}
+}
 
-	metrics.Register(mgr.GetCache(), poolTracker, reportTracker, unhealthyTaintKey, suspectedTaintKey)
+func setupControllers(
+	mgr ctrl.Manager,
+	cfg managerConfig,
+	parsed parsedConfig,
+	budget nodehealth.QuarantineBudget,
+	policyStore *nodehealth.PolicyStore,
+	notifier notify.Notifier,
+	podLogReader nodehealth.PodLogReader,
+) {
+	if err := (&nodehealth.NodeConditionReconciler{
+		Client:                  mgr.GetClient(),
+		UnhealthyConditions:     parsed.condRules,
+		ConditionHoldDuration:   cfg.conditionHoldDuration,
+		UnhealthyTaintKey:       cfg.unhealthyTaintKey,
+		PoolSelector:            parsed.poolSel,
+		Budget:                  budget,
+		AutoClearHealthy:        cfg.autoClearHealthy,
+		AllowControlPlane:       cfg.allowControlPlane,
+		DryRun:                  cfg.dryRun,
+		Policies:                policyStore,
+		Notifier:                notifier,
+		MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-conditions")
+		os.Exit(1)
+	}
+
+	if err := (&nodehealth.NodeReportReconciler{
+		Client:                     mgr.GetClient(),
+		Scheme:                     mgr.GetScheme(),
+		LogReader:                  podLogReader,
+		MinDistinctTasks:           cfg.minDistinctTasks,
+		AggregationWindow:          cfg.aggregationWindow,
+		UnhealthyConditions:        parsed.condRules,
+		UnhealthyTaintKey:          cfg.unhealthyTaintKey,
+		SuspectedTaintKey:          cfg.suspectedTaintKey,
+		PoolSelector:               parsed.poolSel,
+		AllowControlPlane:          cfg.allowControlPlane,
+		DryRun:                     cfg.dryRun,
+		ReportTTL:                  cfg.reportTTL,
+		DiagnosticCooldown:         cfg.diagnosticCooldown,
+		FlappingWindow:             cfg.flappingWindow,
+		MaxDiagnosticsPerWindow:    cfg.maxDiagnosticsPerWindow,
+		Budget:                     budget,
+		Policies:                   policyStore,
+		Notifier:                   notifier,
+		DiagnosticNamespace:        cfg.diagnosticNamespace,
+		DiagnosticImage:            cfg.diagnosticImage,
+		DiagnosticCommand:          parsed.diagCmd,
+		DiagnosticGPUCount:         int32(cfg.diagnosticGPUCount),
+		DiagnosticTimeoutSeconds:   cfg.diagnosticTimeoutSeconds,
+		DiagnosticShmSize:          cfg.diagnosticShmSize,
+		DiagnosticExtraResources:   parsed.extraRes,
+		DiagnosticAllowIPCLock:     cfg.diagnosticAllowIPCLock,
+		DiagnosticHostNetwork:      cfg.diagnosticHostNetwork,
+		DiagnosticImagePullSecrets: splitList(cfg.diagnosticImagePullSecrets),
+		MetricOperator:             cfg.diagnosticMetricOperator,
+		ExtraTolerationKeys:        splitList(cfg.extraTolerationKeys),
+		MinMetricValue:             cfg.minMetricValue,
+		MaxConcurrentReconciles:    cfg.maxConcurrentReconciles,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-reports")
+		os.Exit(1)
+	}
+
+	if err := (&nodehealth.NodeHealthPolicyReconciler{
+		Client:   mgr.GetClient(),
+		Policies: policyStore,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-policies")
+		os.Exit(1)
+	}
+
+	if cfg.enableDrain {
+		if err := (&nodehealth.NodeDrainReconciler{
+			Client:                  mgr.GetClient(),
+			UnhealthyTaintKey:       cfg.unhealthyTaintKey,
+			PoolSelector:            parsed.poolSel,
+			AllowControlPlane:       cfg.allowControlPlane,
+			MaxConcurrentDrains:     cfg.maxConcurrentDrains,
+			DrainTimeout:            cfg.drainTimeout,
+			SkipNamespaces:          splitList(cfg.drainSkipNamespaces),
+			MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
+			OnDrained: func(nodeName, result, msg string) {
+				if result == "succeeded" {
+					notifier.Notify(notify.EventPayload{
+						Event:   notify.EventNodeDrained,
+						Node:    nodeName,
+						Layer:   "L3",
+						Reason:  "NodeDrained",
+						Message: msg,
+					})
+				}
+			},
+		}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-drain")
+			os.Exit(1)
+		}
+	}
+}
+
+func main() {
+	cfg := parseFlags()
+	parsed := validateAndParseConfig(cfg)
+	notifier, webhookNotifier := buildNotifier(cfg)
+
+	restCfg := ctrl.GetConfigOrDie()
+	restCfg.QPS = float32(cfg.kubeAPIQPS)
+	restCfg.Burst = cfg.kubeAPIBurst
+
+	mgr, err := ctrl.NewManager(restCfg, buildManagerOptions(cfg))
+	if err != nil {
+		setupLog.Error(err, "Failed to start nodehealth manager")
+		os.Exit(1)
+	}
+
+	if webhookNotifier != nil {
+		if err := mgr.Add(webhookNotifier); err != nil {
+			setupLog.Error(err, "Failed to register webhook notifier runnable")
+			os.Exit(1)
+		}
+	}
+
+	poolTracker := nodehealth.NewPoolTracker(parsed.poolSel, cfg.unhealthyTaintKey, cfg.suspectedTaintKey)
+	poolTracker.SetBudgetParams(cfg.maxUnhealthyPercent, cfg.maxUnhealthyMin)
+	budget := nodehealth.QuarantineBudget{
+		MaxUnhealthyPercent: cfg.maxUnhealthyPercent,
+		MinAllowed:          cfg.maxUnhealthyMin,
+		PoolSelector:        parsed.poolSel,
+		UnhealthyTaintKey:   cfg.unhealthyTaintKey,
+		SuspectedTaintKey:   cfg.suspectedTaintKey,
+		Tracker:             poolTracker,
+	}
+	defaultPolicy := nodehealth.ResolvedPolicy{
+		UnhealthyConditions:     parsed.condRules,
+		ConditionHoldDuration:   cfg.conditionHoldDuration,
+		AutoClearHealthy:        cfg.autoClearHealthy,
+		Budget:                  budget,
+		MinDistinctTasks:        cfg.minDistinctTasks,
+		AggregationWindow:       cfg.aggregationWindow,
+		DiagnosticCooldown:      cfg.diagnosticCooldown,
+		FlappingWindow:          cfg.flappingWindow,
+		MaxDiagnosticsPerWindow: cfg.maxDiagnosticsPerWindow,
+		DefaultProfile: nodehealth.DiagnosticProfileConfig{
+			Image:            cfg.diagnosticImage,
+			Command:          parsed.diagCmd,
+			GPUCount:         int32(cfg.diagnosticGPUCount),
+			ShmSize:          cfg.diagnosticShmSize,
+			ExtraResources:   parsed.extraRes,
+			AllowIPCLock:     cfg.diagnosticAllowIPCLock,
+			HostNetwork:      cfg.diagnosticHostNetwork,
+			ImagePullSecrets: splitList(cfg.diagnosticImagePullSecrets),
+			TimeoutSeconds:   cfg.diagnosticTimeoutSeconds,
+			MinMetricValue:   cfg.minMetricValue,
+			MetricOperator:   cfg.diagnosticMetricOperator,
+		},
+	}
+	policyStore := nodehealth.NewPolicyStore(defaultPolicy, poolTracker)
+	reportTracker := nodehealth.NewReportTracker()
+
+	registerTrackerHandlers(mgr, policyStore, reportTracker)
+	metrics.Register(mgr.GetCache(), policyStore, reportTracker, cfg.unhealthyTaintKey, cfg.suspectedTaintKey)
 
 	kubeClient, err := kubernetes.NewForConfig(mgr.GetConfig())
 	if err != nil {
@@ -256,56 +559,7 @@ func main() {
 		return string(raw), nil
 	}
 
-	budget := nodehealth.QuarantineBudget{
-		MaxUnhealthyPercent: maxUnhealthyPercent,
-		MinAllowed:          maxUnhealthyMin,
-		PoolSelector:        poolSel,
-		UnhealthyTaintKey:   unhealthyTaintKey,
-		SuspectedTaintKey:   suspectedTaintKey,
-		Tracker:             poolTracker,
-	}
-
-	if err := (&nodehealth.NodeConditionReconciler{
-		Client:                  mgr.GetClient(),
-		UnhealthyConditions:     condRules,
-		UnhealthyTaintKey:       unhealthyTaintKey,
-		PoolSelector:            poolSel,
-		Budget:                  budget,
-		AutoClearHealthy:        autoClearHealthy,
-		AllowControlPlane:       allowControlPlane,
-		MaxConcurrentReconciles: maxConcurrentReconciles,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-conditions")
-		os.Exit(1)
-	}
-
-	var diagCmd []string
-	if strings.TrimSpace(diagnosticCommand) != "" {
-		diagCmd = []string{diagnosticCommand}
-	}
-	if err := (&nodehealth.NodeReportReconciler{
-		Client:                   mgr.GetClient(),
-		Scheme:                   mgr.GetScheme(),
-		LogReader:                podLogReader,
-		MinDistinctTasks:         minDistinctTasks,
-		AggregationWindow:        aggregationWindow,
-		UnhealthyTaintKey:        unhealthyTaintKey,
-		SuspectedTaintKey:        suspectedTaintKey,
-		PoolSelector:             poolSel,
-		AllowControlPlane:        allowControlPlane,
-		Budget:                   budget,
-		DiagnosticNamespace:      diagnosticNamespace,
-		DiagnosticImage:          diagnosticImage,
-		DiagnosticCommand:        diagCmd,
-		DiagnosticGPUCount:       int32(diagnosticGPUCount),
-		DiagnosticTimeoutSeconds: diagnosticTimeoutSeconds,
-		ExtraTolerationKeys:      splitList(extraTolerationKeys),
-		MinMetricValue:           minMetricValue,
-		MaxConcurrentReconciles:  maxConcurrentReconciles,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-reports")
-		os.Exit(1)
-	}
+	setupControllers(mgr, cfg, parsed, budget, policyStore, notifier, podLogReader)
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")
@@ -317,9 +571,11 @@ func main() {
 	}
 
 	setupLog.Info("Starting nodehealth manager",
-		"unhealthyConditions", unhealthyConditions,
-		"maxUnhealthyPercent", maxUnhealthyPercent,
-		"minDistinctTasks", minDistinctTasks)
+		"unhealthyConditions", cfg.unhealthyConditions,
+		"maxUnhealthyPercent", cfg.maxUnhealthyPercent,
+		"minDistinctTasks", cfg.minDistinctTasks,
+		"dryRun", cfg.dryRun,
+		"enableDrain", cfg.enableDrain)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run nodehealth manager")
 		os.Exit(1)
@@ -329,7 +585,8 @@ func main() {
 func splitList(v string) []string {
 	out := []string{}
 	for part := range strings.SplitSeq(v, ",") {
-		if p := strings.TrimSpace(part); p != "" {
+		p := strings.TrimSpace(part)
+		if p != "" {
 			out = append(out, p)
 		}
 	}

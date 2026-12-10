@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -54,6 +55,24 @@ const (
 	// TaintValueTrue is the default value written to quarantine taints.
 	TaintValueTrue = "true"
 
+	// ExemptAnnotation exempts a node from automatic L1/L2/L3 quarantine when set to "true".
+	ExemptAnnotation = "nodehealth.scclabs.dev/exempt"
+
+	// QuarantineReasonAnnotation records the fault reason that triggered node quarantine.
+	QuarantineReasonAnnotation = "nodehealth.scclabs.dev/quarantine-reason"
+
+	// QuarantineSourceAnnotation records the controller layer or report that triggered quarantine.
+	QuarantineSourceAnnotation = "nodehealth.scclabs.dev/quarantine-source"
+
+	// QuarantinedAtAnnotation records the RFC3339 timestamp when quarantine was applied.
+	QuarantinedAtAnnotation = "nodehealth.scclabs.dev/quarantined-at"
+
+	// LastClearedAtAnnotation records the RFC3339 timestamp of the last Cleared diagnostic verdict.
+	LastClearedAtAnnotation = "nodehealth.scclabs.dev/last-cleared-at"
+
+	// DiagHistoryAnnotation stores comma-separated RFC3339 timestamps of recent diagnostic clearances.
+	DiagHistoryAnnotation = "nodehealth.scclabs.dev/diag-history"
+
 	controlPlaneRoleLabel = "node-role.kubernetes.io/control-plane"
 	legacyMasterRoleLabel = "node-role.kubernetes.io/master"
 )
@@ -76,6 +95,138 @@ func IsControlPlaneNode(node *corev1.Node) bool {
 	}
 	_, ok := node.Labels[legacyMasterRoleLabel]
 	return ok
+}
+
+// IsExemptNode reports whether node carries the quarantine exemption annotation set to "true".
+func IsExemptNode(node *corev1.Node) bool {
+	if node == nil || len(node.Annotations) == 0 {
+		return false
+	}
+	return node.Annotations[ExemptAnnotation] == "true"
+}
+
+// SetQuarantineAnnotations writes quarantine provenance annotations on node,
+// returning true if any annotation was added or modified.
+func SetQuarantineAnnotations(node *corev1.Node, reason, source string, now time.Time) bool {
+	if node == nil {
+		return false
+	}
+	if node.Annotations == nil {
+		node.Annotations = make(map[string]string, 3)
+	}
+	changed := false
+	if node.Annotations[QuarantineReasonAnnotation] != reason {
+		node.Annotations[QuarantineReasonAnnotation] = reason
+		changed = true
+	}
+	if node.Annotations[QuarantineSourceAnnotation] != source {
+		node.Annotations[QuarantineSourceAnnotation] = source
+		changed = true
+	}
+	ts := now.UTC().Format(time.RFC3339)
+	if node.Annotations[QuarantinedAtAnnotation] == "" || changed {
+		if node.Annotations[QuarantinedAtAnnotation] != ts {
+			node.Annotations[QuarantinedAtAnnotation] = ts
+			changed = true
+		}
+	}
+	return changed
+}
+
+// ClearQuarantineAnnotations removes quarantine provenance annotations from node,
+// returning true if any annotation was removed.
+func ClearQuarantineAnnotations(node *corev1.Node) bool {
+	if node == nil || len(node.Annotations) == 0 {
+		return false
+	}
+	changed := false
+	for _, key := range []string{QuarantineReasonAnnotation, QuarantineSourceAnnotation, QuarantinedAtAnnotation} {
+		if _, exists := node.Annotations[key]; exists {
+			delete(node.Annotations, key)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// RecordDiagnosticClear records the clearance timestamp in LastClearedAtAnnotation
+// and appends it to the pruned comma-separated DiagHistoryAnnotation.
+func RecordDiagnosticClear(node *corev1.Node, now time.Time, window time.Duration, maxKeep int) {
+	if node == nil {
+		return
+	}
+	if node.Annotations == nil {
+		node.Annotations = make(map[string]string, 2)
+	}
+	nowUTC := now.UTC()
+	nowStr := nowUTC.Format(time.RFC3339)
+	node.Annotations[LastClearedAtAnnotation] = nowStr
+
+	var kept []string
+	if raw := strings.TrimSpace(node.Annotations[DiagHistoryAnnotation]); raw != "" {
+		for entry := range strings.SplitSeq(raw, ",") {
+			s := strings.TrimSpace(entry)
+			if s == "" {
+				continue
+			}
+			ts, err := time.Parse(time.RFC3339, s)
+			if err != nil {
+				continue
+			}
+			if window > 0 && nowUTC.Sub(ts) > window {
+				continue
+			}
+			kept = append(kept, ts.UTC().Format(time.RFC3339))
+		}
+	}
+	kept = append(kept, nowStr)
+	if maxKeep > 0 && len(kept) > maxKeep {
+		kept = kept[len(kept)-maxKeep:]
+	}
+	node.Annotations[DiagHistoryAnnotation] = strings.Join(kept, ",")
+}
+
+// RecentDiagnosticCount counts timestamps in DiagHistoryAnnotation within window of now.
+func RecentDiagnosticCount(node *corev1.Node, now time.Time, window time.Duration) int {
+	if node == nil || len(node.Annotations) == 0 {
+		return 0
+	}
+	raw := strings.TrimSpace(node.Annotations[DiagHistoryAnnotation])
+	if raw == "" {
+		return 0
+	}
+	nowUTC := now.UTC()
+	count := 0
+	for entry := range strings.SplitSeq(raw, ",") {
+		s := strings.TrimSpace(entry)
+		if s == "" {
+			continue
+		}
+		ts, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			continue
+		}
+		if window <= 0 || nowUTC.Sub(ts) <= window {
+			count++
+		}
+	}
+	return count
+}
+
+// LastClearedAt parses LastClearedAtAnnotation on node, if present and valid.
+func LastClearedAt(node *corev1.Node) (time.Time, bool) {
+	if node == nil || len(node.Annotations) == 0 {
+		return time.Time{}, false
+	}
+	raw := strings.TrimSpace(node.Annotations[LastClearedAtAnnotation])
+	if raw == "" {
+		return time.Time{}, false
+	}
+	ts, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return ts, true
 }
 
 // BudgetLimit computes the maximum number of nodes allowed to be quarantined for a pool of size total.
@@ -137,16 +288,26 @@ func ParseConditionRules(entries []string) ([]ConditionRule, error) {
 	return rules, nil
 }
 
-// MatchesUnhealthyCondition returns the first matching unhealthy condition rule, if any.
-func MatchesUnhealthyCondition(node *corev1.Node, rules []ConditionRule) (ConditionRule, bool) {
+// MatchesUnhealthyConditionWithDetail returns the first matching unhealthy condition rule
+// together with the matched NodeCondition, if any.
+func MatchesUnhealthyConditionWithDetail(node *corev1.Node, rules []ConditionRule) (ConditionRule, corev1.NodeCondition, bool) {
+	if node == nil {
+		return ConditionRule{}, corev1.NodeCondition{}, false
+	}
 	for _, rule := range rules {
 		for _, c := range node.Status.Conditions {
 			if c.Type == rule.Type && c.Status == rule.UnhealthyStatus {
-				return rule, true
+				return rule, c, true
 			}
 		}
 	}
-	return ConditionRule{}, false
+	return ConditionRule{}, corev1.NodeCondition{}, false
+}
+
+// MatchesUnhealthyCondition returns the first matching unhealthy condition rule, if any.
+func MatchesUnhealthyCondition(node *corev1.Node, rules []ConditionRule) (ConditionRule, bool) {
+	rule, _, ok := MatchesUnhealthyConditionWithDetail(node, rules)
+	return rule, ok
 }
 
 // QuarantineBudget bounds the fraction of pool nodes that may be automatically

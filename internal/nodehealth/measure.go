@@ -20,16 +20,25 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 )
 
 const (
+	// MetricOperatorGTE requires the measured metric to be >= threshold (e.g. bandwidth).
+	MetricOperatorGTE = "gte"
+
+	// MetricOperatorLTE requires the measured metric to be <= threshold (e.g. latency, error count).
+	MetricOperatorLTE = "lte"
+
 	ncclSummaryLabel = "Avg bus bandwidth"
 	defaultNCCLUnit  = "GB/s"
 	maxK8sNameLen    = 63
@@ -195,6 +204,80 @@ func parseNCCLSummary(line string) (*nhv1alpha1.DiagnosticMetric, bool) {
 		Value: strconv.FormatFloat(val, 'f', -1, 64),
 		Unit:  defaultNCCLUnit,
 	}, true
+}
+
+// ParseAllDiagnosticMetrics extracts all reported diagnostic measurements (JSON
+// metric markers or nccl-tests summary lines) from container output in chronological order.
+func ParseAllDiagnosticMetrics(output string) []nhv1alpha1.DiagnosticMetric {
+	var metrics []nhv1alpha1.DiagnosticMetric
+	rem := output
+	for rem != "" {
+		idx := strings.IndexByte(rem, '\n')
+		var raw string
+		if idx >= 0 {
+			raw = rem[:idx]
+			rem = rem[idx+1:]
+		} else {
+			raw = rem
+			rem = ""
+		}
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "{") {
+			if m, ok := parseJSONMarker(line); ok {
+				metrics = append(metrics, *m)
+			}
+			continue
+		}
+		if m, ok := parseNCCLSummary(line); ok {
+			metrics = append(metrics, *m)
+		}
+	}
+	return metrics
+}
+
+// CompareMetric evaluates val against threshold using operator ("lte" for <=,
+// "" or "gte" for >=).
+func CompareMetric(val, threshold float64, operator string) bool {
+	if strings.EqualFold(strings.TrimSpace(operator), MetricOperatorLTE) {
+		return val <= threshold
+	}
+	return val >= threshold
+}
+
+// ParseResourceMap parses k=v resource strings (e.g. "rdma/rdma_shared_device_a=1")
+// into a Kubernetes ResourceList.
+func ParseResourceMap(entries []string) (corev1.ResourceList, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	var out corev1.ResourceList
+	for _, raw := range entries {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(s, "=")
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if !ok || k == "" || v == "" {
+			return nil, fmt.Errorf("invalid resource entry %q: expected key=value", raw)
+		}
+		qty, err := resource.ParseQuantity(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid resource quantity for %q: %w", k, err)
+		}
+		if qty.Sign() < 0 {
+			return nil, fmt.Errorf("invalid resource quantity for %q: must be non-negative", k)
+		}
+		if out == nil {
+			out = make(corev1.ResourceList, len(entries))
+		}
+		out[corev1.ResourceName(k)] = qty
+	}
+	return out, nil
 }
 
 // ParseFloat parses a finite floating-point metric string.

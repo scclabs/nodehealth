@@ -1,0 +1,624 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package notify
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+)
+
+const testWebhookURL = "https://hooks.example.com/events"
+
+func TestNewWebhookNotifierURLValidation(t *testing.T) {
+	tests := []struct {
+		name      string
+		url       string
+		allowHTTP bool
+		wantErr   bool
+	}{
+		{
+			name:    "empty url rejected",
+			url:     "",
+			wantErr: true,
+		},
+		{
+			name:    "missing host rejected",
+			url:     "https://",
+			wantErr: true,
+		},
+		{
+			name:    "unsupported scheme rejected",
+			url:     "ftp://hooks.example.com/events",
+			wantErr: true,
+		},
+		{
+			name:      "http rejected by default",
+			url:       "http://hooks.example.com/events",
+			allowHTTP: false,
+			wantErr:   true,
+		},
+		{
+			name:      "http allowed when AllowHTTP is true",
+			url:       "http://hooks.example.com/events",
+			allowHTTP: true,
+			wantErr:   false,
+		},
+		{
+			name:      "https allowed by default",
+			url:       testWebhookURL,
+			allowHTTP: false,
+			wantErr:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			n, err := NewWebhookNotifier(WebhookConfig{
+				URL:       tc.url,
+				AllowHTTP: tc.allowHTTP,
+			})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for url %q (allowHTTP=%v), got nil", tc.url, tc.allowHTTP)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for url %q (allowHTTP=%v): %v", tc.url, tc.allowHTTP, err)
+			}
+			if n == nil {
+				t.Fatal("expected non-nil WebhookNotifier")
+			}
+		})
+	}
+}
+
+func TestNewWebhookNotifierSecretFileValidation(t *testing.T) {
+	t.Run("missing secret file returns error", func(t *testing.T) {
+		_, err := NewWebhookNotifier(WebhookConfig{
+			URL:        testWebhookURL,
+			SecretFile: filepath.Join(t.TempDir(), "does-not-exist"),
+		})
+		if err == nil {
+			t.Fatal("expected error for missing secret file")
+		}
+	})
+
+	t.Run("whitespace-only secret file returns error", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "empty-secret")
+		if err := os.WriteFile(path, []byte("   \n\t "), 0o600); err != nil {
+			t.Fatalf("write secret file: %v", err)
+		}
+		_, err := NewWebhookNotifier(WebhookConfig{
+			URL:        testWebhookURL,
+			SecretFile: path,
+		})
+		if err == nil {
+			t.Fatal("expected error for empty secret file")
+		}
+	})
+}
+
+func TestWebhookPayloadFormatAndHMACSignature(t *testing.T) {
+	const rawSecret = "super-secret-signing-key"
+	secretPath := filepath.Join(t.TempDir(), "webhook-secret")
+	if err := os.WriteFile(secretPath, []byte("  "+rawSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+
+	type receivedReq struct {
+		body        []byte
+		contentType string
+		eventHeader string
+		signature   string
+	}
+	gotCh := make(chan receivedReq, 1)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		gotCh <- receivedReq{
+			body:        body,
+			contentType: r.Header.Get("Content-Type"),
+			eventHeader: r.Header.Get(EventHeader),
+			signature:   r.Header.Get(SignatureHeader),
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	fixedNow := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	sentCh := make(chan string, 1)
+
+	notifier, err := NewWebhookNotifier(WebhookConfig{
+		URL:         srv.URL,
+		SecretFile:  secretPath,
+		ClusterName: "prod-gpu-01",
+		HTTPClient:  srv.Client(),
+		Now:         func() time.Time { return fixedNow },
+		OnSent: func(event, result string) {
+			sentCh <- event + ":" + result
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- notifier.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Start returned error: %v", err)
+		}
+	}()
+
+	metric := &nhv1alpha1.DiagnosticMetric{
+		Name:  "avg-bus-bandwidth",
+		Value: "82.4",
+		Unit:  "GB/s",
+	}
+	notifier.Notify(EventPayload{
+		Event:   EventNodeQuarantined,
+		Node:    "gpu-node-042",
+		Layer:   "L3",
+		Reason:  "NCCLTimeout",
+		Report:  "nr-gpu-node-042-abc",
+		Metric:  metric,
+		Message: "Diagnostic metric avg-bus-bandwidth=82.4 GB/s below threshold 200.00; node quarantined",
+	})
+
+	var rec receivedReq
+	select {
+	case rec = <-gotCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for webhook request")
+	}
+
+	if rec.contentType != "application/json" {
+		t.Fatalf("expected Content-Type application/json, got %q", rec.contentType)
+	}
+	if rec.eventHeader != EventNodeQuarantined {
+		t.Fatalf("expected %s=%q, got %q", EventHeader, EventNodeQuarantined, rec.eventHeader)
+	}
+
+	// Independently compute expected HMAC-SHA256 signature.
+	mac := hmac.New(sha256.New, []byte(rawSecret))
+	_, _ = mac.Write(rec.body)
+	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if rec.signature != wantSig {
+		t.Fatalf("signature mismatch: got %q, want %q", rec.signature, wantSig)
+	}
+
+	var decoded EventPayload
+	if err := json.Unmarshal(rec.body, &decoded); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if decoded.Version != DefaultPayloadVersion {
+		t.Errorf("version = %q, want %q", decoded.Version, DefaultPayloadVersion)
+	}
+	if decoded.Event != EventNodeQuarantined {
+		t.Errorf("event = %q, want %q", decoded.Event, EventNodeQuarantined)
+	}
+	if !decoded.Timestamp.Equal(fixedNow) {
+		t.Errorf("timestamp = %v, want %v", decoded.Timestamp, fixedNow)
+	}
+	if decoded.Cluster != "prod-gpu-01" {
+		t.Errorf("cluster = %q, want %q", decoded.Cluster, "prod-gpu-01")
+	}
+	if decoded.Node != "gpu-node-042" {
+		t.Errorf("node = %q, want %q", decoded.Node, "gpu-node-042")
+	}
+	if decoded.Layer != "L3" {
+		t.Errorf("layer = %q, want %q", decoded.Layer, "L3")
+	}
+	if decoded.Reason != "NCCLTimeout" {
+		t.Errorf("reason = %q, want %q", decoded.Reason, "NCCLTimeout")
+	}
+	if decoded.Report != "nr-gpu-node-042-abc" {
+		t.Errorf("report = %q, want %q", decoded.Report, "nr-gpu-node-042-abc")
+	}
+	if decoded.Metric == nil || decoded.Metric.Name != "avg-bus-bandwidth" || decoded.Metric.Value != "82.4" || decoded.Metric.Unit != "GB/s" {
+		t.Errorf("unexpected metric: %+v", decoded.Metric)
+	}
+	if decoded.Message == "" {
+		t.Error("expected non-empty message")
+	}
+
+	select {
+	case got := <-sentCh:
+		if got != EventNodeQuarantined+":"+ResultSucceeded {
+			t.Fatalf("OnSent = %q, want %q", got, EventNodeQuarantined+":"+ResultSucceeded)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnSent callback")
+	}
+}
+
+func TestWebhookEventFiltering(t *testing.T) {
+	var received []string
+	var mu sync.Mutex
+	gotCh := make(chan string, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ev := r.Header.Get(EventHeader)
+		mu.Lock()
+		received = append(received, ev)
+		mu.Unlock()
+		gotCh <- ev
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var droppedCount atomic.Int32
+	notifier, err := NewWebhookNotifier(WebhookConfig{
+		URL:       srv.URL,
+		AllowHTTP: true,
+		Events:    []string{EventNodeQuarantined, EventDiagnosticFailed},
+		OnDropped: func(string) {
+			droppedCount.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- notifier.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	notifier.Notify(EventPayload{Event: EventNodeDrained, Node: "n1"})
+	notifier.Notify(EventPayload{Event: "UnrelatedEvent", Node: "n2"})
+	notifier.Notify(EventPayload{Event: EventNodeQuarantined, Node: "n3"})
+	notifier.Notify(EventPayload{Event: EventDiagnosticFailed, Node: "n4"})
+
+	for i := range 2 {
+		select {
+		case <-gotCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for filtered event %d", i+1)
+		}
+	}
+
+	if droppedCount.Load() != 0 {
+		t.Fatalf("expected 0 dropped events for filtered events, got %d", droppedCount.Load())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 2 || received[0] != EventNodeQuarantined || received[1] != EventDiagnosticFailed {
+		t.Fatalf("unexpected received events: %v", received)
+	}
+}
+
+func TestWebhookRetryOn5xxAndSuccess(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	resultCh := make(chan string, 1)
+	notifier, err := NewWebhookNotifier(WebhookConfig{
+		URL:            srv.URL,
+		AllowHTTP:      true,
+		MaxAttempts:    3,
+		InitialBackoff: 5 * time.Millisecond,
+		OnSent: func(_, result string) {
+			resultCh <- result
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- notifier.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	notifier.Notify(EventPayload{
+		Event: EventNodeQuarantined,
+		Node:  "gpu-node-1",
+	})
+
+	select {
+	case res := <-resultCh:
+		if res != ResultSucceeded {
+			t.Fatalf("expected result %q after retry, got %q", ResultSucceeded, res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for retry completion")
+	}
+
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("expected 3 attempts, got %d", got)
+	}
+}
+
+func TestWebhookRedirectRejected(t *testing.T) {
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	var redirectHits atomic.Int32
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHits.Add(1)
+		http.Redirect(w, r, targetSrv.URL, http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	resultCh := make(chan string, 1)
+	notifier, err := NewWebhookNotifier(WebhookConfig{
+		URL:            redirectSrv.URL,
+		AllowHTTP:      true,
+		MaxAttempts:    3,
+		InitialBackoff: 5 * time.Millisecond,
+		OnSent: func(_, result string) {
+			resultCh <- result
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- notifier.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	notifier.Notify(EventPayload{
+		Event: EventNodeQuarantined,
+		Node:  "gpu-node-2",
+	})
+
+	select {
+	case res := <-resultCh:
+		if res != ResultFailed {
+			t.Fatalf("expected result %q on 302 redirect, got %q", ResultFailed, res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for redirect rejection")
+	}
+
+	if got := targetHits.Load(); got != 0 {
+		t.Fatalf("redirect target must not be followed, got %d hits", got)
+	}
+	if got := redirectHits.Load(); got != 1 {
+		t.Fatalf("expected redirect to fail without retry (1 attempt), got %d attempts", got)
+	}
+}
+
+func TestWebhookQueueFullDropsNonBlocking(t *testing.T) {
+	var delivered atomic.Int32
+	deliveredCh := make(chan string, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p EventPayload
+		if err := json.NewDecoder(r.Body).Decode(&p); err == nil {
+			delivered.Add(1)
+			deliveredCh <- p.Node
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var dropped atomic.Int32
+	notifier, err := NewWebhookNotifier(WebhookConfig{
+		URL:       srv.URL,
+		AllowHTTP: true,
+		QueueSize: 2,
+		OnDropped: func(string) {
+			dropped.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	// Enqueue 5 events before starting the worker; Notify must never block.
+	for i := range 5 {
+		notifier.Notify(EventPayload{
+			Event: EventNodeQuarantined,
+			Node:  "node-" + string(rune('a'+i)),
+		})
+	}
+
+	if got := dropped.Load(); got != 3 {
+		t.Fatalf("expected 3 dropped events when queue size is 2, got %d", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- notifier.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	for i := range 2 {
+		select {
+		case <-deliveredCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for queued event %d", i+1)
+		}
+	}
+	if got := delivered.Load(); got != 2 {
+		t.Fatalf("expected 2 delivered events, got %d", got)
+	}
+}
+
+func TestWebhookCircuitBreakerOpensAndRecovers(t *testing.T) {
+	var failRequests atomic.Bool
+	failRequests.Store(true)
+	var serverHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serverHits.Add(1)
+		if failRequests.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var clockMu sync.Mutex
+	currentTime := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return currentTime
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		currentTime = currentTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	resultCh := make(chan string, 16)
+	notifier, err := NewWebhookNotifier(WebhookConfig{
+		URL:                     srv.URL,
+		AllowHTTP:               true,
+		MaxAttempts:             1,
+		InitialBackoff:          1 * time.Millisecond,
+		CircuitFailureThreshold: 3,
+		CircuitCooldown:         30 * time.Second,
+		Now:                     nowFn,
+		OnSent: func(_, result string) {
+			resultCh <- result
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- notifier.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	waitResult := func(want string) {
+		t.Helper()
+		select {
+		case got := <-resultCh:
+			if got != want {
+				t.Fatalf("OnSent result = %q, want %q", got, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for result %q", want)
+		}
+	}
+
+	// Trigger 3 consecutive failures to open the circuit breaker.
+	for range 3 {
+		notifier.Notify(EventPayload{Event: EventNodeQuarantined, Node: "gpu-1"})
+		waitResult(ResultFailed)
+	}
+	if got := serverHits.Load(); got != 3 {
+		t.Fatalf("expected 3 server hits before circuit open, got %d", got)
+	}
+
+	// Next event during cooldown must be short-circuited without hitting the server.
+	notifier.Notify(EventPayload{Event: EventNodeQuarantined, Node: "gpu-2"})
+	waitResult(ResultCircuitOpen)
+	if got := serverHits.Load(); got != 3 {
+		t.Fatalf("expected no server hit while circuit is open, got %d", got)
+	}
+
+	// Advance past cooldown and test half-open probe failure reopens the circuit.
+	advanceClock(31 * time.Second)
+	notifier.Notify(EventPayload{Event: EventNodeQuarantined, Node: "gpu-3"})
+	waitResult(ResultFailed)
+	if got := serverHits.Load(); got != 4 {
+		t.Fatalf("expected half-open probe to hit server once, got %d", got)
+	}
+
+	// Immediately after failed probe, circuit is open again.
+	notifier.Notify(EventPayload{Event: EventNodeQuarantined, Node: "gpu-4"})
+	waitResult(ResultCircuitOpen)
+	if got := serverHits.Load(); got != 4 {
+		t.Fatalf("expected circuit to remain open after failed probe, got %d", got)
+	}
+
+	// Advance past cooldown again with healthy server -> half-open probe succeeds and closes circuit.
+	failRequests.Store(false)
+	advanceClock(31 * time.Second)
+	notifier.Notify(EventPayload{Event: EventNodeQuarantined, Node: "gpu-5"})
+	waitResult(ResultSucceeded)
+	if got := serverHits.Load(); got != 5 {
+		t.Fatalf("expected 5 server hits after recovery probe, got %d", got)
+	}
+
+	// Subsequent normal delivery succeeds immediately.
+	notifier.Notify(EventPayload{Event: EventNodeQuarantined, Node: "gpu-6"})
+	waitResult(ResultSucceeded)
+	if got := serverHits.Load(); got != 6 {
+		t.Fatalf("expected 6 server hits after circuit closed, got %d", got)
+	}
+}

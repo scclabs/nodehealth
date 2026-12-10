@@ -21,6 +21,18 @@ metrics:
   enabled: true
   secure: true
   port: 8443
+  serviceMonitor:
+    enabled: false
+    interval: "30s"
+    scrapeTimeout: "10s"
+    additionalLabels: {}
+  prometheusRule:
+    enabled: false
+    additionalLabels: {}
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
 
 controller:
   unhealthyConditions: "GPUXidError=True,RDMALinkDown=True,GPUHealthy=False"
@@ -31,17 +43,42 @@ controller:
   maxUnhealthyMin: 1
   autoClearHealthy: false
   allowControlPlane: false
+  dryRun: false
+  reportTTL: "72h"
+  conditionHoldDuration: "0s"
+  diagnosticCooldown: "0s"
+  flappingWindow: "24h"
+  maxDiagnosticsPerWindow: 0
   minDistinctTasks: 2
   aggregationWindow: "30m"
   diagnosticImage: ""
   diagnosticCommand: ""
   diagnosticGPUCount: 0
   diagnosticTimeoutSeconds: 300
+  diagnosticShmSize: ""
+  diagnosticExtraResources: ""
+  diagnosticAllowIPCLock: false
+  diagnosticHostNetwork: false
+  diagnosticImagePullSecrets: ""
+  diagnosticMetricOperator: "gte"
   extraTolerationKeys: "nvidia.com/gpu"
   minMetricValue: 0
+  clusterName: ""
   maxConcurrentReconciles: 4
   kubeAPIQPS: 50
   kubeAPIBurst: 100
+  drain:
+    enabled: false
+    maxConcurrentDrains: 2
+    timeout: "30m"
+    skipNamespaces: "kube-system,nodehealth-system"
+  webhook:
+    url: ""
+    allowHTTP: false
+    secretName: ""
+    secretKey: "secret"
+    events: ""
+    timeout: "5s"
 
 resources:
   limits:

@@ -39,9 +39,10 @@ func TransformStripHeavyMetadata(obj any) (any, error) {
 }
 
 // TransformNodeForCache strips unused heavy Node fields (images, volumes,
-// addresses, nodeInfo, condition messages/timestamps, and metadata bloat) while
-// preserving fields required for reconciliation (Name, Labels, DeletionTimestamp,
-// Spec.Taints, Spec.Unschedulable, and Condition Type/Status pairs).
+// addresses, nodeInfo, condition messages/reasons, and metadata bloat) while
+// preserving fields required for reconciliation (Name, Labels, Annotations,
+// DeletionTimestamp, Spec.Taints, Spec.Unschedulable, and Condition
+// Type/Status/LastTransitionTime tuples).
 func TransformNodeForCache(obj any) (any, error) {
 	if _, err := TransformStripHeavyMetadata(obj); err != nil {
 		return obj, err
@@ -58,8 +59,9 @@ func TransformNodeForCache(obj any) (any, error) {
 		compact := make([]corev1.NodeCondition, len(node.Status.Conditions))
 		for i, c := range node.Status.Conditions {
 			compact[i] = corev1.NodeCondition{
-				Type:   c.Type,
-				Status: c.Status,
+				Type:               c.Type,
+				Status:             c.Status,
+				LastTransitionTime: c.LastTransitionTime,
 			}
 		}
 		node.Status.Conditions = compact

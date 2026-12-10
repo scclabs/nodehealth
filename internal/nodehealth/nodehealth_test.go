@@ -43,7 +43,15 @@ import (
 const (
 	testNode1               = "gn-1"
 	testNode2               = "gn-2"
+	testNode3               = "gn-3"
+	testGPUNode1            = "gpu-1"
+	testCPUNode1            = "cpu-1"
+	testPoolGPU             = "gpu"
+	testPoolCPU             = "cpu"
+	testPoolH100            = "h100"
+	testPoolA100            = "a100"
 	testXidCond             = "GPUXidError"
+	testXidTrueCond         = "GPUXidError=True"
 	testGPUHealthyFalseCond = "GPUHealthy=False"
 	testRep1                = "rep-1"
 	testRep2                = "rep-2"
@@ -52,6 +60,11 @@ const (
 	testNCCLReason          = "NCCLTimeout"
 	testSlowReason          = "SlowNode"
 	testJobNameLabel        = "job-name"
+	testAvgBusBandwidth     = "avg-bus-bandwidth"
+	testPolicyBHigh         = "b-high"
+	testProfileNCCLAllRed   = "nccl-allreduce"
+	testKindDaemonSet       = "DaemonSet"
+	testShmSize4Gi          = "4Gi"
 )
 
 func testScheme(t *testing.T) *runtime.Scheme {
@@ -101,7 +114,7 @@ func TestDiagnosticJobNameHashesLongPrefixWithoutCollision(t *testing.T) {
 
 func TestParseDiagnosticMetricJSONAndNCCL(t *testing.T) {
 	m, ok := ParseDiagnosticMetric("noise\n# Avg bus bandwidth    : 192.40 \n")
-	if !ok || m.Name != "avg-bus-bandwidth" || m.Value != "192.4" || m.Unit != "GB/s" {
+	if !ok || m.Name != testAvgBusBandwidth || m.Value != "192.4" || m.Unit != "GB/s" {
 		t.Fatalf("unexpected NCCL parse result: %+v, ok=%v", m, ok)
 	}
 	mj, ok := ParseDiagnosticMetric(`{"metric":{"name":"ib-bw","value":380.5,"unit":"Gb/s"}}`)
@@ -112,7 +125,7 @@ func TestParseDiagnosticMetricJSONAndNCCL(t *testing.T) {
 
 func TestQuarantineBudgetCeilingWithZeroMinAllowed(t *testing.T) {
 	s := testScheme(t)
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(makeNode(testNode1), makeNode(testNode2), makeNode("gn-3")).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(makeNode(testNode1), makeNode(testNode2), makeNode(testNode3)).Build()
 	budget := QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 0}
 	ok, reason, err := budget.CanQuarantine(context.Background(), c, makeNode(testNode1))
 	if err != nil {
@@ -127,7 +140,7 @@ func TestNodeConditionReconcilerQuarantinesAndRequeuesOnBudget(t *testing.T) {
 	s := testScheme(t)
 	n1 := makeNode(testNode1, corev1.NodeCondition{Type: testXidCond, Status: corev1.ConditionTrue})
 	n2 := makeNode(testNode2, corev1.NodeCondition{Type: testXidCond, Status: corev1.ConditionTrue})
-	n3 := makeNode("gn-3")
+	n3 := makeNode(testNode3)
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(n1, n2, n3).Build()
 
 	rules, err := ParseConditionRules([]string{testXidCond + "=True"})

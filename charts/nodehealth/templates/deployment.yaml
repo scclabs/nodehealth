@@ -48,6 +48,12 @@ spec:
             - --max-unhealthy-min={{ .Values.controller.maxUnhealthyMin }}
             - --auto-clear-healthy={{ .Values.controller.autoClearHealthy }}
             - --allow-control-plane={{ default false .Values.controller.allowControlPlane }}
+            - --dry-run={{ default false .Values.controller.dryRun }}
+            - --report-ttl={{ default "72h" .Values.controller.reportTTL }}
+            - --condition-hold-duration={{ default "0s" .Values.controller.conditionHoldDuration }}
+            - --diagnostic-cooldown={{ default "0s" .Values.controller.diagnosticCooldown }}
+            - --flapping-window={{ default "24h" .Values.controller.flappingWindow }}
+            - --max-diagnostics-per-window={{ default 0 .Values.controller.maxDiagnosticsPerWindow }}
             - --min-distinct-tasks={{ .Values.controller.minDistinctTasks }}
             - --aggregation-window={{ .Values.controller.aggregationWindow }}
             - --diagnostic-namespace={{ .Release.Namespace }}
@@ -59,11 +65,43 @@ spec:
             {{- end }}
             - --diagnostic-gpu-count={{ .Values.controller.diagnosticGPUCount }}
             - --diagnostic-timeout-seconds={{ .Values.controller.diagnosticTimeoutSeconds }}
+            {{- if .Values.controller.diagnosticShmSize }}
+            - --diagnostic-shm-size={{ .Values.controller.diagnosticShmSize }}
+            {{- end }}
+            {{- if .Values.controller.diagnosticExtraResources }}
+            - --diagnostic-extra-resources={{ .Values.controller.diagnosticExtraResources }}
+            {{- end }}
+            - --diagnostic-allow-ipc-lock={{ default false .Values.controller.diagnosticAllowIPCLock }}
+            - --diagnostic-host-network={{ default false .Values.controller.diagnosticHostNetwork }}
+            {{- if .Values.controller.diagnosticImagePullSecrets }}
+            - --diagnostic-image-pull-secrets={{ .Values.controller.diagnosticImagePullSecrets }}
+            {{- end }}
+            - --diagnostic-metric-operator={{ default "gte" .Values.controller.diagnosticMetricOperator }}
             - --extra-toleration-keys={{ .Values.controller.extraTolerationKeys }}
             - --min-metric-value={{ .Values.controller.minMetricValue }}
+            {{- if .Values.controller.clusterName }}
+            - --cluster-name={{ .Values.controller.clusterName }}
+            {{- end }}
             - --max-concurrent-reconciles={{ default 4 .Values.controller.maxConcurrentReconciles }}
             - --kube-api-qps={{ default 50 .Values.controller.kubeAPIQPS }}
             - --kube-api-burst={{ default 100 .Values.controller.kubeAPIBurst }}
+            {{- if and .Values.controller.drain .Values.controller.drain.enabled }}
+            - --enable-drain=true
+            - --max-concurrent-drains={{ default 2 .Values.controller.drain.maxConcurrentDrains }}
+            - --drain-timeout={{ default "30m" .Values.controller.drain.timeout }}
+            - --drain-skip-namespaces={{ default "kube-system,nodehealth-system" .Values.controller.drain.skipNamespaces }}
+            {{- end }}
+            {{- if and .Values.controller.webhook .Values.controller.webhook.url }}
+            - --webhook-url={{ .Values.controller.webhook.url }}
+            - --webhook-allow-http={{ default false .Values.controller.webhook.allowHTTP }}
+            - --webhook-timeout={{ default "5s" .Values.controller.webhook.timeout }}
+            {{- if .Values.controller.webhook.events }}
+            - --webhook-events={{ .Values.controller.webhook.events }}
+            {{- end }}
+            {{- if .Values.controller.webhook.secretName }}
+            - --webhook-secret-file=/etc/nodehealth/webhook/{{ default "secret" .Values.controller.webhook.secretKey }}
+            {{- end }}
+            {{- end }}
           ports:
             - name: health
               containerPort: 8081
@@ -74,6 +112,11 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if and .Values.controller.webhook .Values.controller.webhook.url .Values.controller.webhook.secretName }}
+            - name: webhook-secret
+              mountPath: /etc/nodehealth/webhook
+              readOnly: true
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -96,6 +139,11 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if and .Values.controller.webhook .Values.controller.webhook.url .Values.controller.webhook.secretName }}
+        - name: webhook-secret
+          secret:
+            secretName: {{ .Values.controller.webhook.secretName }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

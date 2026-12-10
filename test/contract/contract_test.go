@@ -28,6 +28,8 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -76,21 +78,43 @@ func ctx(t *testing.T) context.Context {
 	return c
 }
 
-func TestNodeReportDefaultsAndValidation(t *testing.T) {
-	u := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": nhv1alpha1.GroupVersion.String(),
-		"kind":       "NodeReport",
-		"metadata":   map[string]any{"name": "defaulted-report"},
-		"spec": map[string]any{
-			"nodeName": "gn-1",
-			"reason":   "NCCLTimeout",
-		},
+const (
+	kindNodeReport       = "NodeReport"
+	kindNodeHealthPolicy = "NodeHealthPolicy"
+	fieldAPIVersion      = "apiVersion"
+	fieldKind            = "kind"
+	fieldMetadata        = "metadata"
+	fieldSpec            = "spec"
+	fieldBudget          = "budget"
+	fieldNodeName        = "nodeName"
+	fieldReason          = "reason"
+	fieldMaxUnhealthyPct = "maxUnhealthyPercent"
+	defaultedReportName  = "defaulted-report"
+	gpuPoolPolicyName    = "gpu-pool-policy"
+	nodeGN1              = "gn-1"
+	nodeGN10             = "gn-10"
+	reasonNCCLTimeout    = "NCCLTimeout"
+)
+
+func makeUnstructured(kind, name string, spec map[string]any) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		fieldAPIVersion: nhv1alpha1.GroupVersion.String(),
+		fieldKind:       kind,
+		fieldMetadata:   map[string]any{"name": name},
+		fieldSpec:       spec,
 	}}
+}
+
+func TestNodeReportDefaultsAndValidation(t *testing.T) {
+	u := makeUnstructured(kindNodeReport, defaultedReportName, map[string]any{
+		fieldNodeName: nodeGN1,
+		fieldReason:   reasonNCCLTimeout,
+	})
 	if err := k8sClient.Create(ctx(t), u); err != nil {
 		t.Fatalf("create minimal NodeReport: %v", err)
 	}
 	var got nhv1alpha1.NodeReport
-	if err := k8sClient.Get(ctx(t), client.ObjectKey{Name: "defaulted-report"}, &got); err != nil {
+	if err := k8sClient.Get(ctx(t), client.ObjectKey{Name: defaultedReportName}, &got); err != nil {
 		t.Fatalf("get NodeReport: %v", err)
 	}
 	if got.Spec.Severity != nhv1alpha1.SeveritySuspected {
@@ -101,21 +125,19 @@ func TestNodeReportDefaultsAndValidation(t *testing.T) {
 		name string
 		spec map[string]any
 	}{
-		{"empty nodeName", map[string]any{"nodeName": "", "reason": "NCCLTimeout"}},
-		{"invalid nodeName uppercase", map[string]any{"nodeName": "GN-1", "reason": "NCCLTimeout"}},
-		{"invalid nodeName slash", map[string]any{"nodeName": "ns/gn-1", "reason": "NCCLTimeout"}},
-		{"empty reason", map[string]any{"nodeName": "gn-1", "reason": ""}},
-		{"invalid severity", map[string]any{"nodeName": "gn-1", "reason": "Xid", "severity": "Critical"}},
-		{"evidence too long", map[string]any{"nodeName": "gn-1", "reason": "Xid", "evidence": strings.Repeat("x", 2049)}},
+		{"empty nodeName", map[string]any{fieldNodeName: "", fieldReason: reasonNCCLTimeout}},
+		{"invalid nodeName uppercase", map[string]any{fieldNodeName: "GN-1", fieldReason: reasonNCCLTimeout}},
+		{"invalid nodeName slash", map[string]any{fieldNodeName: "ns/gn-1", fieldReason: reasonNCCLTimeout}},
+		{"empty reason", map[string]any{fieldNodeName: nodeGN1, fieldReason: ""}},
+		{"invalid severity", map[string]any{fieldNodeName: nodeGN1, fieldReason: "Xid", "severity": "Critical"}},
+		{
+			"evidence too long",
+			map[string]any{fieldNodeName: nodeGN1, fieldReason: "Xid", "evidence": strings.Repeat("x", 2049)},
+		},
 	}
 	for i, tc := range rejects {
 		t.Run(tc.name, func(t *testing.T) {
-			bad := &unstructured.Unstructured{Object: map[string]any{
-				"apiVersion": nhv1alpha1.GroupVersion.String(),
-				"kind":       "NodeReport",
-				"metadata":   map[string]any{"name": fmt.Sprintf("bad-%d", i)},
-				"spec":       tc.spec,
-			}}
+			bad := makeUnstructured(kindNodeReport, fmt.Sprintf("bad-%d", i), tc.spec)
 			err := k8sClient.Create(ctx(t), bad)
 			if err == nil || !apierrors.IsInvalid(err) {
 				t.Fatalf("got err = %v, want Invalid", err)
@@ -129,11 +151,182 @@ func TestNodeReportDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("expected Invalid error when mutating spec.nodeName, got %v", err)
 	}
 	// Re-fetch and verify status updates still succeed.
-	if err := k8sClient.Get(ctx(t), client.ObjectKey{Name: "defaulted-report"}, &got); err != nil {
+	if err := k8sClient.Get(ctx(t), client.ObjectKey{Name: defaultedReportName}, &got); err != nil {
 		t.Fatalf("re-get NodeReport: %v", err)
 	}
 	got.Status.Phase = nhv1alpha1.ReportPhasePending
 	if err := k8sClient.Status().Update(ctx(t), &got); err != nil {
 		t.Fatalf("status update failed on immutable-spec NodeReport: %v", err)
+	}
+}
+
+func TestNodeReportActionValidationAndImmutability(t *testing.T) {
+	// Default action is Report when omitted.
+	uDefault := makeUnstructured(kindNodeReport, "action-default-report", map[string]any{
+		fieldNodeName: nodeGN10,
+		fieldReason:   reasonNCCLTimeout,
+	})
+	if err := k8sClient.Create(ctx(t), uDefault); err != nil {
+		t.Fatalf("create default-action NodeReport: %v", err)
+	}
+	var gotDefault nhv1alpha1.NodeReport
+	if err := k8sClient.Get(ctx(t), client.ObjectKey{Name: "action-default-report"}, &gotDefault); err != nil {
+		t.Fatalf("get default-action NodeReport: %v", err)
+	}
+	if gotDefault.Spec.Action != nhv1alpha1.ActionReport {
+		t.Fatalf("spec.action defaulted to %q, want Report", gotDefault.Spec.Action)
+	}
+
+	// Explicit action: Report and action: Verify are accepted.
+	for _, tc := range []struct {
+		name   string
+		action string
+	}{
+		{"action-explicit-report", string(nhv1alpha1.ActionReport)},
+		{"action-explicit-verify", string(nhv1alpha1.ActionVerify)},
+	} {
+		u := makeUnstructured(kindNodeReport, tc.name, map[string]any{
+			fieldNodeName: nodeGN10,
+			fieldReason:   "PostRepairVerify",
+			"action":      tc.action,
+		})
+		if err := k8sClient.Create(ctx(t), u); err != nil {
+			t.Fatalf("create NodeReport with action=%s: %v", tc.action, err)
+		}
+	}
+
+	// Invalid action enum value is rejected.
+	badAction := makeUnstructured(kindNodeReport, "action-invalid", map[string]any{
+		fieldNodeName: nodeGN10,
+		fieldReason:   reasonNCCLTimeout,
+		"action":      "Drain",
+	})
+	if err := k8sClient.Create(ctx(t), badAction); err == nil || !apierrors.IsInvalid(err) {
+		t.Fatalf("expected Invalid error for invalid spec.action, got %v", err)
+	}
+
+	// Mutating spec.action after creation is rejected by CEL immutability.
+	gotDefault.Spec.Action = nhv1alpha1.ActionVerify
+	if err := k8sClient.Update(ctx(t), &gotDefault); err == nil || !apierrors.IsInvalid(err) {
+		t.Fatalf("expected Invalid error when mutating spec.action, got %v", err)
+	}
+}
+
+func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
+	pol := &nhv1alpha1.NodeHealthPolicy{
+		Name: gpuPoolPolicyName,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			Priority: 100,
+			NodeSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"node-pool": "h100"},
+			},
+			UnhealthyConditions: []string{"GPUXidError=True"},
+			Budget: &nhv1alpha1.BudgetSpec{
+				MaxUnhealthyPercent: new(int32(10)),
+				MinAllowed:          new(int32(1)),
+			},
+			Diagnostics: &nhv1alpha1.DiagnosticsSpec{
+				DefaultProfile: "nccl",
+				Profiles: []nhv1alpha1.DiagnosticProfile{
+					{
+						Name:           "nccl",
+						Image:          "nccl-bench:v1",
+						MinMetricValue: "150",
+						MetricOperator: "gte",
+					},
+					{
+						Name:           "rdma-latency",
+						MatchReasons:   []string{"RDMADown"},
+						Image:          "rdma-bench:v1",
+						MinMetricValue: "5.0",
+						MetricOperator: "lte",
+					},
+				},
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx(t), pol); err != nil {
+		t.Fatalf("create valid NodeHealthPolicy: %v", err)
+	}
+
+	// Verify status subresource update works.
+	var got nhv1alpha1.NodeHealthPolicy
+	if err := k8sClient.Get(ctx(t), client.ObjectKey{Name: gpuPoolPolicyName}, &got); err != nil {
+		t.Fatalf("get NodeHealthPolicy: %v", err)
+	}
+	got.Status.PoolNodes = 20
+	got.Status.QuarantinedNodes = 1
+	got.Status.BudgetLimit = 2
+	got.Status.ObservedGeneration = got.Generation
+	meta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{
+		Type:               "Ready",
+		Status:             metav1.ConditionTrue,
+		Reason:             "Reconciled",
+		Message:            "policy active",
+		ObservedGeneration: got.Generation,
+	})
+	if err := k8sClient.Status().Update(ctx(t), &got); err != nil {
+		t.Fatalf("status update failed on NodeHealthPolicy: %v", err)
+	}
+
+	var refreshed nhv1alpha1.NodeHealthPolicy
+	if err := k8sClient.Get(ctx(t), client.ObjectKey{Name: gpuPoolPolicyName}, &refreshed); err != nil {
+		t.Fatalf("re-get NodeHealthPolicy: %v", err)
+	}
+	if refreshed.Status.PoolNodes != 20 || refreshed.Status.QuarantinedNodes != 1 || refreshed.Status.BudgetLimit != 2 {
+		t.Fatalf("unexpected persisted NodeHealthPolicy status: %+v", refreshed.Status)
+	}
+
+	// Boundary values 0 and 100 for budget.maxUnhealthyPercent are accepted.
+	for _, tc := range []struct {
+		name string
+		pct  int64
+	}{
+		{"policy-budget-0", 0},
+		{"policy-budget-100", 100},
+	} {
+		u := makeUnstructured(kindNodeHealthPolicy, tc.name, map[string]any{
+			fieldBudget: map[string]any{fieldMaxUnhealthyPct: tc.pct},
+		})
+		if err := k8sClient.Create(ctx(t), u); err != nil {
+			t.Fatalf("expected budget.maxUnhealthyPercent=%d to succeed, got %v", tc.pct, err)
+		}
+	}
+
+	// Invalid budget percentages and invalid metricOperator enum values are rejected.
+	rejects := []struct {
+		name string
+		spec map[string]any
+	}{
+		{
+			name: "budget percent negative",
+			spec: map[string]any{fieldBudget: map[string]any{fieldMaxUnhealthyPct: int64(-1)}},
+		},
+		{
+			name: "budget percent over 100",
+			spec: map[string]any{fieldBudget: map[string]any{fieldMaxUnhealthyPct: int64(101)}},
+		},
+		{
+			name: "invalid metricOperator",
+			spec: map[string]any{
+				"diagnostics": map[string]any{
+					"profiles": []any{
+						map[string]any{
+							"name":           "bad-op",
+							"image":          "bench:v1",
+							"metricOperator": "eq",
+						},
+					},
+				},
+			},
+		},
+	}
+	for i, tc := range rejects {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := makeUnstructured(kindNodeHealthPolicy, fmt.Sprintf("bad-policy-%d", i), tc.spec)
+			if err := k8sClient.Create(ctx(t), bad); err == nil || !apierrors.IsInvalid(err) {
+				t.Fatalf("got err = %v, want Invalid", err)
+			}
+		})
 	}
 }

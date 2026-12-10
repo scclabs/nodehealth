@@ -63,7 +63,7 @@ func makeHeavyNodes(n int) []client.Object {
 	for i := range n {
 		node := &corev1.Node{
 			Name:   fmt.Sprintf("gpu-node-%05d", i),
-			Labels: map[string]string{"node-role.kubernetes.io/gpu": "true", HostnameLabel: fmt.Sprintf("gpu-node-%05d", i)},
+			Labels: map[string]string{"node-role.kubernetes.io/gpu": annotationValueTrue, HostnameLabel: fmt.Sprintf("gpu-node-%05d", i)},
 			Annotations: map[string]string{
 				"kubectl.kubernetes.io/last-applied-configuration": lastApplied,
 			},
@@ -85,7 +85,7 @@ func makeHeavyNodes(n int) []client.Object {
 					{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionFalse, Message: "kubelet has sufficient memory available"},
 					{Type: corev1.NodeDiskPressure, Status: corev1.ConditionFalse, Message: "kubelet has no disk pressure"},
 					{Type: corev1.NodePIDPressure, Status: corev1.ConditionFalse, Message: "kubelet has sufficient PID available"},
-					{Type: "GPUXidError", Status: corev1.ConditionFalse, Message: "No fatal GPU Xid error detected"},
+					{Type: testXidCond, Status: corev1.ConditionFalse, Message: "No fatal GPU Xid error detected"},
 					{Type: "RDMALinkDown", Status: corev1.ConditionFalse, Message: "RDMA link is healthy"},
 				},
 				Addresses: []corev1.NodeAddress{
@@ -113,7 +113,7 @@ func makeBenchReports(n int, now time.Time) []client.Object {
 				NodeName: fmt.Sprintf("gpu-node-%05d", nodeIdx),
 				Severity: nhv1alpha1.SeveritySuspected,
 				TaskRef:  fmt.Sprintf("ns/task-%d", i%3),
-				Reason:   "NCCLTimeout",
+				Reason:   testNCCLReason,
 			},
 			Status: nhv1alpha1.NodeReportStatus{
 				Phase: nhv1alpha1.ReportPhasePending,
@@ -171,7 +171,7 @@ func BenchmarkNodeCondition_HeartbeatSteadyState(b *testing.B) {
 			s := benchScheme(b)
 			nodes := makeHeavyNodes(n)
 			c := fake.NewClientBuilder().WithScheme(s).WithObjects(nodes...).Build()
-			rules, _ := ParseConditionRules([]string{"GPUXidError=True", "RDMALinkDown=True", testGPUHealthyFalseCond})
+			rules, _ := ParseConditionRules([]string{testXidTrueCond, "RDMALinkDown=True", testGPUHealthyFalseCond})
 			r := &NodeConditionReconciler{
 				Client:              c,
 				UnhealthyConditions: rules,
@@ -190,7 +190,7 @@ func BenchmarkNodeCondition_HeartbeatSteadyState(b *testing.B) {
 		})
 		b.Run(fmt.Sprintf("%d_nodes_predicate_filtered", n), func(b *testing.B) {
 			nodes := makeHeavyNodes(n)
-			rules, _ := ParseConditionRules([]string{"GPUXidError=True", "RDMALinkDown=True", testGPUHealthyFalseCond})
+			rules, _ := ParseConditionRules([]string{testXidTrueCond, "RDMALinkDown=True", testGPUHealthyFalseCond})
 			r := &NodeConditionReconciler{UnhealthyConditions: rules}
 			pred := r.EventPredicate()
 			oldNode := nodes[n-1].(*corev1.Node)
