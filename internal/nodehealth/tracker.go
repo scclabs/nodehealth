@@ -230,6 +230,13 @@ func (t *PoolTracker) Reserve(targetNode *corev1.Node, maxUnhealthyPercent, minA
 		return false, "no nodes in pool"
 	}
 
+	// If targetNode is already recorded as quarantined in the tracker (e.g. a
+	// concurrent reconcile already tainted it while caller holds a stale copy),
+	// allow without consuming an additional budget slot.
+	if _, already := t.poolQuarantined[targetNode.Name]; already {
+		return true, ""
+	}
+
 	// Count quarantined pool nodes + active non-overlapping reservations.
 	quarantined := len(t.poolQuarantined)
 	if len(t.reservations) > 0 {

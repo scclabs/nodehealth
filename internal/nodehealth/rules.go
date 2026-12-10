@@ -384,6 +384,9 @@ func (b QuarantineBudget) CanQuarantine(ctx context.Context, c client.Reader, ta
 	quarantined := 0
 	for i := range list.Items {
 		if b.IsQuarantined(&list.Items[i]) {
+			if list.Items[i].Name == targetNode.Name {
+				return true, "", nil
+			}
 			quarantined++
 		}
 	}
