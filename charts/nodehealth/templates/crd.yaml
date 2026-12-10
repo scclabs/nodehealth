@@ -239,6 +239,7 @@ spec:
                           description: TimeoutSeconds is the activeDeadlineSeconds
                             for the diagnostic Job.
                           format: int64
+                          maximum: 86400
                           minimum: 0
                           type: integer
                       required:

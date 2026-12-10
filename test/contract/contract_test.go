@@ -84,6 +84,7 @@ const (
 	fieldAPIVersion        = "apiVersion"
 	fieldKind              = "kind"
 	fieldMetadata          = "metadata"
+	fieldName              = "name"
 	fieldSpec              = "spec"
 	fieldBudget            = "budget"
 	fieldNodeName          = "nodeName"
@@ -102,7 +103,7 @@ func makeUnstructured(kind, name string, spec map[string]any) *unstructured.Unst
 	return &unstructured.Unstructured{Object: map[string]any{
 		fieldAPIVersion: nhv1alpha1.GroupVersion.String(),
 		fieldKind:       kind,
-		fieldMetadata:   map[string]any{"name": name},
+		fieldMetadata:   map[string]any{fieldName: name},
 		fieldSpec:       spec,
 	}}
 }
@@ -350,9 +351,23 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 				"diagnostics": map[string]any{
 					"profiles": []any{
 						map[string]any{
-							"name":           "bad-op",
+							fieldName:        "bad-op",
 							"image":          "bench:v1",
 							"metricOperator": "eq",
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "diagnostic timeoutSeconds over 86400",
+			spec: map[string]any{
+				"diagnostics": map[string]any{
+					"profiles": []any{
+						map[string]any{
+							fieldName:        "bad-timeout",
+							"image":          "bench:v1",
+							"timeoutSeconds": int64(100000),
 						},
 					},
 				},

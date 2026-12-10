@@ -42,7 +42,31 @@ const (
 	ncclSummaryLabel = "Avg bus bandwidth"
 	defaultNCCLUnit  = "GB/s"
 	maxK8sNameLen    = 63
+	maxMetricNameLen = 64
+	maxMetricUnitLen = 32
 )
+
+// SanitizeMetricField strips non-printable ASCII and control characters
+// (< 0x20 or >= 0x7f, including \r, \n, and \x1b), trims surrounding
+// whitespace, and truncates the result to at most maxLen bytes.
+func SanitizeMetricField(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxLen))
+	for i := range len(s) {
+		c := s[i]
+		if c >= 0x20 && c < 0x7f {
+			b.WriteByte(c)
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if len(out) > maxLen {
+		out = strings.TrimSpace(out[:maxLen])
+	}
+	return out
+}
 
 // DefaultDiagnosticCommand returns the default benchmark command when
 // --diagnostic-command is unset.
@@ -155,7 +179,8 @@ func parseJSONMarker(line string) (*nhv1alpha1.DiagnosticMetric, bool) {
 	if err := json.Unmarshal([]byte(line), &envelope); err != nil || envelope.Metric == nil {
 		return nil, false
 	}
-	if strings.TrimSpace(envelope.Metric.Name) == "" {
+	name := SanitizeMetricField(envelope.Metric.Name, maxMetricNameLen)
+	if name == "" {
 		return nil, false
 	}
 	var valStr string
@@ -175,9 +200,9 @@ func parseJSONMarker(line string) (*nhv1alpha1.DiagnosticMetric, bool) {
 		return nil, false
 	}
 	return &nhv1alpha1.DiagnosticMetric{
-		Name:  strings.TrimSpace(envelope.Metric.Name),
+		Name:  name,
 		Value: valStr,
-		Unit:  strings.TrimSpace(envelope.Metric.Unit),
+		Unit:  SanitizeMetricField(envelope.Metric.Unit, maxMetricUnitLen),
 	}, true
 }
 

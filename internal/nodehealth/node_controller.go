@@ -379,7 +379,12 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 			}
 			return HasTaint(oldNode, taintKey) != HasTaint(newNode, taintKey)
 		},
-		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if node, ok := e.Object.(*corev1.Node); ok {
+				r.exemptNotified.Delete(node.Name)
+			}
+			return false
+		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
 }

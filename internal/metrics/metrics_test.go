@@ -18,11 +18,15 @@ package metrics
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 )
 
 func counterValue(t *testing.T, c prometheus.Counter) float64 {
@@ -170,5 +174,187 @@ func TestRecordQuarantineAction(t *testing.T) {
 	}
 	if _, hasOther := seen[ReasonOther]; !hasOther {
 		t.Fatal("expected overflow reasons to map to \"other\"")
+	}
+}
+
+type stubNodeStats struct {
+	unhealthy   int
+	suspected   int
+	totalNodes  int
+	budgetLimit int
+}
+
+func (s stubNodeStats) QuarantinedNodeCounts() (int, int) {
+	return s.unhealthy, s.suspected
+}
+
+func (s stubNodeStats) PoolCapacity() (int, int) {
+	return s.totalNodes, s.budgetLimit
+}
+
+type stubMapReportStats struct {
+	counts map[nhv1alpha1.NodeReportPhase]int
+	calls  int
+}
+
+func (s *stubMapReportStats) ReportPhaseCounts() map[nhv1alpha1.NodeReportPhase]int {
+	s.calls++
+	return s.counts
+}
+
+type stubFastReportStats struct {
+	counts       map[nhv1alpha1.NodeReportPhase]int
+	fastCalls    int
+	fallbackCall int
+}
+
+func (s *stubFastReportStats) ReportPhaseCounts() map[nhv1alpha1.NodeReportPhase]int {
+	s.fallbackCall++
+	return s.counts
+}
+
+func (s *stubFastReportStats) ReportPhaseCount(phase nhv1alpha1.NodeReportPhase) int {
+	s.fastCalls++
+	return s.counts[phase]
+}
+
+func TestRegisteredMetricNames(t *testing.T) {
+	names := RegisteredMetricNames()
+	if len(names) == 0 {
+		t.Fatal("RegisteredMetricNames returned empty slice")
+	}
+	if !slices.IsSorted(names) {
+		t.Fatalf("RegisteredMetricNames is not sorted: %v", names)
+	}
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if !strings.HasPrefix(name, "nodehealth_") {
+			t.Errorf("metric %q missing nodehealth_ prefix", name)
+		}
+		if _, dup := seen[name]; dup {
+			t.Errorf("duplicate metric name %q", name)
+		}
+		seen[name] = struct{}{}
+	}
+
+	// Touch labeled metrics so every registered MetricFamily is emitted on Gather.
+	DiagnosticsTotal.WithLabelValues("cleared").Add(0)
+	QuarantineActionsTotal.WithLabelValues("L1", "quarantine", "GPUXidError", "false").Add(0)
+	DiagnosticDurationSeconds.WithLabelValues("cleared").Observe(0)
+	ReportsGCTotal.WithLabelValues("Cleared").Add(0)
+	DrainsTotal.WithLabelValues("success").Add(0)
+	DrainEvictionsTotal.WithLabelValues("evicted").Add(0)
+	WebhookEventsTotal.WithLabelValues("quarantined", "ok").Add(0)
+	WebhookDroppedTotal.WithLabelValues("quarantined").Add(0)
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(
+		BudgetBlocksTotal,
+		DiagnosticsTotal,
+		QuarantineActionsTotal,
+		DiagnosticDurationSeconds,
+		ReportsGCTotal,
+		NodeFlappingTotal,
+		DrainsTotal,
+		DrainEvictionsTotal,
+		WebhookEventsTotal,
+		WebhookDroppedTotal,
+		&Collector{
+			NodeStats: stubNodeStats{unhealthy: 1, suspected: 2, totalNodes: 10, budgetLimit: 2},
+			ReportStats: &stubFastReportStats{
+				counts: map[nhv1alpha1.NodeReportPhase]int{nhv1alpha1.ReportPhasePending: 1},
+			},
+		},
+	)
+
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather registry: %v", err)
+	}
+	gathered := make([]string, 0, len(mfs))
+	for _, mf := range mfs {
+		gathered = append(gathered, mf.GetName())
+	}
+	slices.Sort(gathered)
+
+	if !slices.Equal(names, gathered) {
+		t.Fatalf("RegisteredMetricNames() = %v, want gathered %v", names, gathered)
+	}
+
+	// Returned slice must be a fresh copy so callers cannot mutate package state.
+	names[0] = "mutated"
+	if RegisteredMetricNames()[0] == "mutated" {
+		t.Fatal("RegisteredMetricNames returned a shared slice")
+	}
+}
+
+func TestCollectorFastReportStatsProvider(t *testing.T) {
+	fast := &stubFastReportStats{
+		counts: map[nhv1alpha1.NodeReportPhase]int{
+			nhv1alpha1.ReportPhasePending:            2,
+			nhv1alpha1.ReportPhaseBlockedByBudget:    1,
+			nhv1alpha1.ReportPhaseDiagnosing:         3,
+			nhv1alpha1.ReportPhaseCleared:            4,
+			nhv1alpha1.ReportPhaseConfirmedUnhealthy: 5,
+		},
+	}
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(&Collector{
+		NodeStats:   stubNodeStats{unhealthy: 3, suspected: 1, totalNodes: 40, budgetLimit: 2},
+		ReportStats: fast,
+	})
+
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather fast collector: %v", err)
+	}
+	if fast.fastCalls != len(allReportPhases) {
+		t.Fatalf("fast ReportPhaseCount calls = %d, want %d", fast.fastCalls, len(allReportPhases))
+	}
+	if fast.fallbackCall != 0 {
+		t.Fatalf("fallback ReportPhaseCounts calls = %d, want 0", fast.fallbackCall)
+	}
+
+	byName := make(map[string]*dto.MetricFamily, len(mfs))
+	for _, mf := range mfs {
+		byName[mf.GetName()] = mf
+	}
+
+	reportsMF := byName["nodehealth_reports"]
+	if reportsMF == nil {
+		t.Fatal("missing nodehealth_reports metric family")
+	}
+	gotPhases := make(map[nhv1alpha1.NodeReportPhase]float64, len(reportsMF.GetMetric()))
+	for _, m := range reportsMF.GetMetric() {
+		for _, lp := range m.GetLabel() {
+			if lp.GetName() == "phase" {
+				gotPhases[nhv1alpha1.NodeReportPhase(lp.GetValue())] = m.GetGauge().GetValue()
+			}
+		}
+	}
+	for phase, want := range fast.counts {
+		if got := gotPhases[phase]; got != float64(want) {
+			t.Errorf("nodehealth_reports{phase=%q} = %v, want %d", phase, got, want)
+		}
+	}
+
+	// Verify fallback path when ReportStats does not implement FastReportStatsProvider.
+	fallback := &stubMapReportStats{
+		counts: map[nhv1alpha1.NodeReportPhase]int{
+			nhv1alpha1.ReportPhaseDiagnosing: 7,
+		},
+	}
+	regFallback := prometheus.NewRegistry()
+	regFallback.MustRegister(&Collector{ReportStats: fallback})
+	mfsFallback, err := regFallback.Gather()
+	if err != nil {
+		t.Fatalf("gather fallback collector: %v", err)
+	}
+	if fallback.calls != 1 {
+		t.Fatalf("fallback ReportPhaseCounts calls = %d, want 1", fallback.calls)
+	}
+	if len(mfsFallback) != 1 || mfsFallback[0].GetName() != "nodehealth_reports" {
+		t.Fatalf("unexpected fallback metric families: %v", mfsFallback)
 	}
 }

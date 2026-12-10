@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -52,6 +53,8 @@ type NodeHealthPolicyReconciler struct {
 
 	// Now returns the current time; defaults to time.Now when nil.
 	Now func() time.Time
+
+	lastVersion sync.Map // policyName (string) -> uint64 statsVersion
 }
 
 // Reconcile compiles a NodeHealthPolicy into PolicyStore and updates its status.
@@ -61,6 +64,7 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	var policy nhv1alpha1.NodeHealthPolicy
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.lastVersion.Delete(req.Name)
 			if r.Policies != nil {
 				prevCount := r.Policies.PolicyCount()
 				r.Policies.DeletePolicy(req.Name)
@@ -82,10 +86,10 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, nil
 	}
 
-	origStatus := policy.Status.DeepCopy()
-
 	needsReindex, err := r.Policies.UpsertPolicyChanged(&policy)
 	if err != nil {
+		origStatus := policy.Status.DeepCopy()
+		r.lastVersion.Delete(policy.Name)
 		logger.Error(err, "Failed to compile NodeHealthPolicy", "policy", policy.Name)
 		reason := "InvalidSpec"
 		if _, ok := errors.AsType[*SecurityPolicyError](err); ok {
@@ -108,6 +112,13 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, nil
 	}
 
+	if !needsReindex {
+		curVer := r.Policies.StatsVersion()
+		if prev, ok := r.lastVersion.Load(policy.Name); ok && prev.(uint64) == curVer && policy.Status.ObservedGeneration == policy.Generation {
+			return ctrl.Result{RequeueAfter: r.statusRefreshInterval()}, nil
+		}
+	}
+
 	if needsReindex {
 		var nodeList corev1.NodeList
 		if listErr := r.List(ctx, &nodeList); listErr != nil {
@@ -116,6 +127,8 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		r.Policies.ReindexNodes(nodeList.Items)
 	}
 
+	curVer := r.Policies.StatsVersion()
+	origStatus := policy.Status.DeepCopy()
 	poolNodes, quarantined, budgetLimit := r.Policies.PolicyPoolStats(policy.Name)
 	policy.Status.PoolNodes = int32(poolNodes)
 	policy.Status.QuarantinedNodes = int32(quarantined)
@@ -140,6 +153,7 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			"quarantinedNodes", quarantined,
 			"budgetLimit", budgetLimit)
 	}
+	r.lastVersion.Store(policy.Name, curVer)
 
 	return ctrl.Result{RequeueAfter: r.statusRefreshInterval()}, nil
 }

@@ -35,6 +35,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 	"github.com/scclabs/nodehealth/internal/notify"
@@ -1698,4 +1699,317 @@ func TestFeatureShellFreeExecAndAcceleratorResource(t *testing.T) {
 	if ctr.SecurityContext == nil || ctr.SecurityContext.ReadOnlyRootFilesystem == nil || !*ctr.SecurityContext.ReadOnlyRootFilesystem {
 		t.Fatalf("expected ReadOnlyRootFilesystem=true, got %+v", ctr.SecurityContext)
 	}
+}
+
+func TestFeatureSanitizeMetricField(t *testing.T) {
+	t.Run("strips control chars and ANSI escape from name and unit", func(t *testing.T) {
+		raw := `{"metric":{"name":"gpu\r\n\u001b[31mbw\u0007\u007f","value":250.5,"unit":"GB/s\r\n\u001b[0m\u0000"}}`
+		m, ok := ParseDiagnosticMetric(raw)
+		if !ok || m == nil {
+			t.Fatal("expected ParseDiagnosticMetric to succeed")
+		}
+		if strings.ContainsAny(m.Name, "\r\n\x1b\x00\x07\x7f") {
+			t.Fatalf("expected control characters stripped from name, got %q", m.Name)
+		}
+		if strings.ContainsAny(m.Unit, "\r\n\x1b\x00\x07\x7f") {
+			t.Fatalf("expected control characters stripped from unit, got %q", m.Unit)
+		}
+		if m.Name != "gpu[31mbw" {
+			t.Fatalf("name = %q, want %q", m.Name, "gpu[31mbw")
+		}
+		if m.Unit != "GB/s[0m" {
+			t.Fatalf("unit = %q, want %q", m.Unit, "GB/s[0m")
+		}
+	})
+
+	t.Run("truncates overly long name and unit", func(t *testing.T) {
+		longName := strings.Repeat("a", maxMetricNameLen+20)
+		longUnit := strings.Repeat("u", maxMetricUnitLen+20)
+		raw := `{"metric":{"name":"` + longName + `","value":100,"unit":"` + longUnit + `"}}`
+		m, ok := ParseDiagnosticMetric(raw)
+		if !ok || m == nil {
+			t.Fatal("expected ParseDiagnosticMetric to succeed for long name/unit")
+		}
+		if len(m.Name) != maxMetricNameLen {
+			t.Fatalf("len(name) = %d, want %d", len(m.Name), maxMetricNameLen)
+		}
+		if len(m.Unit) != maxMetricUnitLen {
+			t.Fatalf("len(unit) = %d, want %d", len(m.Unit), maxMetricUnitLen)
+		}
+	})
+
+	t.Run("rejects name that sanitizes to empty", func(t *testing.T) {
+		raw := `{"metric":{"name":"\r\n\t\u001b\u0000\u007f   ","value":42,"unit":"GB/s"}}`
+		if m, ok := ParseDiagnosticMetric(raw); ok || m != nil {
+			t.Fatalf("expected metric with empty sanitized name to be rejected, got %+v", m)
+		}
+	})
+}
+
+func TestFeatureExemptDeleteCleanup(t *testing.T) {
+	drainExemptEvents := func(rec *events.FakeRecorder) int {
+		count := 0
+		for {
+			select {
+			case ev := <-rec.Events:
+				if strings.Contains(ev, "NodeQuarantineExempted") {
+					count++
+				}
+			default:
+				return count
+			}
+		}
+	}
+
+	s := testScheme(t)
+	node := makeNode(testNode1, corev1.NodeCondition{Type: testXidCond, Status: corev1.ConditionTrue})
+	node.Annotations = map[string]string{ExemptAnnotation: TaintValueTrue}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(node).Build()
+
+	rules, err := ParseConditionRules([]string{testXidCond + "=True"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := events.NewFakeRecorder(10)
+	r := &NodeConditionReconciler{
+		Client:              c,
+		Recorder:            rec,
+		UnhealthyConditions: rules,
+		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := drainExemptEvents(rec); got != 1 {
+		t.Fatalf("initial reconcile exempt event count = %d, want 1", got)
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := drainExemptEvents(rec); got != 0 {
+		t.Fatalf("second reconcile exempt event count = %d, want 0", got)
+	}
+
+	pred := r.EventPredicate()
+	if pred.DeleteFunc(event.DeleteEvent{Object: node}) {
+		t.Fatal("expected DeleteFunc to return false")
+	}
+
+	// Re-created node with same name must emit NodeQuarantineExempted again.
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := drainExemptEvents(rec); got != 1 {
+		t.Fatalf("post-delete reconcile exempt event count = %d, want 1", got)
+	}
+}
+
+func TestFeatureDiagnosticCPUMemoryLimits(t *testing.T) {
+	r := &NodeReportReconciler{DiagnosticNamespace: featTestNS}
+	rep := &nhv1alpha1.NodeReport{
+		Name: testRep1,
+		UID:  types.UID("uid-cpu-mem-1"),
+		Spec: nhv1alpha1.NodeReportSpec{NodeName: testNode1, Reason: testNCCLReason},
+	}
+
+	t.Run("applies CPULimit and MemoryLimit to Limits and Requests", func(t *testing.T) {
+		const (
+			cpuLimit = "2"
+			memLimit = "2Gi"
+		)
+		prof := DiagnosticProfileConfig{
+			Image:       featNCCLImage,
+			CPULimit:    cpuLimit,
+			MemoryLimit: memLimit,
+		}
+		job := r.buildDiagnosticJob(rep, featTestNS, DiagnosticJobName(rep.Name), prof)
+		ctr := job.Spec.Template.Spec.Containers[0]
+
+		wantCPULim := resource.MustParse(cpuLimit)
+		wantCPUReq := resource.MustParse("500m")
+		wantMemLim := resource.MustParse(memLimit)
+		wantMemReq := resource.MustParse("512Mi")
+
+		if got := ctr.Resources.Limits[corev1.ResourceCPU]; !got.Equal(wantCPULim) {
+			t.Fatalf("cpu limit = %v, want %v", got, wantCPULim)
+		}
+		if got := ctr.Resources.Requests[corev1.ResourceCPU]; !got.Equal(wantCPUReq) {
+			t.Fatalf("cpu request = %v, want %v", got, wantCPUReq)
+		}
+		if got := ctr.Resources.Limits[corev1.ResourceMemory]; !got.Equal(wantMemLim) {
+			t.Fatalf("memory limit = %v, want %v", got, wantMemLim)
+		}
+		if got := ctr.Resources.Requests[corev1.ResourceMemory]; !got.Equal(wantMemReq) {
+			t.Fatalf("memory request = %v, want %v", got, wantMemReq)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		cpuLim string
+		memLim string
+	}{
+		{name: "skips when zero", cpuLim: "0", memLim: "0"},
+		{name: "skips when empty", cpuLim: "", memLim: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prof := DiagnosticProfileConfig{
+				Image:       featNCCLImage,
+				CPULimit:    tc.cpuLim,
+				MemoryLimit: tc.memLim,
+			}
+			job := r.buildDiagnosticJob(rep, featTestNS, DiagnosticJobName(rep.Name), prof)
+			ctr := job.Spec.Template.Spec.Containers[0]
+			if _, ok := ctr.Resources.Limits[corev1.ResourceCPU]; ok {
+				t.Fatalf("expected no cpu limit when CPULimit=%q", tc.cpuLim)
+			}
+			if _, ok := ctr.Resources.Requests[corev1.ResourceCPU]; ok {
+				t.Fatalf("expected no cpu request when CPULimit=%q", tc.cpuLim)
+			}
+			if _, ok := ctr.Resources.Limits[corev1.ResourceMemory]; ok {
+				t.Fatalf("expected no memory limit when MemoryLimit=%q", tc.memLim)
+			}
+			if _, ok := ctr.Resources.Requests[corev1.ResourceMemory]; ok {
+				t.Fatalf("expected no memory request when MemoryLimit=%q", tc.memLim)
+			}
+		})
+	}
+}
+
+func TestFeatureB8CacheLagSingleDiagnosticJob(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	existingJobName := DiagnosticJobName(testRep1)
+	existingJobRef := featTestNS + "/" + existingJobName
+
+	newBaseObjects := func() (*corev1.Node, *nhv1alpha1.NodeReport, *batchv1.Job) {
+		node := makeNode(testNode1)
+		EnsureTaint(node, DefaultSuspectedTaintKey, TaintValueTrue)
+		rep2 := &nhv1alpha1.NodeReport{
+			Name:       testRep2,
+			UID:        types.UID("uid-b8-rep2"),
+			Finalizers: []string{ReportFinalizer},
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: testNode1,
+				Severity: nhv1alpha1.SeveritySuspected,
+				Reason:   testNCCLReason,
+			},
+		}
+		activeJob := &batchv1.Job{
+			Name:      existingJobName,
+			Namespace: featTestNS,
+			Labels: map[string]string{
+				ManagedByLabel: ManagedByValue,
+				NodeLabel:      SafeLabelValue(testNode1),
+			},
+			Annotations: map[string]string{
+				NodeNameAnnotation: testNode1,
+			},
+		}
+		return node, rep2, activeJob
+	}
+
+	t.Run("reuses active job via APIReader when cache lags", func(t *testing.T) {
+		s := testScheme(t)
+		node, rep2, activeJob := newBaseObjects()
+		cacheClient := fake.NewClientBuilder().
+			WithScheme(s).
+			WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+			WithObjects(node, rep2).
+			Build()
+		apiReader := fake.NewClientBuilder().
+			WithScheme(s).
+			WithObjects(activeJob).
+			Build()
+
+		r := &NodeReportReconciler{
+			Client:              cacheClient,
+			APIReader:           apiReader,
+			Scheme:              s,
+			DiagnosticNamespace: featTestNS,
+			DiagnosticImage:     featNCCLImage,
+			MinDistinctTasks:    1,
+			Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+			Now:                 func() time.Time { return now },
+		}
+		r.recordActiveNodeJob(testNode1, existingJobRef)
+
+		res, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.RequeueAfter <= 0 {
+			t.Fatalf("expected positive RequeueAfter while active job runs, got %v", res.RequeueAfter)
+		}
+
+		var jobs batchv1.JobList
+		if err := cacheClient.List(context.Background(), &jobs, client.InNamespace(featTestNS)); err != nil {
+			t.Fatal(err)
+		}
+		if len(jobs.Items) != 0 {
+			t.Fatalf("expected no duplicate diagnostic Job created, got %d", len(jobs.Items))
+		}
+
+		var gotRep nhv1alpha1.NodeReport
+		if err := cacheClient.Get(context.Background(), types.NamespacedName{Name: testRep2}, &gotRep); err != nil {
+			t.Fatal(err)
+		}
+		if gotRep.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing {
+			t.Fatalf("phase = %q, want %q", gotRep.Status.Phase, nhv1alpha1.ReportPhaseDiagnosing)
+		}
+		if gotRep.Status.DiagnosticJob != existingJobRef {
+			t.Fatalf("diagnosticJob = %q, want %q", gotRep.Status.DiagnosticJob, existingJobRef)
+		}
+	})
+
+	t.Run("waits for cache sync without APIReader inside grace window", func(t *testing.T) {
+		s := testScheme(t)
+		node, rep2, _ := newBaseObjects()
+		cacheClient := fake.NewClientBuilder().
+			WithScheme(s).
+			WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+			WithObjects(node, rep2).
+			Build()
+
+		current := now
+		r := &NodeReportReconciler{
+			Client:              cacheClient,
+			Scheme:              s,
+			DiagnosticNamespace: featTestNS,
+			DiagnosticImage:     featNCCLImage,
+			MinDistinctTasks:    1,
+			Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+			Now:                 func() time.Time { return current },
+		}
+		r.recordActiveNodeJob(testNode1, existingJobRef)
+		current = now.Add(time.Second)
+
+		res, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.RequeueAfter != diagCacheSyncRequeue {
+			t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, diagCacheSyncRequeue)
+		}
+
+		var jobs batchv1.JobList
+		if err := cacheClient.List(context.Background(), &jobs, client.InNamespace(featTestNS)); err != nil {
+			t.Fatal(err)
+		}
+		if len(jobs.Items) != 0 {
+			t.Fatalf("expected no duplicate diagnostic Job created during cache sync grace, got %d", len(jobs.Items))
+		}
+
+		var gotRep nhv1alpha1.NodeReport
+		if err := cacheClient.Get(context.Background(), types.NamespacedName{Name: testRep2}, &gotRep); err != nil {
+			t.Fatal(err)
+		}
+		if gotRep.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing {
+			t.Fatalf("phase = %q, want %q", gotRep.Status.Phase, nhv1alpha1.ReportPhaseDiagnosing)
+		}
+		if gotRep.Status.DiagnosticJob != existingJobRef {
+			t.Fatalf("diagnosticJob = %q, want %q", gotRep.Status.DiagnosticJob, existingJobRef)
+		}
+	})
 }

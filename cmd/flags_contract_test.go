@@ -26,6 +26,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+
+	"github.com/scclabs/nodehealth/internal/metrics"
 )
 
 func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
@@ -82,6 +84,28 @@ func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
 	}
 	if len(parsed.allowedImagePrefixes) != 2 {
 		t.Fatalf("expected 2 allowed image prefixes, got %d", len(parsed.allowedImagePrefixes))
+	}
+
+	// Verify diagnostic-cpu-limit and diagnostic-memory-limit validation.
+	for _, invalid := range []string{"not-a-quantity", "-1", "-512Mi"} {
+		badCPU := cfg
+		badCPU.diagnosticCPULimit = invalid
+		if _, err := validateAndParseConfig(badCPU); err == nil {
+			t.Fatalf("expected validateAndParseConfig to reject diagnostic-cpu-limit=%q", invalid)
+		}
+		badMem := cfg
+		badMem.diagnosticMemoryLimit = invalid
+		if _, err := validateAndParseConfig(badMem); err == nil {
+			t.Fatalf("expected validateAndParseConfig to reject diagnostic-memory-limit=%q", invalid)
+		}
+	}
+	for _, valid := range []string{"", "0", "2", "500m", "2Gi"} {
+		okCfg := cfg
+		okCfg.diagnosticCPULimit = valid
+		okCfg.diagnosticMemoryLimit = valid
+		if _, err := validateAndParseConfig(okCfg); err != nil {
+			t.Fatalf("expected validateAndParseConfig to accept limit=%q, got: %v", valid, err)
+		}
 	}
 }
 
@@ -146,4 +170,111 @@ func extractContainerArgsBlock(content string) string {
 		out = append(out, line)
 	}
 	return strings.Join(out, "\n")
+}
+
+var metricNamePattern = regexp.MustCompile(`nodehealth_[a-z0-9_]+`)
+
+func registeredMetricSet() map[string]struct{} {
+	registered := metrics.RegisteredMetricNames()
+	set := make(map[string]struct{}, len(registered))
+	for _, name := range registered {
+		set[name] = struct{}{}
+	}
+	return set
+}
+
+func extractPrometheusRuleExprs(content string) []string {
+	lines := strings.Split(content, "\n")
+	var (
+		exprs      []string
+		inBlock    bool
+		exprIndent int
+		blockLines []string
+	)
+	flushBlock := func() {
+		if inBlock {
+			exprs = append(exprs, strings.Join(blockLines, "\n"))
+			inBlock = false
+			blockLines = nil
+		}
+	}
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if inBlock {
+			if trimmed == "" || indent > exprIndent {
+				blockLines = append(blockLines, trimmed)
+				continue
+			}
+			flushBlock()
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "expr:"); ok {
+			val := strings.TrimSpace(rest)
+			if val == "" || val == "|" || val == "|-" || val == ">" || val == ">-" {
+				inBlock = true
+				exprIndent = indent
+				blockLines = nil
+			} else {
+				exprs = append(exprs, val)
+			}
+		}
+	}
+	flushBlock()
+	return exprs
+}
+
+func TestMetricsMatchPrometheusRules(t *testing.T) {
+	rulePath := filepath.Join("..", "charts", "nodehealth", "templates", "prometheusrule.yaml")
+	raw, err := os.ReadFile(rulePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", rulePath, err)
+	}
+
+	exprs := extractPrometheusRuleExprs(string(raw))
+	if len(exprs) == 0 {
+		t.Fatalf("no expr: entries found in %s", rulePath)
+	}
+
+	registered := registeredMetricSet()
+	seen := make(map[string]struct{})
+	for _, expr := range exprs {
+		for _, name := range metricNamePattern.FindAllString(expr, -1) {
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+			if _, ok := registered[name]; !ok {
+				t.Errorf("prometheusrule.yaml references unregistered metric %q in expr %q", name, expr)
+			}
+		}
+	}
+	if len(seen) == 0 {
+		t.Fatalf("no nodehealth_* metrics found in %s expr: entries", rulePath)
+	}
+}
+
+func TestReadmeMetricsMatchCode(t *testing.T) {
+	readmePath := filepath.Join("..", "README.md")
+	raw, err := os.ReadFile(readmePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", readmePath, err)
+	}
+
+	registered := registeredMetricSet()
+	documented := make(map[string]struct{})
+	for _, name := range metricNamePattern.FindAllString(string(raw), -1) {
+		documented[name] = struct{}{}
+		if _, ok := registered[name]; !ok {
+			t.Errorf("README.md documents unregistered metric %q", name)
+		}
+	}
+	if len(documented) == 0 {
+		t.Fatalf("no nodehealth_* metrics found in %s", readmePath)
+	}
+
+	for _, name := range metrics.RegisteredMetricNames() {
+		if _, ok := documented[name]; !ok {
+			t.Errorf("registered metric %q is missing from README.md", name)
+		}
+	}
 }

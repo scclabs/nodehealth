@@ -18,13 +18,12 @@ limitations under the License.
 package metrics
 
 import (
-	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
-	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -197,10 +196,40 @@ type ReportStatsProvider interface {
 	ReportPhaseCounts() map[nhv1alpha1.NodeReportPhase]int
 }
 
+// FastReportStatsProvider is an optional interface that a ReportStatsProvider
+// may implement to expose per-phase counts without allocating a map.
+type FastReportStatsProvider interface {
+	ReportPhaseCount(phase nhv1alpha1.NodeReportPhase) int
+}
+
+// RegisteredMetricNames returns the complete sorted list of all nodehealth_*
+// Prometheus metric names emitted by this package.
+func RegisteredMetricNames() []string {
+	names := []string{
+		"nodehealth_budget_blocks_total",
+		"nodehealth_budget_limit",
+		"nodehealth_diagnostic_duration_seconds",
+		"nodehealth_diagnostics_total",
+		"nodehealth_drain_evictions_total",
+		"nodehealth_drains_total",
+		"nodehealth_node_flapping_total",
+		"nodehealth_pool_nodes_total",
+		"nodehealth_quarantine_actions_total",
+		"nodehealth_quarantined_nodes",
+		"nodehealth_reports",
+		"nodehealth_reports_gc_total",
+		"nodehealth_webhook_dropped_total",
+		"nodehealth_webhook_events_total",
+	}
+	slices.Sort(names)
+	return names
+}
+
 // Register registers counters and the live node/report collector on the
-// controller-runtime Prometheus registry.
+// controller-runtime Prometheus registry. The reader parameter is ignored and
+// retained solely for backward compatibility; Collector only reads O(1) trackers.
 func Register(
-	reader client.Reader,
+	_ client.Reader,
 	nodeStats NodeStatsProvider,
 	reportStats ReportStatsProvider,
 	unhealthyKey, suspectedKey string,
@@ -218,9 +247,8 @@ func Register(
 			WebhookEventsTotal,
 			WebhookDroppedTotal,
 		)
-		if reader != nil || (nodeStats != nil && reportStats != nil) {
+		if nodeStats != nil || reportStats != nil {
 			ctrlmetrics.Registry.MustRegister(&Collector{
-				Reader:            reader,
 				NodeStats:         nodeStats,
 				ReportStats:       reportStats,
 				UnhealthyTaintKey: unhealthyKey,
@@ -261,9 +289,8 @@ var (
 	)
 )
 
-// Collector emits point-in-time gauges from O(1) trackers or the informer cache.
+// Collector emits point-in-time gauges from O(1) trackers.
 type Collector struct {
-	Reader            client.Reader
 	NodeStats         NodeStatsProvider
 	ReportStats       ReportStatsProvider
 	UnhealthyTaintKey string
@@ -280,8 +307,6 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 
 // Collect implements prometheus.Collector.
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
-	ctx := context.Background()
-
 	if c.NodeStats != nil {
 		unhealthy, suspected := c.NodeStats.QuarantinedNodeCounts()
 		ch <- prometheus.MustNewConstMetric(quarantinedNodesDesc, prometheus.GaugeValue, float64(unhealthy), "unhealthy")
@@ -291,47 +316,18 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(poolNodesTotalDesc, prometheus.GaugeValue, float64(totalNodes))
 			ch <- prometheus.MustNewConstMetric(budgetLimitDesc, prometheus.GaugeValue, float64(budgetLimit))
 		}
-	} else if c.Reader != nil {
-		var nodes corev1.NodeList
-		if err := c.Reader.List(ctx, &nodes); err == nil {
-			var unhealthy, suspected float64
-			for i := range nodes.Items {
-				for _, t := range nodes.Items[i].Spec.Taints {
-					switch t.Key {
-					case c.UnhealthyTaintKey:
-						unhealthy++
-					case c.SuspectedTaintKey:
-						suspected++
-					}
-				}
-			}
-			ch <- prometheus.MustNewConstMetric(quarantinedNodesDesc, prometheus.GaugeValue, unhealthy, "unhealthy")
-			ch <- prometheus.MustNewConstMetric(quarantinedNodesDesc, prometheus.GaugeValue, suspected, "suspected")
-		}
 	}
 
 	if c.ReportStats != nil {
+		if fast, ok := c.ReportStats.(FastReportStatsProvider); ok {
+			for _, p := range allReportPhases {
+				ch <- prometheus.MustNewConstMetric(reportsDesc, prometheus.GaugeValue, float64(fast.ReportPhaseCount(p)), string(p))
+			}
+			return
+		}
 		counts := c.ReportStats.ReportPhaseCounts()
 		for _, p := range allReportPhases {
 			ch <- prometheus.MustNewConstMetric(reportsDesc, prometheus.GaugeValue, float64(counts[p]), string(p))
-		}
-		return
-	}
-
-	if c.Reader != nil {
-		var reports nhv1alpha1.NodeReportList
-		if err := c.Reader.List(ctx, &reports); err == nil {
-			counts := make(map[nhv1alpha1.NodeReportPhase]float64, len(allReportPhases))
-			for i := range reports.Items {
-				p := reports.Items[i].Status.Phase
-				if p == "" {
-					p = nhv1alpha1.ReportPhasePending
-				}
-				counts[p]++
-			}
-			for _, p := range allReportPhases {
-				ch <- prometheus.MustNewConstMetric(reportsDesc, prometheus.GaugeValue, counts[p], string(p))
-			}
 		}
 	}
 }

@@ -497,7 +497,6 @@ func TestNodeReportBelowThresholdEscalates(t *testing.T) {
 }
 
 func TestCollectorEmitsQuarantinedAndReportGauges(t *testing.T) {
-	s := testScheme(t)
 	n1 := makeNode(testNode1)
 	EnsureTaint(n1, DefaultUnhealthyTaintKey, TaintValueTrue)
 	n2 := makeNode(testNode2)
@@ -507,10 +506,16 @@ func TestCollectorEmitsQuarantinedAndReportGauges(t *testing.T) {
 		Spec:   nhv1alpha1.NodeReportSpec{NodeName: testNode2, Reason: testNCCLReason},
 		Status: nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseDiagnosing},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(n1, n2, rep).Build()
+	poolTracker := NewPoolTracker(nil, DefaultUnhealthyTaintKey, DefaultSuspectedTaintKey)
+	poolTracker.UpdateNode(n1)
+	poolTracker.UpdateNode(n2)
+	repTracker := NewReportTracker()
+	repTracker.UpdateReport(rep)
+
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(&metrics.Collector{
-		Reader:            c,
+		NodeStats:         poolTracker,
+		ReportStats:       repTracker,
 		UnhealthyTaintKey: DefaultUnhealthyTaintKey,
 		SuspectedTaintKey: DefaultSuspectedTaintKey,
 	})
@@ -518,8 +523,8 @@ func TestCollectorEmitsQuarantinedAndReportGauges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(mfs) != 2 {
-		t.Fatalf("expected 2 metric families, got %d", len(mfs))
+	if len(mfs) != 4 {
+		t.Fatalf("expected 4 metric families, got %d", len(mfs))
 	}
 }
 

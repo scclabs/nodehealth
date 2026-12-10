@@ -29,19 +29,29 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    {{- $apiServerPorts := .Values.networkPolicy.apiServerPorts | default (list 443 6443) }}
     - ports:
+        {{- range $apiServerPorts }}
         - protocol: TCP
-          port: 443
-        - protocol: TCP
-          port: 6443
-    {{- with .Values.networkPolicy.webhookCIDRs }}
+          port: {{ . }}
+        {{- end }}
+    {{- if .Values.networkPolicy.webhookCIDRs }}
+    {{- $webhookPorts := .Values.networkPolicy.webhookPorts | default (list 443) }}
     - to:
-        {{- range . }}
+        {{- range .Values.networkPolicy.webhookCIDRs }}
         - ipBlock:
             cidr: {{ . }}
         {{- end }}
       ports:
+        {{- range $webhookPorts }}
         - protocol: TCP
-          port: 443
+          port: {{ . }}
+        {{- end }}
+    {{- else if .Values.networkPolicy.webhookPorts }}
+    - ports:
+        {{- range .Values.networkPolicy.webhookPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
     {{- end }}
 {{- end }}

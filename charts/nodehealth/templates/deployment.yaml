@@ -70,6 +70,12 @@ spec:
             - {{ printf "--allowed-diagnostic-image-prefixes=%s" .Values.controller.allowedDiagnosticImagePrefixes | quote }}
             {{- end }}
             - --diagnostic-timeout-seconds={{ .Values.controller.diagnosticTimeoutSeconds }}
+            {{- if .Values.controller.diagnosticCPULimit }}
+            - {{ printf "--diagnostic-cpu-limit=%s" .Values.controller.diagnosticCPULimit | quote }}
+            {{- end }}
+            {{- if .Values.controller.diagnosticMemoryLimit }}
+            - {{ printf "--diagnostic-memory-limit=%s" .Values.controller.diagnosticMemoryLimit | quote }}
+            {{- end }}
             {{- if .Values.controller.diagnosticShmSize }}
             - --diagnostic-shm-size={{ .Values.controller.diagnosticShmSize }}
             {{- end }}

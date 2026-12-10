@@ -18,7 +18,6 @@ package nodehealth
 
 import (
 	"fmt"
-	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -115,8 +114,12 @@ func (t *PoolTracker) OnDelete(obj any) {
 
 // UpdateNode updates tracked membership and quarantine taints for one Node.
 func (t *PoolTracker) UpdateNode(node *corev1.Node) {
+	t.updateNodeChanged(node)
+}
+
+func (t *PoolTracker) updateNodeChanged(node *corev1.Node) bool {
 	if node == nil {
-		return
+		return false
 	}
 	inPool := t.poolSelector == nil || t.poolSelector.Matches(labels.Set(node.Labels))
 	unhealthy := HasTaint(node, t.unhealthyTaintKey)
@@ -125,42 +128,92 @@ func (t *PoolTracker) UpdateNode(node *corev1.Node) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	changed := false
+	_, wasInPool := t.poolNodes[node.Name]
 	if inPool {
-		t.poolNodes[node.Name] = struct{}{}
-	} else {
+		if !wasInPool {
+			t.poolNodes[node.Name] = struct{}{}
+			changed = true
+		}
+	} else if wasInPool {
 		delete(t.poolNodes, node.Name)
+		changed = true
 	}
+
+	_, wasUnhealthy := t.unhealthySet[node.Name]
 	if unhealthy {
-		t.unhealthySet[node.Name] = struct{}{}
-	} else {
+		if !wasUnhealthy {
+			t.unhealthySet[node.Name] = struct{}{}
+			changed = true
+		}
+	} else if wasUnhealthy {
 		delete(t.unhealthySet, node.Name)
+		changed = true
 	}
+
+	_, wasSuspected := t.suspectedSet[node.Name]
 	if suspected {
-		t.suspectedSet[node.Name] = struct{}{}
-	} else {
+		if !wasSuspected {
+			t.suspectedSet[node.Name] = struct{}{}
+			changed = true
+		}
+	} else if wasSuspected {
 		delete(t.suspectedSet, node.Name)
+		changed = true
 	}
-	if inPool && (unhealthy || suspected) {
-		t.poolQuarantined[node.Name] = struct{}{}
-	} else {
+
+	quarantined := inPool && (unhealthy || suspected)
+	_, wasQuarantined := t.poolQuarantined[node.Name]
+	if quarantined {
+		if !wasQuarantined {
+			t.poolQuarantined[node.Name] = struct{}{}
+			changed = true
+		}
+	} else if wasQuarantined {
 		delete(t.poolQuarantined, node.Name)
+		changed = true
 	}
+
 	if unhealthy || suspected {
 		delete(t.reservations, node.Name)
 	}
-	t.syncCountersLocked()
+	if changed {
+		t.syncCountersLocked()
+	}
+	return changed
 }
 
 // DeleteNode removes a deleted Node from all tracked sets.
 func (t *PoolTracker) DeleteNode(name string) {
+	t.deleteNodeChanged(name)
+}
+
+func (t *PoolTracker) deleteNodeChanged(name string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	delete(t.poolNodes, name)
-	delete(t.poolQuarantined, name)
-	delete(t.unhealthySet, name)
-	delete(t.suspectedSet, name)
+
+	changed := false
+	if _, ok := t.poolNodes[name]; ok {
+		delete(t.poolNodes, name)
+		changed = true
+	}
+	if _, ok := t.poolQuarantined[name]; ok {
+		delete(t.poolQuarantined, name)
+		changed = true
+	}
+	if _, ok := t.unhealthySet[name]; ok {
+		delete(t.unhealthySet, name)
+		changed = true
+	}
+	if _, ok := t.suspectedSet[name]; ok {
+		delete(t.suspectedSet, name)
+		changed = true
+	}
 	delete(t.reservations, name)
-	t.syncCountersLocked()
+	if changed {
+		t.syncCountersLocked()
+	}
+	return changed
 }
 
 func (t *PoolTracker) syncCountersLocked() {
@@ -275,18 +328,42 @@ func (t *PoolTracker) now() time.Time {
 	return time.Now()
 }
 
-// ReportTracker maintains O(1) per-phase NodeReport counts for Prometheus scrapes.
+var knownReportPhases = [5]nhv1alpha1.NodeReportPhase{
+	nhv1alpha1.ReportPhasePending,
+	nhv1alpha1.ReportPhaseBlockedByBudget,
+	nhv1alpha1.ReportPhaseDiagnosing,
+	nhv1alpha1.ReportPhaseCleared,
+	nhv1alpha1.ReportPhaseConfirmedUnhealthy,
+}
+
+func phaseIndex(p nhv1alpha1.NodeReportPhase) int {
+	switch p {
+	case nhv1alpha1.ReportPhasePending:
+		return 0
+	case nhv1alpha1.ReportPhaseBlockedByBudget:
+		return 1
+	case nhv1alpha1.ReportPhaseDiagnosing:
+		return 2
+	case nhv1alpha1.ReportPhaseCleared:
+		return 3
+	case nhv1alpha1.ReportPhaseConfirmedUnhealthy:
+		return 4
+	default:
+		return -1
+	}
+}
+
+// ReportTracker maintains O(1) lock-free per-phase NodeReport counts for Prometheus scrapes.
 type ReportTracker struct {
-	mu     sync.RWMutex
-	phases map[string]nhv1alpha1.NodeReportPhase
-	counts map[nhv1alpha1.NodeReportPhase]int
+	mu          sync.Mutex
+	phases      map[string]nhv1alpha1.NodeReportPhase
+	phaseCounts [5]atomic.Int64
 }
 
 // NewReportTracker constructs a ReportTracker.
 func NewReportTracker() *ReportTracker {
 	return &ReportTracker{
 		phases: make(map[string]nhv1alpha1.NodeReportPhase),
-		counts: make(map[nhv1alpha1.NodeReportPhase]int, 5),
 	}
 }
 
@@ -323,18 +400,22 @@ func (t *ReportTracker) UpdateReport(rep *nhv1alpha1.NodeReport) {
 	if phase == "" {
 		phase = nhv1alpha1.ReportPhasePending
 	}
+	newIdx := phaseIndex(phase)
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if prev, exists := t.phases[rep.Name]; exists {
 		if prev == phase {
 			return
 		}
-		if t.counts[prev] > 0 {
-			t.counts[prev]--
+		if prevIdx := phaseIndex(prev); prevIdx >= 0 {
+			t.phaseCounts[prevIdx].Add(-1)
 		}
 	}
 	t.phases[rep.Name] = phase
-	t.counts[phase]++
+	if newIdx >= 0 {
+		t.phaseCounts[newIdx].Add(1)
+	}
 }
 
 // DeleteReport removes a deleted NodeReport from phase tracking.
@@ -342,18 +423,34 @@ func (t *ReportTracker) DeleteReport(name string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if prev, exists := t.phases[name]; exists {
-		if t.counts[prev] > 0 {
-			t.counts[prev]--
+		if prevIdx := phaseIndex(prev); prevIdx >= 0 {
+			t.phaseCounts[prevIdx].Add(-1)
 		}
 		delete(t.phases, name)
 	}
 }
 
-// ReportPhaseCounts implements metrics.ReportStatsProvider in O(1).
+// ReportPhaseCount returns the current number of NodeReports in phase p in
+// lock-free O(1) with zero allocations.
+func (t *ReportTracker) ReportPhaseCount(p nhv1alpha1.NodeReportPhase) int {
+	idx := phaseIndex(p)
+	if idx < 0 {
+		return 0
+	}
+	v := t.phaseCounts[idx].Load()
+	if v < 0 {
+		return 0
+	}
+	return int(v)
+}
+
+// ReportPhaseCounts implements metrics.ReportStatsProvider in lock-free O(1).
 func (t *ReportTracker) ReportPhaseCounts() map[nhv1alpha1.NodeReportPhase]int {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	out := make(map[nhv1alpha1.NodeReportPhase]int, len(t.counts))
-	maps.Copy(out, t.counts)
+	out := make(map[nhv1alpha1.NodeReportPhase]int, len(knownReportPhases))
+	for i, p := range knownReportPhases {
+		if v := t.phaseCounts[i].Load(); v > 0 {
+			out[p] = int(v)
+		}
+	}
 	return out
 }

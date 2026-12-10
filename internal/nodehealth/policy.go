@@ -75,6 +75,8 @@ type DiagnosticProfileConfig struct {
 	Args                []string
 	GPUCount            int32
 	AcceleratorResource string
+	CPULimit            string
+	MemoryLimit         string
 	ShmSize             string
 	ExtraResources      corev1.ResourceList
 	AllowIPCLock        bool
@@ -146,6 +148,14 @@ type PolicyStore struct {
 	security       PolicySecurityConfig
 	byName         map[string]*compiledPolicy
 	snap           atomic.Pointer[policySnapshot]
+	statsVersion   atomic.Uint64
+	nodeOwners     sync.Map // nodeName (string) -> policyName (string)
+}
+
+// NewStaticPolicyStore constructs a PolicyStore with static CLI/test defaults
+// and no dynamic NodeHealthPolicy CRs.
+func NewStaticPolicyStore(defaults ResolvedPolicy) *PolicyStore {
+	return NewPolicyStore(defaults, nil)
 }
 
 // NewPolicyStore constructs a PolicyStore backed by CLI defaults and defaultTracker.
@@ -217,19 +227,46 @@ func (s *PolicyStore) OnDelete(obj any) {
 	}
 }
 
+// StatsVersion returns a monotonically increasing version incremented whenever
+// pool membership, quarantine state, or compiled policies change.
+func (s *PolicyStore) StatsVersion() uint64 {
+	return s.statsVersion.Load()
+}
+
 // NodeEventHandler returns a ResourceEventHandler adapter that routes Node
-// informer events to UpdateNode and DeleteNode.
+// informer events to UpdateNode and DeleteNode with O(1) lock-free heartbeat
+// pruning and O(1) taint-only owner routing.
 func (s *PolicyStore) NodeEventHandler() toolscache.ResourceEventHandler {
+	unhealthyKey := s.defaults.Budget.unhealthyKey()
+	suspectedKey := s.defaults.Budget.suspectedKey()
 	return toolscache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if node, ok := obj.(*corev1.Node); ok {
 				s.UpdateNode(node)
 			}
 		},
-		UpdateFunc: func(_, newObj any) {
-			if node, ok := newObj.(*corev1.Node); ok {
-				s.UpdateNode(node)
+		UpdateFunc: func(oldObj, newObj any) {
+			newNode, ok := newObj.(*corev1.Node)
+			if !ok || newNode == nil {
+				return
 			}
+			oldNode, ok := oldObj.(*corev1.Node)
+			if !ok || oldNode == nil {
+				s.UpdateNode(newNode)
+				return
+			}
+			taintsEqual := (len(oldNode.Spec.Taints) == 0 && len(newNode.Spec.Taints) == 0) ||
+				(HasTaint(oldNode, unhealthyKey) == HasTaint(newNode, unhealthyKey) &&
+					HasTaint(oldNode, suspectedKey) == HasTaint(newNode, suspectedKey))
+			labelsEqual := maps.Equal(oldNode.Labels, newNode.Labels)
+			if taintsEqual && labelsEqual {
+				return
+			}
+			if labelsEqual {
+				s.updateNodeTaintsOnly(newNode)
+				return
+			}
+			s.UpdateNode(newNode)
 		},
 		DeleteFunc: func(obj any) {
 			if tomb, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
@@ -281,6 +318,7 @@ func (s *PolicyStore) UpsertPolicyChanged(pol *nhv1alpha1.NodeHealthPolicy) (boo
 
 	s.byName[pol.Name] = compiled
 	s.publishSnapshotLocked()
+	s.statsVersion.Add(1)
 	return needsReindex, nil
 }
 
@@ -294,7 +332,11 @@ func (s *PolicyStore) DeletePolicy(name string) {
 		return
 	}
 	delete(s.byName, name)
+	if len(s.byName) == 0 {
+		s.nodeOwners.Clear()
+	}
 	s.publishSnapshotLocked()
+	s.statsVersion.Add(1)
 }
 
 // ReindexNodes re-evaluates pool membership for the provided nodes against the
@@ -308,6 +350,11 @@ func (s *PolicyStore) ReindexNodes(nodes []corev1.Node) {
 	for i := range nodes {
 		node := &nodes[i]
 		owner := matchPolicy(snap.policies, node)
+		ownerName := ""
+		if owner != nil {
+			ownerName = owner.name
+		}
+		s.nodeOwners.Store(node.Name, ownerName)
 		for _, cp := range snap.policies {
 			if cp == owner {
 				cp.tracker.UpdateNode(node)
@@ -315,6 +362,41 @@ func (s *PolicyStore) ReindexNodes(nodes []corev1.Node) {
 				cp.tracker.DeleteNode(node.Name)
 			}
 		}
+	}
+	s.statsVersion.Add(1)
+}
+
+func (s *PolicyStore) updateNodeTaintsOnly(node *corev1.Node) {
+	snap := s.loadSnap()
+	if len(snap.policies) == 0 {
+		if s.defaultTracker.updateNodeChanged(node) {
+			s.statsVersion.Add(1)
+		}
+		return
+	}
+	ownerVal, ok := s.nodeOwners.Load(node.Name)
+	if !ok {
+		s.UpdateNode(node)
+		return
+	}
+	ownerName := ownerVal.(string)
+	if ownerName == "" {
+		if s.defaultTracker.updateNodeChanged(node) {
+			s.statsVersion.Add(1)
+		}
+		return
+	}
+	cp, exists := snap.byName[ownerName]
+	if !exists {
+		s.UpdateNode(node)
+		return
+	}
+	changed := s.defaultTracker.updateNodeChanged(node)
+	if cp.tracker.updateNodeChanged(node) {
+		changed = true
+	}
+	if changed {
+		s.statsVersion.Add(1)
 	}
 }
 
@@ -324,29 +406,74 @@ func (s *PolicyStore) UpdateNode(node *corev1.Node) {
 	if node == nil {
 		return
 	}
-	s.defaultTracker.UpdateNode(node)
+	changed := s.defaultTracker.updateNodeChanged(node)
 
 	snap := s.loadSnap()
 	if len(snap.policies) == 0 {
+		if changed {
+			s.statsVersion.Add(1)
+		}
 		return
 	}
 	owner := matchPolicy(snap.policies, node)
-	for _, cp := range snap.policies {
-		if cp == owner {
-			cp.tracker.UpdateNode(node)
-		} else {
-			cp.tracker.DeleteNode(node.Name)
+	newOwnerName := ""
+	if owner != nil {
+		newOwnerName = owner.name
+	}
+	if prevVal, hasPrev := s.nodeOwners.Load(node.Name); hasPrev {
+		prevOwnerName := prevVal.(string)
+		if prevOwnerName != newOwnerName && prevOwnerName != "" {
+			if prevCP, ok := snap.byName[prevOwnerName]; ok {
+				if prevCP.tracker.deleteNodeChanged(node.Name) {
+					changed = true
+				}
+			}
 		}
+		if owner != nil {
+			if owner.tracker.updateNodeChanged(node) {
+				changed = true
+			}
+		}
+	} else {
+		for _, cp := range snap.policies {
+			if cp == owner {
+				if cp.tracker.updateNodeChanged(node) {
+					changed = true
+				}
+			} else if cp.tracker.deleteNodeChanged(node.Name) {
+				changed = true
+			}
+		}
+	}
+	s.nodeOwners.Store(node.Name, newOwnerName)
+	if changed {
+		s.statsVersion.Add(1)
 	}
 }
 
 // DeleteNode removes a deleted node from defaultTracker and all policy PoolTrackers.
 func (s *PolicyStore) DeleteNode(name string) {
-	s.defaultTracker.DeleteNode(name)
+	changed := s.defaultTracker.deleteNodeChanged(name)
 
 	snap := s.loadSnap()
-	for _, cp := range snap.policies {
-		cp.tracker.DeleteNode(name)
+	if prevVal, ok := s.nodeOwners.LoadAndDelete(name); ok {
+		prevOwnerName := prevVal.(string)
+		if prevOwnerName != "" {
+			if cp, exists := snap.byName[prevOwnerName]; exists {
+				if cp.tracker.deleteNodeChanged(name) {
+					changed = true
+				}
+			}
+		}
+	} else {
+		for _, cp := range snap.policies {
+			if cp.tracker.deleteNodeChanged(name) {
+				changed = true
+			}
+		}
+	}
+	if changed {
+		s.statsVersion.Add(1)
 	}
 }
 
@@ -638,6 +765,8 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		Args:                slices.Clone(prof.Args),
 		GPUCount:            prof.GPUCount,
 		AcceleratorResource: accelRes,
+		CPULimit:            fallback.CPULimit,
+		MemoryLimit:         fallback.MemoryLimit,
 		ShmSize:             prof.ShmSize,
 		ExtraResources:      extraResources,
 		AllowIPCLock:        prof.AllowIPCLock,
