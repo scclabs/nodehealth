@@ -20,11 +20,13 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
@@ -286,9 +288,10 @@ func TestWebhookEventFiltering(t *testing.T) {
 
 	var droppedCount atomic.Int32
 	notifier, err := NewWebhookNotifier(WebhookConfig{
-		URL:       srv.URL,
-		AllowHTTP: true,
-		Events:    []string{EventNodeQuarantined, EventDiagnosticFailed},
+		URL:             srv.URL,
+		AllowHTTP:       true,
+		AllowPrivateIPs: true,
+		Events:          []string{EventNodeQuarantined, EventDiagnosticFailed},
 		OnDropped: func(string) {
 			droppedCount.Add(1)
 		},
@@ -345,10 +348,11 @@ func TestWebhookRetryOn5xxAndSuccess(t *testing.T) {
 
 	resultCh := make(chan string, 1)
 	notifier, err := NewWebhookNotifier(WebhookConfig{
-		URL:            srv.URL,
-		AllowHTTP:      true,
-		MaxAttempts:    3,
-		InitialBackoff: 5 * time.Millisecond,
+		URL:             srv.URL,
+		AllowHTTP:       true,
+		AllowPrivateIPs: true,
+		MaxAttempts:     3,
+		InitialBackoff:  5 * time.Millisecond,
 		OnSent: func(_, result string) {
 			resultCh <- result
 		},
@@ -403,10 +407,11 @@ func TestWebhookRedirectRejected(t *testing.T) {
 
 	resultCh := make(chan string, 1)
 	notifier, err := NewWebhookNotifier(WebhookConfig{
-		URL:            redirectSrv.URL,
-		AllowHTTP:      true,
-		MaxAttempts:    3,
-		InitialBackoff: 5 * time.Millisecond,
+		URL:             redirectSrv.URL,
+		AllowHTTP:       true,
+		AllowPrivateIPs: true,
+		MaxAttempts:     3,
+		InitialBackoff:  5 * time.Millisecond,
 		OnSent: func(_, result string) {
 			resultCh <- result
 		},
@@ -463,9 +468,10 @@ func TestWebhookQueueFullDropsNonBlocking(t *testing.T) {
 
 	var dropped atomic.Int32
 	notifier, err := NewWebhookNotifier(WebhookConfig{
-		URL:       srv.URL,
-		AllowHTTP: true,
-		QueueSize: 2,
+		URL:             srv.URL,
+		AllowHTTP:       true,
+		AllowPrivateIPs: true,
+		QueueSize:       2,
 		OnDropped: func(string) {
 			dropped.Add(1)
 		},
@@ -540,6 +546,7 @@ func TestWebhookCircuitBreakerOpensAndRecovers(t *testing.T) {
 	notifier, err := NewWebhookNotifier(WebhookConfig{
 		URL:                     srv.URL,
 		AllowHTTP:               true,
+		AllowPrivateIPs:         true,
 		MaxAttempts:             1,
 		InitialBackoff:          1 * time.Millisecond,
 		CircuitFailureThreshold: 3,
@@ -620,5 +627,260 @@ func TestWebhookCircuitBreakerOpensAndRecovers(t *testing.T) {
 	waitResult(ResultSucceeded)
 	if got := serverHits.Load(); got != 6 {
 		t.Fatalf("expected 6 server hits after circuit closed, got %d", got)
+	}
+}
+
+func TestWebhookSSRFProtection(t *testing.T) {
+	t.Run("default config blocks loopback httptest server", func(t *testing.T) {
+		var serverHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serverHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		resultCh := make(chan string, 1)
+		notifier, err := NewWebhookNotifier(WebhookConfig{
+			URL:            srv.URL,
+			AllowHTTP:      true,
+			MaxAttempts:    2,
+			InitialBackoff: 5 * time.Millisecond,
+			OnSent: func(_, result string) {
+				resultCh <- result
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookNotifier: %v", err)
+		}
+
+		// Verify default transport enforces TLS 1.2+.
+		transport, ok := notifier.client.Transport.(*http.Transport)
+		if !ok || transport.TLSClientConfig == nil {
+			t.Fatal("expected custom *http.Transport with TLSClientConfig")
+		}
+		if transport.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+			t.Fatalf("expected TLS MinVersion %d, got %d", tls.VersionTLS12, transport.TLSClientConfig.MinVersion)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- notifier.Start(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		notifier.Notify(EventPayload{
+			Event: EventNodeQuarantined,
+			Node:  "gpu-node-ssrf",
+		})
+
+		select {
+		case res := <-resultCh:
+			if res != ResultFailed {
+				t.Fatalf("expected result %q when loopback is blocked, got %q", ResultFailed, res)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for SSRF rejection")
+		}
+
+		if got := serverHits.Load(); got != 0 {
+			t.Fatalf("expected 0 hits on loopback server, got %d", got)
+		}
+	})
+
+	t.Run("validateTargetIP matrix", func(t *testing.T) {
+		tests := []struct {
+			ip              string
+			allowPrivateIPs bool
+			wantErr         bool
+		}{
+			// Cloud metadata and link-local are always blocked.
+			{ip: "169.254.169.254", allowPrivateIPs: false, wantErr: true},
+			{ip: "169.254.169.254", allowPrivateIPs: true, wantErr: true},
+			{ip: "fe80::1", allowPrivateIPs: false, wantErr: true},
+			{ip: "fe80::1", allowPrivateIPs: true, wantErr: true},
+			{ip: "::ffff:169.254.169.254", allowPrivateIPs: true, wantErr: true},
+			// Unspecified and multicast are always blocked.
+			{ip: "0.0.0.0", allowPrivateIPs: true, wantErr: true},
+			{ip: "::", allowPrivateIPs: true, wantErr: true},
+			{ip: "224.0.0.1", allowPrivateIPs: true, wantErr: true},
+			{ip: "ff02::1", allowPrivateIPs: true, wantErr: true},
+			// Loopback and private IPs blocked by default, allowed when AllowPrivateIPs=true.
+			{ip: "127.0.0.1", allowPrivateIPs: false, wantErr: true},
+			{ip: "127.0.0.1", allowPrivateIPs: true, wantErr: false},
+			{ip: "::1", allowPrivateIPs: false, wantErr: true},
+			{ip: "::1", allowPrivateIPs: true, wantErr: false},
+			{ip: "10.0.0.1", allowPrivateIPs: false, wantErr: true},
+			{ip: "10.0.0.1", allowPrivateIPs: true, wantErr: false},
+			{ip: "172.16.0.1", allowPrivateIPs: false, wantErr: true},
+			{ip: "172.16.0.1", allowPrivateIPs: true, wantErr: false},
+			{ip: "192.168.1.1", allowPrivateIPs: false, wantErr: true},
+			{ip: "192.168.1.1", allowPrivateIPs: true, wantErr: false},
+			{ip: "fc00::1", allowPrivateIPs: false, wantErr: true},
+			{ip: "fc00::1", allowPrivateIPs: true, wantErr: false},
+			// Public IPs are always allowed.
+			{ip: "93.184.216.34", allowPrivateIPs: false, wantErr: false},
+			{ip: "93.184.216.34", allowPrivateIPs: true, wantErr: false},
+			{ip: "2606:2800:220:1:248:1893:25c8:1946", allowPrivateIPs: false, wantErr: false},
+		}
+
+		for _, tc := range tests {
+			addr, err := netip.ParseAddr(tc.ip)
+			if err != nil {
+				t.Fatalf("parse ip %q: %v", tc.ip, err)
+			}
+			err = validateTargetIP(addr, tc.allowPrivateIPs)
+			if tc.wantErr && err == nil {
+				t.Errorf("validateTargetIP(%s, allowPrivate=%v) = nil, want error", tc.ip, tc.allowPrivateIPs)
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("validateTargetIP(%s, allowPrivate=%v) = %v, want nil", tc.ip, tc.allowPrivateIPs, err)
+			}
+		}
+	})
+}
+
+func TestWebhookSecretHotReload(t *testing.T) {
+	const (
+		initialSecret = "initial-secret-v1"
+		rotatedSecret = "rotated-secret-v2"
+	)
+
+	secretPath := filepath.Join(t.TempDir(), "webhook-secret")
+	if err := os.WriteFile(secretPath, []byte(initialSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("write initial secret: %v", err)
+	}
+
+	type receivedReq struct {
+		body      []byte
+		signature string
+	}
+	gotCh := make(chan receivedReq, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		gotCh <- receivedReq{
+			body:      body,
+			signature: r.Header.Get(SignatureHeader),
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	notifier, err := NewWebhookNotifier(WebhookConfig{
+		URL:             srv.URL,
+		AllowHTTP:       true,
+		AllowPrivateIPs: true,
+		SecretFile:      secretPath,
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- notifier.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// First delivery uses initial secret.
+	notifier.Notify(EventPayload{Event: EventNodeQuarantined, Node: "gpu-node-1"})
+	var first receivedReq
+	select {
+	case first = <-gotCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first webhook delivery")
+	}
+	if want := ComputeSignature(first.body, []byte(initialSecret)); first.signature != want {
+		t.Fatalf("first signature mismatch: got %q, want %q", first.signature, want)
+	}
+
+	// Rotate secret and bump mtime so hot-reload triggers reliably even on coarse filesystems.
+	if err := os.WriteFile(secretPath, []byte("  "+rotatedSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("write rotated secret: %v", err)
+	}
+	futureTime := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(secretPath, futureTime, futureTime); err != nil {
+		t.Fatalf("chtimes rotated secret: %v", err)
+	}
+
+	// Second delivery uses rotated secret.
+	notifier.Notify(EventPayload{Event: EventNodeQuarantined, Node: "gpu-node-2"})
+	var second receivedReq
+	select {
+	case second = <-gotCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second webhook delivery")
+	}
+	if want := ComputeSignature(second.body, []byte(rotatedSecret)); second.signature != want {
+		t.Fatalf("rotated signature mismatch: got %q, want %q", second.signature, want)
+	}
+
+	// Transient invalid reload (empty file) preserves previous secret.
+	if err := os.WriteFile(secretPath, []byte("   \n"), 0o600); err != nil {
+		t.Fatalf("write empty secret: %v", err)
+	}
+	laterTime := futureTime.Add(2 * time.Second)
+	if err := os.Chtimes(secretPath, laterTime, laterTime); err != nil {
+		t.Fatalf("chtimes empty secret: %v", err)
+	}
+
+	notifier.Notify(EventPayload{Event: EventNodeQuarantined, Node: "gpu-node-3"})
+	var third receivedReq
+	select {
+	case third = <-gotCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for third webhook delivery")
+	}
+	if want := ComputeSignature(third.body, []byte(rotatedSecret)); third.signature != want {
+		t.Fatalf("fallback signature mismatch: got %q, want %q", third.signature, want)
+	}
+}
+
+func TestSanitizeURLForLog(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "strips query token",
+			raw:  testWebhookURL + "?token=secret&foo=bar",
+			want: testWebhookURL,
+		},
+		{
+			name: "strips userinfo query and fragment",
+			raw:  "https://admin:s3cr3t@hooks.example.com:8443/v1/notify?api_key=abc#section",
+			want: "https://hooks.example.com:8443/v1/notify",
+		},
+		{
+			name: "clean url unchanged",
+			raw:  testWebhookURL,
+			want: testWebhookURL,
+		},
+		{
+			name: "invalid url returns placeholder",
+			raw:  "://bad-url",
+			want: "<invalid-url>",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SanitizeURLForLog(tc.raw); got != tc.want {
+				t.Errorf("SanitizeURLForLog(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
 	}
 }

@@ -22,15 +22,20 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -85,6 +90,8 @@ const (
 	maxResponseDrainBytes = 4096
 )
 
+var errBlockedTargetIP = errors.New("webhook target IP blocked")
+
 // DefaultEvents returns a copy of the default subscribed webhook event names.
 func DefaultEvents() []string {
 	return []string{
@@ -127,6 +134,10 @@ type WebhookConfig struct {
 
 	// AllowHTTP permits plain http:// webhook URLs (for in-cluster or local testing).
 	AllowHTTP bool
+
+	// AllowPrivateIPs permits webhook connections to loopback and private (RFC1918/ULA) IP addresses.
+	// Link-local (including cloud metadata 169.254.169.254), unspecified, and multicast addresses are always blocked.
+	AllowPrivateIPs bool
 
 	// SecretFile is an optional path to a file containing the HMAC-SHA256 signing secret.
 	SecretFile string
@@ -176,7 +187,10 @@ type WebhookConfig struct {
 // via a bounded queue, exponential backoff retries, and a consecutive-failure circuit breaker.
 type WebhookNotifier struct {
 	endpoint                string
+	secretFile              string
+	secretMu                sync.RWMutex
 	secret                  []byte
+	secretModTime           time.Time
 	events                  map[string]struct{}
 	clusterName             string
 	client                  *http.Client
@@ -206,17 +220,16 @@ func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
 		return nil, err
 	}
 
-	var secret []byte
+	var (
+		secret        []byte
+		secretModTime time.Time
+	)
 	if cfg.SecretFile != "" {
-		raw, err := os.ReadFile(cfg.SecretFile)
+		var err error
+		secret, secretModTime, err = loadSecretFile(cfg.SecretFile)
 		if err != nil {
-			return nil, fmt.Errorf("read webhook secret file: %w", err)
+			return nil, err
 		}
-		trimmed := bytes.TrimSpace(raw)
-		if len(trimmed) == 0 {
-			return nil, fmt.Errorf("webhook secret file %q is empty", cfg.SecretFile)
-		}
-		secret = trimmed
 	}
 
 	timeout := cfg.Timeout
@@ -259,11 +272,13 @@ func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
 		logger = log.Log.WithName("webhook-notifier")
 	}
 
-	httpClient := buildHTTPClient(cfg.HTTPClient, timeout)
+	httpClient := buildHTTPClient(cfg.HTTPClient, timeout, cfg.AllowPrivateIPs)
 
 	return &WebhookNotifier{
 		endpoint:                cfg.URL,
+		secretFile:              cfg.SecretFile,
 		secret:                  secret,
+		secretModTime:           secretModTime,
 		events:                  buildEventSet(cfg.Events),
 		clusterName:             cfg.ClusterName,
 		client:                  httpClient,
@@ -389,6 +404,7 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 	if halfOpen {
 		w.circuitOpenUntil = w.now().Add(w.circuitCooldown)
 		w.logger.Error(err, "Reopened webhook circuit breaker after probe failure",
+			"endpoint", SanitizeURLForLog(w.endpoint),
 			"event", payload.Event,
 			"node", payload.Node,
 			"cooldown", w.circuitCooldown,
@@ -396,6 +412,7 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 	} else if w.consecutiveFailures >= w.circuitFailureThreshold {
 		w.circuitOpenUntil = w.now().Add(w.circuitCooldown)
 		w.logger.Error(err, "Opened webhook circuit breaker after consecutive failures",
+			"endpoint", SanitizeURLForLog(w.endpoint),
 			"event", payload.Event,
 			"node", payload.Node,
 			"consecutiveFailures", w.consecutiveFailures,
@@ -403,6 +420,7 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 		)
 	} else {
 		w.logger.Error(err, "Failed to deliver webhook event",
+			"endpoint", SanitizeURLForLog(w.endpoint),
 			"event", payload.Event,
 			"node", payload.Node,
 			"consecutiveFailures", w.consecutiveFailures,
@@ -447,14 +465,22 @@ func (w *WebhookNotifier) sendOnce(ctx context.Context, event string, body []byt
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "nodehealth-controller/"+DefaultPayloadVersion)
 	req.Header.Set(EventHeader, event)
-	if len(w.secret) > 0 {
-		req.Header.Set(SignatureHeader, ComputeSignature(body, w.secret))
+	if secret := w.currentSecret(); len(secret) > 0 {
+		req.Header.Set(SignatureHeader, ComputeSignature(body, secret))
 	}
 
 	resp, err := w.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
+		}
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			sanitized := *urlErr
+			sanitized.URL = SanitizeURLForLog(urlErr.URL)
+			err = &sanitized
+		}
+		if errors.Is(err, errBlockedTargetIP) {
+			return false, fmt.Errorf("send webhook request: %w", err)
 		}
 		return true, fmt.Errorf("send webhook request: %w", err)
 	}
@@ -508,14 +534,137 @@ func validateWebhookURL(rawURL string, allowHTTP bool) error {
 	}
 }
 
-func buildHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
-	client := &http.Client{
-		Timeout: timeout,
+// SanitizeURLForLog strips userinfo, query parameters, and fragments from a URL
+// so credentials or tokens embedded in webhook URLs are never written to logs.
+func SanitizeURLForLog(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "<invalid-url>"
 	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	parsed.ForceQuery = false
+	return parsed.String()
+}
+
+func (w *WebhookNotifier) currentSecret() []byte {
+	if w.secretFile == "" {
+		return nil
+	}
+
+	info, err := os.Stat(w.secretFile)
+	if err != nil {
+		w.logger.Error(err, "Failed to stat webhook secret file, keeping previous secret",
+			"endpoint", SanitizeURLForLog(w.endpoint),
+		)
+		w.secretMu.RLock()
+		sec := w.secret
+		w.secretMu.RUnlock()
+		return sec
+	}
+
+	w.secretMu.RLock()
+	unchanged := info.ModTime().Equal(w.secretModTime)
+	sec := w.secret
+	w.secretMu.RUnlock()
+	if unchanged {
+		return sec
+	}
+
+	newSecret, modTime, err := loadSecretFile(w.secretFile)
+	if err != nil {
+		w.logger.Error(err, "Failed to reload webhook secret file, keeping previous secret",
+			"endpoint", SanitizeURLForLog(w.endpoint),
+		)
+		return sec
+	}
+
+	w.secretMu.Lock()
+	w.secret = newSecret
+	w.secretModTime = modTime
+	w.secretMu.Unlock()
+	w.logger.Info("Reloaded webhook signing secret",
+		"endpoint", SanitizeURLForLog(w.endpoint),
+	)
+	return newSecret
+}
+
+func loadSecretFile(path string) ([]byte, time.Time, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("read webhook secret file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("stat webhook secret file: %w", err)
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("read webhook secret file: %w", err)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, time.Time{}, fmt.Errorf("webhook secret file %q is empty", path)
+	}
+	return trimmed, info.ModTime(), nil
+}
+
+func validateTargetAddress(address string, allowPrivateIPs bool) error {
+	addrPort, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("parse target address %q: %w", address, err)
+	}
+	return validateTargetIP(addrPort.Addr(), allowPrivateIPs)
+}
+
+func validateTargetIP(ip netip.Addr, allowPrivateIPs bool) error {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return fmt.Errorf("%w: invalid address", errBlockedTargetIP)
+	}
+	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return fmt.Errorf("%w: %s", errBlockedTargetIP, ip)
+	}
+	if !allowPrivateIPs && (ip.IsLoopback() || ip.IsPrivate()) {
+		return fmt.Errorf("%w: %s", errBlockedTargetIP, ip)
+	}
+	return nil
+}
+
+func buildHTTPClient(base *http.Client, timeout time.Duration, allowPrivateIPs bool) *http.Client {
+	var client *http.Client
 	if base != nil {
 		copied := *base
 		copied.Timeout = timeout
 		client = &copied
+	} else {
+		dialer := &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+			Control: func(_ string, address string, _ syscall.RawConn) error {
+				return validateTargetAddress(address, allowPrivateIPs)
+			},
+		}
+		transport := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           dialer.DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			},
+		}
+		client = &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+		}
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse

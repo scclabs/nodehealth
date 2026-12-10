@@ -1,5 +1,7 @@
 IMG ?= controller:latest
-VERSION ?= 0.2.0
+CHART_DIR ?= charts/nodehealth
+VERSION ?= $(shell awk '/^appVersion:/ {gsub(/"/,"",$$2); print $$2}' $(CHART_DIR)/Chart.yaml)
+CHART_VERSION ?= $(shell awk '/^version:/ {print $$2}' $(CHART_DIR)/Chart.yaml)
 YEAR ?= $(shell date +%Y)
 
 ifeq (,$(shell go env GOBIN))
@@ -34,14 +36,16 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
-CHART_DIR ?= charts/nodehealth
-CHART_VERSION ?= 0.2.0
-
 .PHONY: helm-lint
-helm-lint: ## Lint and render the Helm chart (with and without bundled NPD).
+helm-lint: ## Lint and render the Helm chart (default and full-feature configurations).
 	helm lint $(CHART_DIR)
 	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system >/dev/null
-	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system --set npd.enabled=true >/dev/null
+	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
+		--set controller.drain.enabled=true \
+		--set networkPolicy.enabled=true \
+		--set podDisruptionBudget.enabled=true \
+		--set metrics.serviceMonitor.enabled=true \
+		--set metrics.prometheusRule.enabled=true >/dev/null
 
 .PHONY: helm-package
 helm-package: helm-lint ## Package the nodehealth chart into dist/.

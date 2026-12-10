@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -42,14 +43,19 @@ const defaultReservationTTL = 15 * time.Second
 // Prometheus scrapes never perform full-cluster NodeList scans and never exceed
 // the blast-radius budget during informer cache propagation lag.
 type PoolTracker struct {
-	mu                  sync.RWMutex
-	poolSelector        labels.Selector
-	unhealthyTaintKey   string
-	suspectedTaintKey   string
-	maxUnhealthyPercent int
-	minAllowed          int
-	reservationTTL      time.Duration
-	nowFn               func() time.Time
+	mu                sync.Mutex
+	poolSelector      labels.Selector
+	unhealthyTaintKey string
+	suspectedTaintKey string
+	reservationTTL    time.Duration
+	nowFn             func() time.Time
+
+	maxUnhealthyPercent atomic.Int64
+	minAllowed          atomic.Int64
+	poolCount           atomic.Int64
+	quarantinedCount    atomic.Int64
+	unhealthyCount      atomic.Int64
+	suspectedCount      atomic.Int64
 
 	poolNodes       map[string]struct{}
 	poolQuarantined map[string]struct{}
@@ -60,28 +66,27 @@ type PoolTracker struct {
 
 // NewPoolTracker constructs a PoolTracker for the given pool selector and taint keys.
 func NewPoolTracker(poolSelector labels.Selector, unhealthyKey, suspectedKey string) *PoolTracker {
-	return &PoolTracker{
-		poolSelector:        poolSelector,
-		unhealthyTaintKey:   ResolveTaintKey(unhealthyKey, DefaultUnhealthyTaintKey),
-		suspectedTaintKey:   ResolveTaintKey(suspectedKey, DefaultSuspectedTaintKey),
-		maxUnhealthyPercent: 5,
-		minAllowed:          1,
-		reservationTTL:      defaultReservationTTL,
-		nowFn:               time.Now,
-		poolNodes:           make(map[string]struct{}),
-		poolQuarantined:     make(map[string]struct{}),
-		unhealthySet:        make(map[string]struct{}),
-		suspectedSet:        make(map[string]struct{}),
-		reservations:        make(map[string]time.Time),
+	t := &PoolTracker{
+		poolSelector:      poolSelector,
+		unhealthyTaintKey: ResolveTaintKey(unhealthyKey, DefaultUnhealthyTaintKey),
+		suspectedTaintKey: ResolveTaintKey(suspectedKey, DefaultSuspectedTaintKey),
+		reservationTTL:    defaultReservationTTL,
+		nowFn:             time.Now,
+		poolNodes:         make(map[string]struct{}),
+		poolQuarantined:   make(map[string]struct{}),
+		unhealthySet:      make(map[string]struct{}),
+		suspectedSet:      make(map[string]struct{}),
+		reservations:      make(map[string]time.Time),
 	}
+	t.maxUnhealthyPercent.Store(5)
+	t.minAllowed.Store(1)
+	return t
 }
 
 // SetBudgetParams configures the blast-radius budget parameters used by PoolCapacity.
 func (t *PoolTracker) SetBudgetParams(maxPercent, minAllowed int) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.maxUnhealthyPercent = maxPercent
-	t.minAllowed = minAllowed
+	t.maxUnhealthyPercent.Store(int64(maxPercent))
+	t.minAllowed.Store(int64(minAllowed))
 }
 
 // OnAdd implements toolscache.ResourceEventHandler.
@@ -143,6 +148,7 @@ func (t *PoolTracker) UpdateNode(node *corev1.Node) {
 	if unhealthy || suspected {
 		delete(t.reservations, node.Name)
 	}
+	t.syncCountersLocked()
 }
 
 // DeleteNode removes a deleted Node from all tracked sets.
@@ -154,40 +160,38 @@ func (t *PoolTracker) DeleteNode(name string) {
 	delete(t.unhealthySet, name)
 	delete(t.suspectedSet, name)
 	delete(t.reservations, name)
+	t.syncCountersLocked()
 }
 
-// QuarantinedNodeCounts implements metrics.NodeStatsProvider in O(1).
+func (t *PoolTracker) syncCountersLocked() {
+	t.poolCount.Store(int64(len(t.poolNodes)))
+	t.quarantinedCount.Store(int64(len(t.poolQuarantined)))
+	t.unhealthyCount.Store(int64(len(t.unhealthySet)))
+	t.suspectedCount.Store(int64(len(t.suspectedSet)))
+}
+
+// QuarantinedNodeCounts implements metrics.NodeStatsProvider in lock-free O(1).
 func (t *PoolTracker) QuarantinedNodeCounts() (unhealthy, suspected int) {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return len(t.unhealthySet), len(t.suspectedSet)
+	return int(t.unhealthyCount.Load()), int(t.suspectedCount.Load())
 }
 
-// PoolSize returns the current number of nodes in the tracked pool in O(1).
+// PoolSize returns the current number of nodes in the tracked pool in lock-free O(1).
 func (t *PoolTracker) PoolSize() int {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return len(t.poolNodes)
+	return int(t.poolCount.Load())
 }
 
-// PoolQuarantinedCount returns the current number of quarantined nodes in the tracked pool in O(1).
+// PoolQuarantinedCount returns the current number of quarantined nodes in the tracked pool in lock-free O(1).
 func (t *PoolTracker) PoolQuarantinedCount() int {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return len(t.poolQuarantined)
+	return int(t.quarantinedCount.Load())
 }
 
-// PoolCapacity implements metrics.PoolCapacityProvider in O(1).
+// PoolCapacity implements metrics.PoolCapacityProvider in lock-free O(1).
 func (t *PoolTracker) PoolCapacity() (totalNodes, budgetLimit int) {
-	t.mu.RLock()
-	total := len(t.poolNodes)
-	maxPct := t.maxUnhealthyPercent
-	minAllowed := t.minAllowed
-	t.mu.RUnlock()
+	total := int(t.poolCount.Load())
 	if total == 0 {
 		return 0, 0
 	}
-	allowed, _ := BudgetLimit(total, maxPct, minAllowed)
+	allowed, _ := BudgetLimit(total, int(t.maxUnhealthyPercent.Load()), int(t.minAllowed.Load()))
 	return total, allowed
 }
 
@@ -208,10 +212,12 @@ func (t *PoolTracker) Reserve(targetNode *corev1.Node, maxUnhealthyPercent, minA
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	// Prune expired reservations before counting.
-	for name, exp := range t.reservations {
-		if !now.Before(exp) {
-			delete(t.reservations, name)
+	// Fast-path skip pruning when no reservations are active.
+	if len(t.reservations) > 0 {
+		for name, exp := range t.reservations {
+			if !now.Before(exp) {
+				delete(t.reservations, name)
+			}
 		}
 	}
 
@@ -224,17 +230,19 @@ func (t *PoolTracker) Reserve(targetNode *corev1.Node, maxUnhealthyPercent, minA
 		return false, "no nodes in pool"
 	}
 
-	// Count quarantined pool nodes + active non-overlapping reservations in O(1).
+	// Count quarantined pool nodes + active non-overlapping reservations.
 	quarantined := len(t.poolQuarantined)
-	for name := range t.reservations {
-		if _, already := t.poolQuarantined[name]; !already {
-			quarantined++
+	if len(t.reservations) > 0 {
+		// If targetNode already holds an active reservation, refresh TTL and allow.
+		if _, reserved := t.reservations[targetNode.Name]; reserved {
+			t.reservations[targetNode.Name] = now.Add(t.reservationTTL)
+			return true, ""
 		}
-	}
-	// If targetNode already holds an active reservation, refresh TTL and allow.
-	if _, reserved := t.reservations[targetNode.Name]; reserved {
-		t.reservations[targetNode.Name] = now.Add(t.reservationTTL)
-		return true, ""
+		for name := range t.reservations {
+			if _, already := t.poolQuarantined[name]; !already {
+				quarantined++
+			}
+		}
 	}
 
 	allowed, pct := BudgetLimit(total, maxUnhealthyPercent, minAllowed)

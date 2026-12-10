@@ -19,6 +19,8 @@ package nodehealth
 import (
 	"context"
 	"fmt"
+	"maps"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -39,7 +41,7 @@ import (
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-// NodeConditionReconciler (Layer 1 / P1) watches deterministic NodeConditions
+// NodeConditionReconciler (Layer 1 / L1) watches deterministic NodeConditions
 // populated by NPD/DCGM and applies the unhealthy quarantine taint within the
 // configured blast-radius budget.
 type NodeConditionReconciler struct {
@@ -84,6 +86,10 @@ type NodeConditionReconciler struct {
 
 	// Now returns the current time; defaults to time.Now when nil.
 	Now func() time.Time
+
+	// exemptNotified deduplicates NodeQuarantineExempted events per node while
+	// the node remains both unhealthy and exempt.
+	exemptNotified sync.Map
 }
 
 // Reconcile inspects one Node's deterministic hardware conditions.
@@ -95,6 +101,9 @@ func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	var node corev1.Node
 	if err := r.Get(ctx, req.NamespacedName, &node); err != nil {
+		if client.IgnoreNotFound(err) == nil {
+			r.exemptNotified.Delete(req.Name)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -110,13 +119,16 @@ func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	rule, cond, unhealthy := MatchesUnhealthyConditionWithDetail(&node, eff.UnhealthyConditions)
 	if unhealthy {
 		if IsExemptNode(&node) {
-			logger.Info("Skipping Node quarantine due to exemption annotation",
-				"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
-			r.event(&node, corev1.EventTypeNormal, "NodeQuarantineExempted",
-				fmt.Sprintf("skipped quarantine on condition %s=%s because annotation %s=true is set",
-					rule.Type, rule.UnhealthyStatus, ExemptAnnotation))
+			if _, already := r.exemptNotified.LoadOrStore(node.Name, struct{}{}); !already {
+				logger.Info("Skipping Node quarantine due to exemption annotation",
+					"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
+				r.event(&node, corev1.EventTypeNormal, "NodeQuarantineExempted",
+					fmt.Sprintf("skipped quarantine on condition %s=%s because annotation %s=true is set",
+						rule.Type, rule.UnhealthyStatus, ExemptAnnotation))
+			}
 			return ctrl.Result{}, nil
 		}
+		r.exemptNotified.Delete(node.Name)
 		if HasTaint(&node, taintKey) {
 			return ctrl.Result{}, nil
 		}
@@ -152,7 +164,7 @@ func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 		if r.DryRun {
 			eff.Budget.ReleaseReservation(node.Name)
-			metrics.QuarantineActionsTotal.WithLabelValues("L1", "taint_unhealthy", string(rule.Type), "true").Inc()
+			metrics.RecordQuarantineAction("L1", "taint_unhealthy", string(rule.Type), true)
 			logger.Info("Dry-run: would quarantine Node on unhealthy condition",
 				"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
 			r.event(&node, corev1.EventTypeWarning, "DryRunNodeQuarantine",
@@ -168,7 +180,7 @@ func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				eff.Budget.ReleaseReservation(node.Name)
 				return ctrl.Result{}, err
 			}
-			metrics.QuarantineActionsTotal.WithLabelValues("L1", "taint_unhealthy", string(rule.Type), "false").Inc()
+			metrics.RecordQuarantineAction("L1", "taint_unhealthy", string(rule.Type), false)
 			msg := fmt.Sprintf("applied taint %s because condition %s=%s", taintKey, rule.Type, rule.UnhealthyStatus)
 			logger.Info("Quarantined Node on unhealthy condition",
 				"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
@@ -186,9 +198,11 @@ func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
+	r.exemptNotified.Delete(node.Name)
+
 	if eff.AutoClearHealthy && HasTaint(&node, taintKey) {
 		if r.DryRun {
-			metrics.QuarantineActionsTotal.WithLabelValues("L1", "clear_taint", "recovered", "true").Inc()
+			metrics.RecordQuarantineAction("L1", "clear_taint", "recovered", true)
 			logger.Info("Dry-run: would clear unhealthy taint on Node after conditions recovered", "node", node.Name)
 			r.event(&node, corev1.EventTypeNormal, "DryRunNodeRecovered",
 				fmt.Sprintf("dry-run: would remove taint %s after unhealthy conditions cleared", taintKey))
@@ -201,7 +215,7 @@ func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			if err := r.Patch(ctx, &node, client.MergeFrom(orig)); err != nil {
 				return ctrl.Result{}, err
 			}
-			metrics.QuarantineActionsTotal.WithLabelValues("L1", "clear_taint", "recovered", "false").Inc()
+			metrics.RecordQuarantineAction("L1", "clear_taint", "recovered", false)
 			logger.Info("Cleared unhealthy taint on Node after conditions recovered", "node", node.Name)
 			r.event(&node, corev1.EventTypeNormal, "NodeRecovered",
 				fmt.Sprintf("removed taint %s after unhealthy conditions cleared", taintKey))
@@ -276,17 +290,36 @@ func conditionStatusForType(node *corev1.Node, condType corev1.NodeConditionType
 	return "", false
 }
 
-func anyConditionStatusChanged(oldNode, newNode *corev1.Node) bool {
-	if len(oldNode.Status.Conditions) != len(newNode.Status.Conditions) {
-		return true
+func conditionsStatusEqual(oldConds, newConds []corev1.NodeCondition) bool {
+	if len(oldConds) != len(newConds) {
+		return false
 	}
-	for _, nc := range newNode.Status.Conditions {
-		oldSt, oldOK := conditionStatusForType(oldNode, nc.Type)
-		if !oldOK || oldSt != nc.Status {
-			return true
+	for i := range newConds {
+		if oldConds[i].Type == newConds[i].Type {
+			if oldConds[i].Status != newConds[i].Status {
+				return false
+			}
+			continue
+		}
+		matched := false
+		for j := range oldConds {
+			if oldConds[j].Type == newConds[i].Type {
+				if oldConds[j].Status != newConds[i].Status {
+					return false
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
 		}
 	}
-	return false
+	return true
+}
+
+func anyConditionStatusChanged(oldNode, newNode *corev1.Node) bool {
+	return !conditionsStatusEqual(oldNode.Status.Conditions, newNode.Status.Conditions)
 }
 
 func (r *NodeConditionReconciler) relevantConditionChanged(oldNode, newNode *corev1.Node) bool {
@@ -323,7 +356,16 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldNode, ok1 := e.ObjectOld.(*corev1.Node)
 			newNode, ok2 := e.ObjectNew.(*corev1.Node)
-			if !ok1 || !ok2 || !r.matchesPoolAndScope(newNode) {
+			if !ok1 || !ok2 {
+				return false
+			}
+			if conditionsStatusEqual(oldNode.Status.Conditions, newNode.Status.Conditions) &&
+				HasTaint(oldNode, taintKey) == HasTaint(newNode, taintKey) &&
+				IsExemptNode(oldNode) == IsExemptNode(newNode) &&
+				maps.Equal(oldNode.Labels, newNode.Labels) {
+				return false
+			}
+			if !r.matchesPoolAndScope(newNode) {
 				return false
 			}
 			if !r.matchesPoolAndScope(oldNode) {

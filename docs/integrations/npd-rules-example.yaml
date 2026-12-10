@@ -1,8 +1,17 @@
+# Example node-problem-detector (NPD) kernel monitor rules for NodeHealth L1
+# deterministic quarantine (GPUXidError=True, RDMALinkDown=True).
+#
+# Deploy node-problem-detector independently using the official upstream chart
+# (https://github.com/kubernetes/node-problem-detector) and pass these custom
+# monitor rules via `settings.custom_monitor_definitions` or mount this
+# ConfigMap at `/config/gpu-rdma-monitor.json` with:
+#   --config.system-log-monitor=/config/gpu-rdma-monitor.json
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .Release.Name }}-npd-config
-  namespace: {{ .Release.Namespace }}
+  name: nodehealth-npd-gpu-rdma-rules
+  namespace: kube-system
 data:
   gpu-rdma-monitor.json: |
     {

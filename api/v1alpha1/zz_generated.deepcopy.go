@@ -133,6 +133,11 @@ func (in *DiagnosticProfile) DeepCopyInto(out *DiagnosticProfile) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.Args != nil {
+		in, out := &in.Args, &out.Args
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.ExtraResources != nil {
 		in, out := &in.ExtraResources, &out.ExtraResources
 		*out = make(map[string]string, len(*in))

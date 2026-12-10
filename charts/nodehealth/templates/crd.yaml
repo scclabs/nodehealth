@@ -156,11 +156,21 @@ spec:
                             AllowIPCLock adds the IPC_LOCK capability to the diagnostic container when
                             required for RDMA/InfiniBand benchmarks.
                           type: boolean
+                        args:
+                          description: |-
+                            Args specifies container arguments for shell-free direct exec mode. When Args
+                            is set or Command has more than one element, the controller executes directly
+                            without wrapping in /bin/sh -c.
+                          items:
+                            type: string
+                          maxItems: 32
+                          type: array
                         command:
                           description: Command overrides the container entrypoint/command
                             for the diagnostic Job.
                           items:
                             type: string
+                          maxItems: 16
                           type: array
                         extraResources:
                           additionalProperties:
@@ -168,6 +178,7 @@ spec:
                           description: |-
                             ExtraResources specifies additional extended resources (e.g. RDMA devices)
                             requested by the diagnostic container.
+                          maxProperties: 16
                           type: object
                         gpuCount:
                           description: GPUCount is the number of nvidia.com/gpu devices
@@ -183,6 +194,7 @@ spec:
                         image:
                           description: Image is the container image used to run the
                             diagnostic benchmark Job.
+                          maxLength: 512
                           minLength: 1
                           type: string
                         imagePullSecrets:
@@ -190,12 +202,14 @@ spec:
                             pull private diagnostic images.
                           items:
                             type: string
+                          maxItems: 16
                           type: array
                         matchReasons:
                           description: MatchReasons lists NodeReport spec.reason values
                             routed to this profile.
                           items:
                             type: string
+                          maxItems: 32
                           type: array
                         metricOperator:
                           description: |-
@@ -219,6 +233,7 @@ spec:
                         shmSize:
                           description: ShmSize configures an in-memory /dev/shm volume
                             size limit (e.g. "4Gi").
+                          maxLength: 32
                           type: string
                         timeoutSeconds:
                           description: TimeoutSeconds is the activeDeadlineSeconds
@@ -230,6 +245,7 @@ spec:
                       - image
                       - name
                       type: object
+                    maxItems: 32
                     type: array
                 type: object
               nodeSelector:
@@ -285,6 +301,8 @@ spec:
                   Priority determines which policy owns a node when multiple policies match.
                   Higher values take precedence; ties are broken lexicographically by name.
                 format: int32
+                maximum: 10000
+                minimum: -10000
                 type: integer
               unhealthyConditions:
                 description: |-
@@ -292,6 +310,7 @@ spec:
                   that trigger L1 deterministic quarantine.
                 items:
                   type: string
+                maxItems: 32
                 type: array
             type: object
           status:
@@ -485,6 +504,7 @@ spec:
                 - Confirmed
                 type: string
               skipDiagnostic:
+                default: false
                 description: |-
                   SkipDiagnostic skips the active diagnostic benchmark when Severity is Confirmed,
                   immediately applying the permanent unhealthy taint.
@@ -507,6 +527,8 @@ spec:
             x-kubernetes-validations:
             - message: spec is immutable after creation
               rule: self == oldSelf
+            - message: skipDiagnostic cannot be true when action is Verify
+              rule: self.action != 'Verify' || !self.skipDiagnostic
           status:
             description: NodeReportStatus records aggregation progress, diagnostic
               execution, and final verdict.

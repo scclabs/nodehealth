@@ -5,6 +5,7 @@ image:
 
 replicaCount: 1
 leaderElection: true
+leaderElectionID: "nodehealth.scclabs.dev"
 
 serviceAccount:
   create: true
@@ -26,6 +27,9 @@ metrics:
     interval: "30s"
     scrapeTimeout: "10s"
     additionalLabels: {}
+    # Optional TLS verification settings for Prometheus scraping when metrics.secure is true
+    # (recommended for production: set caFile and serverName instead of insecureSkipVerify).
+    tlsConfig: {}
   prometheusRule:
     enabled: false
     additionalLabels: {}
@@ -33,6 +37,10 @@ metrics:
 podDisruptionBudget:
   enabled: false
   minAvailable: 1
+
+networkPolicy:
+  enabled: false
+  webhookCIDRs: []
 
 controller:
   unhealthyConditions: "GPUXidError=True,RDMALinkDown=True,GPUHealthy=False"
@@ -54,6 +62,8 @@ controller:
   diagnosticImage: ""
   diagnosticCommand: ""
   diagnosticGPUCount: 0
+  diagnosticAcceleratorResource: "nvidia.com/gpu"
+  allowedDiagnosticImagePrefixes: ""
   diagnosticTimeoutSeconds: 300
   diagnosticShmSize: ""
   diagnosticExtraResources: ""
@@ -75,6 +85,7 @@ controller:
   webhook:
     url: ""
     allowHTTP: false
+    allowPrivateIPs: false
     secretName: ""
     secretKey: "secret"
     events: ""
@@ -94,17 +105,3 @@ tolerations:
   - key: node-role.kubernetes.io/control-plane
     operator: Exists
     effect: NoSchedule
-
-# Optional bundled node-problem-detector subchart with preconfigured GPU Xid
-# and RoCE/InfiniBand link-down kernel monitor rules.
-npd:
-  enabled: false
-
-node-problem-detector:
-  image:
-    repository: registry.k8s.io/node-problem-detector/node-problem-detector
-    tag: v0.8.20
-    pullPolicy: IfNotPresent
-  nodeSelector: {}
-  tolerations:
-    - operator: Exists

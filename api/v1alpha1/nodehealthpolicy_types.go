@@ -78,16 +78,26 @@ type DiagnosticProfile struct {
 	Name string `json:"name"`
 
 	// MatchReasons lists NodeReport spec.reason values routed to this profile.
+	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	MatchReasons []string `json:"matchReasons,omitempty"`
 
 	// Image is the container image used to run the diagnostic benchmark Job.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
 	Image string `json:"image"`
 
 	// Command overrides the container entrypoint/command for the diagnostic Job.
+	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	Command []string `json:"command,omitempty"`
+
+	// Args specifies container arguments for shell-free direct exec mode. When Args
+	// is set or Command has more than one element, the controller executes directly
+	// without wrapping in /bin/sh -c.
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	Args []string `json:"args,omitempty"`
 
 	// GPUCount is the number of nvidia.com/gpu devices requested by the Job.
 	// +kubebuilder:validation:Minimum=0
@@ -95,11 +105,13 @@ type DiagnosticProfile struct {
 	GPUCount int32 `json:"gpuCount,omitempty"`
 
 	// ShmSize configures an in-memory /dev/shm volume size limit (e.g. "4Gi").
+	// +kubebuilder:validation:MaxLength=32
 	// +optional
 	ShmSize string `json:"shmSize,omitempty"`
 
 	// ExtraResources specifies additional extended resources (e.g. RDMA devices)
 	// requested by the diagnostic container.
+	// +kubebuilder:validation:MaxProperties=16
 	// +optional
 	ExtraResources map[string]string `json:"extraResources,omitempty"`
 
@@ -114,6 +126,7 @@ type DiagnosticProfile struct {
 	HostNetwork bool `json:"hostNetwork,omitempty"`
 
 	// ImagePullSecrets lists Secret names used to pull private diagnostic images.
+	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	ImagePullSecrets []string `json:"imagePullSecrets,omitempty"`
 
@@ -142,6 +155,7 @@ type DiagnosticsSpec struct {
 	DefaultProfile string `json:"defaultProfile,omitempty"`
 
 	// Profiles lists the available diagnostic benchmark profiles for this pool.
+	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	Profiles []DiagnosticProfile `json:"profiles,omitempty"`
 }
@@ -152,6 +166,8 @@ type NodeHealthPolicySpec struct {
 	// Priority determines which policy owns a node when multiple policies match.
 	// Higher values take precedence; ties are broken lexicographically by name.
 	// +kubebuilder:default=0
+	// +kubebuilder:validation:Minimum=-10000
+	// +kubebuilder:validation:Maximum=10000
 	// +optional
 	Priority int32 `json:"priority,omitempty"`
 
@@ -161,6 +177,7 @@ type NodeHealthPolicySpec struct {
 
 	// UnhealthyConditions lists NodeCondition rules (e.g. "GPUXidError=True")
 	// that trigger L1 deterministic quarantine.
+	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	UnhealthyConditions []string `json:"unhealthyConditions,omitempty"`
 

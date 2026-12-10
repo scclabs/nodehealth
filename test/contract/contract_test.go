@@ -79,21 +79,23 @@ func ctx(t *testing.T) context.Context {
 }
 
 const (
-	kindNodeReport       = "NodeReport"
-	kindNodeHealthPolicy = "NodeHealthPolicy"
-	fieldAPIVersion      = "apiVersion"
-	fieldKind            = "kind"
-	fieldMetadata        = "metadata"
-	fieldSpec            = "spec"
-	fieldBudget          = "budget"
-	fieldNodeName        = "nodeName"
-	fieldReason          = "reason"
-	fieldMaxUnhealthyPct = "maxUnhealthyPercent"
-	defaultedReportName  = "defaulted-report"
-	gpuPoolPolicyName    = "gpu-pool-policy"
-	nodeGN1              = "gn-1"
-	nodeGN10             = "gn-10"
-	reasonNCCLTimeout    = "NCCLTimeout"
+	kindNodeReport         = "NodeReport"
+	kindNodeHealthPolicy   = "NodeHealthPolicy"
+	fieldAPIVersion        = "apiVersion"
+	fieldKind              = "kind"
+	fieldMetadata          = "metadata"
+	fieldSpec              = "spec"
+	fieldBudget            = "budget"
+	fieldNodeName          = "nodeName"
+	fieldReason            = "reason"
+	fieldAction            = "action"
+	fieldMaxUnhealthyPct   = "maxUnhealthyPercent"
+	defaultedReportName    = "defaulted-report"
+	gpuPoolPolicyName      = "gpu-pool-policy"
+	nodeGN1                = "gn-1"
+	nodeGN10               = "gn-10"
+	reasonNCCLTimeout      = "NCCLTimeout"
+	reasonPostRepairVerify = "PostRepairVerify"
 )
 
 func makeUnstructured(kind, name string, spec map[string]any) *unstructured.Unstructured {
@@ -187,19 +189,30 @@ func TestNodeReportActionValidationAndImmutability(t *testing.T) {
 	} {
 		u := makeUnstructured(kindNodeReport, tc.name, map[string]any{
 			fieldNodeName: nodeGN10,
-			fieldReason:   "PostRepairVerify",
-			"action":      tc.action,
+			fieldReason:   reasonPostRepairVerify,
+			fieldAction:   tc.action,
 		})
 		if err := k8sClient.Create(ctx(t), u); err != nil {
 			t.Fatalf("create NodeReport with action=%s: %v", tc.action, err)
 		}
 	}
 
+	// action: Verify with skipDiagnostic: true is rejected by CEL validation.
+	badVerifySkip := makeUnstructured(kindNodeReport, "action-verify-skip", map[string]any{
+		fieldNodeName:    nodeGN10,
+		fieldReason:      reasonPostRepairVerify,
+		fieldAction:      string(nhv1alpha1.ActionVerify),
+		"skipDiagnostic": true,
+	})
+	if err := k8sClient.Create(ctx(t), badVerifySkip); err == nil || !apierrors.IsInvalid(err) {
+		t.Fatalf("expected Invalid error for action=Verify with skipDiagnostic=true, got %v", err)
+	}
+
 	// Invalid action enum value is rejected.
 	badAction := makeUnstructured(kindNodeReport, "action-invalid", map[string]any{
 		fieldNodeName: nodeGN10,
 		fieldReason:   reasonNCCLTimeout,
-		"action":      "Drain",
+		fieldAction:   "Drain",
 	})
 	if err := k8sClient.Create(ctx(t), badAction); err == nil || !apierrors.IsInvalid(err) {
 		t.Fatalf("expected Invalid error for invalid spec.action, got %v", err)
@@ -293,7 +306,28 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 		}
 	}
 
-	// Invalid budget percentages and invalid metricOperator enum values are rejected.
+	// Diagnostic profile with shell-free args is accepted.
+	argsPol := &nhv1alpha1.NodeHealthPolicy{
+		Name: "policy-with-args",
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			Diagnostics: &nhv1alpha1.DiagnosticsSpec{
+				DefaultProfile: "nccl-args",
+				Profiles: []nhv1alpha1.DiagnosticProfile{
+					{
+						Name:    "nccl-args",
+						Image:   "nccl-bench:v1",
+						Command: []string{"/usr/local/bin/all_reduce_perf"},
+						Args:    []string{"-b", "8M"},
+					},
+				},
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx(t), argsPol); err != nil {
+		t.Fatalf("expected NodeHealthPolicy with args to be accepted, got %v", err)
+	}
+
+	// Invalid budget percentages, out-of-range priority, and invalid metricOperator enum values are rejected.
 	rejects := []struct {
 		name string
 		spec map[string]any
@@ -305,6 +339,10 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 		{
 			name: "budget percent over 100",
 			spec: map[string]any{fieldBudget: map[string]any{fieldMaxUnhealthyPct: int64(101)}},
+		},
+		{
+			name: "priority out of range",
+			spec: map[string]any{"priority": int64(20000)},
 		},
 		{
 			name: "invalid metricOperator",

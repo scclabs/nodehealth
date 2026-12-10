@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1085,6 +1086,7 @@ func TestFeatureF6PolicyReconcilerAndMultiPool(t *testing.T) {
 		store := NewPolicyStore(defaults, nil)
 
 		// Pre-populate 4 pool nodes, 1 already quarantined.
+		poolNodes := make([]client.Object, 0, 4)
 		for i, name := range []string{"h100-1", "h100-2", "h100-3", "h100-4"} {
 			n := makeNode(name)
 			n.Labels = map[string]string{featPoolLabelKey: featPoolGPU}
@@ -1092,6 +1094,7 @@ func TestFeatureF6PolicyReconcilerAndMultiPool(t *testing.T) {
 				EnsureTaint(n, DefaultUnhealthyTaintKey, TaintValueTrue)
 			}
 			store.UpdateNode(n)
+			poolNodes = append(poolNodes, n)
 		}
 
 		validPol := &nhv1alpha1.NodeHealthPolicy{
@@ -1117,7 +1120,7 @@ func TestFeatureF6PolicyReconcilerAndMultiPool(t *testing.T) {
 			},
 		}
 		c := fake.NewClientBuilder().WithScheme(s).
-			WithObjects(validPol, invalidPol).
+			WithObjects(append(poolNodes, validPol, invalidPol)...).
 			WithStatusSubresource(validPol, invalidPol).Build()
 
 		r := &NodeHealthPolicyReconciler{
@@ -1175,6 +1178,10 @@ func TestFeatureF6PolicyReconcilerAndMultiPool(t *testing.T) {
 			Budget: QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
 		}
 		store := NewPolicyStore(defaults, nil)
+		store.SetSecurityConfig(PolicySecurityConfig{
+			AllowHostNetwork: true,
+			AllowIPCLock:     true,
+		})
 		pol := &nhv1alpha1.NodeHealthPolicy{
 			Name: "pool-diag-policy",
 			Spec: nhv1alpha1.NodeHealthPolicySpec{
@@ -1394,4 +1401,301 @@ func TestFeatureF8WebhookNotifierIntegration(t *testing.T) {
 			t.Fatalf("unexpected event[2]: %+v", evts[2])
 		}
 	})
+}
+
+func TestFeatureB1ConcurrentSingleDiagnosticJob(t *testing.T) {
+	fixedNow := time.Date(2026, 4, 6, 10, 0, 0, 0, time.UTC)
+	s := testScheme(t)
+	node := makeNode(testNode1)
+	rep1 := &nhv1alpha1.NodeReport{
+		Name:              testRep1,
+		UID:               types.UID("uid-b1-1"),
+		CreationTimestamp: metav1.NewTime(fixedNow),
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: testNode1,
+			Severity: nhv1alpha1.SeveritySuspected,
+			TaskRef:  featTaskA,
+			Reason:   testNCCLReason,
+		},
+	}
+	rep2 := &nhv1alpha1.NodeReport{
+		Name:              testRep2,
+		UID:               types.UID("uid-b1-2"),
+		CreationTimestamp: metav1.NewTime(fixedNow),
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: testNode1,
+			Severity: nhv1alpha1.SeveritySuspected,
+			TaskRef:  featTaskB,
+			Reason:   testNCCLReason,
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(node, rep1, rep2).
+		WithStatusSubresource(rep1, rep2).Build()
+
+	r := &NodeReportReconciler{
+		Client:              c,
+		Scheme:              s,
+		DiagnosticNamespace: featTestNS,
+		DiagnosticImage:     testDiagImage,
+		MinDistinctTasks:    2,
+		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		Now:                 func() time.Time { return fixedNow },
+	}
+
+	start := make(chan struct{})
+	names := []string{testRep1, testRep2}
+	errs := make([]error, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(idx int, repName string) {
+			defer wg.Done()
+			<-start
+			_, errs[idx] = r.Reconcile(context.Background(), ctrl.Request{Name: repName})
+		}(i, name)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent reconcile %s failed: %v", names[i], err)
+		}
+	}
+
+	var jobs batchv1.JobList
+	if err := c.List(context.Background(), &jobs, client.InNamespace(featTestNS)); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("expected exactly 1 diagnostic Job for concurrent Suspected reports, got %d", len(jobs.Items))
+	}
+
+	var got1, got2 nhv1alpha1.NodeReport
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testRep1}, &got1); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testRep2}, &got2); err != nil {
+		t.Fatal(err)
+	}
+	wantJobRef := featTestNS + "/" + jobs.Items[0].Name
+	if got1.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing || got1.Status.DiagnosticJob != wantJobRef {
+		t.Fatalf("rep1 status = (%s, %q), want (Diagnosing, %q)", got1.Status.Phase, got1.Status.DiagnosticJob, wantJobRef)
+	}
+	if got2.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing || got2.Status.DiagnosticJob != wantJobRef {
+		t.Fatalf("rep2 status = (%s, %q), want (Diagnosing, %q)", got2.Status.Phase, got2.Status.DiagnosticJob, wantJobRef)
+	}
+}
+
+func TestFeatureB6ActionVerifyMessage(t *testing.T) {
+	const (
+		wantClearedMsg      = "unhealthy taint cleared"
+		forbiddenClearedMsg = "suspected taint cleared"
+	)
+	fixedNow := time.Date(2026, 4, 6, 11, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name           string
+		minMetricValue float64
+		logOutput      string
+	}{
+		{
+			name: "without metric threshold",
+		},
+		{
+			name:           "with metric threshold",
+			minMetricValue: 150,
+			logOutput:      `{"metric":{"name":"busbw","value":185.5,"unit":"GB/s"}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testScheme(t)
+			node := makeNode(testNode1, corev1.NodeCondition{Type: testXidCond, Status: corev1.ConditionFalse})
+			EnsureTaint(node, DefaultUnhealthyTaintKey, TaintValueTrue)
+			jobName := DiagnosticJobName(featVerifyRep)
+			job := featCompletedJob(jobName, testNode1, true)
+			objs := []client.Object{node, job}
+			if tc.logOutput != "" {
+				objs = append(objs, featSucceededDiagPod(featTestNS, jobName))
+			}
+			rep := &nhv1alpha1.NodeReport{
+				Name: featVerifyRep,
+				Spec: nhv1alpha1.NodeReportSpec{
+					NodeName: testNode1,
+					Action:   nhv1alpha1.ActionVerify,
+					Reason:   featVerifyReason,
+				},
+				Status: nhv1alpha1.NodeReportStatus{
+					Phase:         nhv1alpha1.ReportPhaseDiagnosing,
+					DiagnosticJob: featTestNS + "/" + jobName,
+				},
+			}
+			objs = append(objs, rep)
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).WithStatusSubresource(rep).Build()
+			r := &NodeReportReconciler{
+				Client:              c,
+				Scheme:              s,
+				DiagnosticNamespace: featTestNS,
+				DiagnosticImage:     testDiagImage,
+				MinMetricValue:      tc.minMetricValue,
+				Now:                 func() time.Time { return fixedNow },
+			}
+			if tc.logOutput != "" {
+				out := tc.logOutput
+				r.LogReader = func(context.Context, string, string, string) (string, error) {
+					return out, nil
+				}
+			}
+
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: featVerifyRep}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var gotRep nhv1alpha1.NodeReport
+			if err := c.Get(context.Background(), types.NamespacedName{Name: featVerifyRep}, &gotRep); err != nil {
+				t.Fatal(err)
+			}
+			if gotRep.Status.Phase != nhv1alpha1.ReportPhaseCleared {
+				t.Fatalf("phase = %s, want Cleared (msg=%q)", gotRep.Status.Phase, gotRep.Status.Message)
+			}
+			if !strings.Contains(gotRep.Status.Message, wantClearedMsg) {
+				t.Fatalf("expected ActionVerify pass message to mention %q, got %q", wantClearedMsg, gotRep.Status.Message)
+			}
+			if strings.Contains(gotRep.Status.Message, forbiddenClearedMsg) {
+				t.Fatalf("expected ActionVerify pass message not to mention %q, got %q", forbiddenClearedMsg, gotRep.Status.Message)
+			}
+		})
+	}
+}
+
+func TestFeatureB7ExemptEventDeduplication(t *testing.T) {
+	const exemptEventReason = "NodeQuarantineExempted"
+	drainExemptEvents := func(rec *events.FakeRecorder) int {
+		count := 0
+		for {
+			select {
+			case ev := <-rec.Events:
+				if strings.Contains(ev, exemptEventReason) {
+					count++
+				}
+			default:
+				return count
+			}
+		}
+	}
+
+	s := testScheme(t)
+	node := makeNode(testNode1, corev1.NodeCondition{Type: testXidCond, Status: corev1.ConditionTrue})
+	node.Annotations = map[string]string{ExemptAnnotation: TaintValueTrue}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(node).Build()
+
+	rules, err := ParseConditionRules([]string{testXidCond + "=True"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := events.NewFakeRecorder(10)
+	r := &NodeConditionReconciler{
+		Client:              c,
+		Recorder:            rec,
+		UnhealthyConditions: rules,
+		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+	}
+
+	// First reconcile emits NodeQuarantineExempted once.
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := drainExemptEvents(rec); got != 1 {
+		t.Fatalf("first reconcile exempt event count = %d, want 1", got)
+	}
+
+	// Second reconcile while still unhealthy must not re-emit NodeQuarantineExempted.
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := drainExemptEvents(rec); got != 0 {
+		t.Fatalf("second reconcile exempt event count = %d, want 0 (deduplicated)", got)
+	}
+
+	setXidStatus := func(status corev1.ConditionStatus) {
+		t.Helper()
+		var cur corev1.Node
+		if err := c.Get(context.Background(), types.NamespacedName{Name: testNode1}, &cur); err != nil {
+			t.Fatal(err)
+		}
+		for i := range cur.Status.Conditions {
+			if cur.Status.Conditions[i].Type == testXidCond {
+				cur.Status.Conditions[i].Status = status
+			}
+		}
+		if err := c.Status().Update(context.Background(), &cur); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Node recovers -> clears deduplication state without emitting exempt event.
+	setXidStatus(corev1.ConditionFalse)
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := drainExemptEvents(rec); got != 0 {
+		t.Fatalf("recovery reconcile exempt event count = %d, want 0", got)
+	}
+
+	// Node becomes unhealthy again -> re-emits NodeQuarantineExempted once.
+	setXidStatus(corev1.ConditionTrue)
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := drainExemptEvents(rec); got != 1 {
+		t.Fatalf("re-unhealthy reconcile exempt event count = %d, want 1", got)
+	}
+}
+
+func TestFeatureShellFreeExecAndAcceleratorResource(t *testing.T) {
+	const amdGPUResource = corev1.ResourceName("amd.com/gpu")
+	r := &NodeReportReconciler{
+		DiagnosticNamespace: featTestNS,
+	}
+	rep := &nhv1alpha1.NodeReport{
+		Name: testRep1,
+		UID:  types.UID("uid-shell-free-1"),
+		Spec: nhv1alpha1.NodeReportSpec{NodeName: testNode1, Reason: testNCCLReason},
+	}
+	wantCmd := []string{"/usr/local/bin/rccl-tests"}
+	wantArgs := []string{"-b", "8M", "-e", "256M"}
+	prof := DiagnosticProfileConfig{
+		Image:               featNCCLImage,
+		Command:             wantCmd,
+		Args:                wantArgs,
+		GPUCount:            4,
+		AcceleratorResource: string(amdGPUResource),
+		TimeoutSeconds:      120,
+	}
+
+	job := r.buildDiagnosticJob(rep, featTestNS, DiagnosticJobName(rep.Name), prof)
+	if len(job.Spec.Template.Spec.Containers) != 1 {
+		t.Fatalf("expected 1 container, got %d", len(job.Spec.Template.Spec.Containers))
+	}
+	ctr := job.Spec.Template.Spec.Containers[0]
+
+	if !slices.Equal(ctr.Command, wantCmd) {
+		t.Fatalf("container Command = %v, want direct exec %v (without /bin/sh -c)", ctr.Command, wantCmd)
+	}
+	if !slices.Equal(ctr.Args, wantArgs) {
+		t.Fatalf("container Args = %v, want %v", ctr.Args, wantArgs)
+	}
+	wantQty := resource.MustParse("4")
+	if req := ctr.Resources.Requests[amdGPUResource]; !req.Equal(wantQty) {
+		t.Fatalf("expected %s request 4, got %v", amdGPUResource, req)
+	}
+	if lim := ctr.Resources.Limits[amdGPUResource]; !lim.Equal(wantQty) {
+		t.Fatalf("expected %s limit 4, got %v", amdGPUResource, lim)
+	}
+	if _, hasNvidia := ctr.Resources.Requests[corev1.ResourceName(DefaultAcceleratorResource)]; hasNvidia {
+		t.Fatalf("expected no %s request when AcceleratorResource=%s", DefaultAcceleratorResource, amdGPUResource)
+	}
+	if ctr.SecurityContext == nil || ctr.SecurityContext.ReadOnlyRootFilesystem == nil || !*ctr.SecurityContext.ReadOnlyRootFilesystem {
+		t.Fatalf("expected ReadOnlyRootFilesystem=true, got %+v", ctr.SecurityContext)
+	}
 }

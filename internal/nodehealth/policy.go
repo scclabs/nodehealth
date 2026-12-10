@@ -18,9 +18,11 @@ package nodehealth
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -40,22 +42,47 @@ var (
 	_ metrics.PoolCapacityProvider    = (*PolicyStore)(nil)
 )
 
+// DefaultAcceleratorResource is the default device-plugin resource name
+// requested by diagnostic Jobs when not overridden.
+const DefaultAcceleratorResource = "nvidia.com/gpu"
+
+// PolicySecurityConfig enforces global security ceilings that NodeHealthPolicy
+// CRs may not exceed.
+type PolicySecurityConfig struct {
+	AllowHostNetwork     bool
+	AllowIPCLock         bool
+	AllowedImagePrefixes []string
+}
+
+// SecurityPolicyError indicates that a NodeHealthPolicy violated the global
+// security ceiling configured on the controller.
+type SecurityPolicyError struct {
+	Message string
+}
+
+// Error implements the error interface.
+func (e *SecurityPolicyError) Error() string {
+	return e.Message
+}
+
 // DiagnosticProfileConfig holds the compiled configuration for one diagnostic
 // benchmark profile.
 type DiagnosticProfileConfig struct {
-	Name             string
-	MatchReasons     []string
-	Image            string
-	Command          []string
-	GPUCount         int32
-	ShmSize          string
-	ExtraResources   corev1.ResourceList
-	AllowIPCLock     bool
-	HostNetwork      bool
-	ImagePullSecrets []string
-	TimeoutSeconds   int64
-	MinMetricValue   float64
-	MetricOperator   string
+	Name                string
+	MatchReasons        []string
+	Image               string
+	Command             []string
+	Args                []string
+	GPUCount            int32
+	AcceleratorResource string
+	ShmSize             string
+	ExtraResources      corev1.ResourceList
+	AllowIPCLock        bool
+	HostNetwork         bool
+	ImagePullSecrets    []string
+	TimeoutSeconds      int64
+	MinMetricValue      float64
+	MetricOperator      string
 }
 
 // ResolvedPolicy holds all effective node health settings for a node, derived
@@ -96,22 +123,29 @@ func (p ResolvedPolicy) SelectDiagnosticProfile(reason string) DiagnosticProfile
 }
 
 type compiledPolicy struct {
-	name     string
-	priority int32
-	selector labels.Selector
-	tracker  *PoolTracker
-	resolved ResolvedPolicy
+	name        string
+	priority    int32
+	generation  int64
+	selectorKey string
+	selector    labels.Selector
+	tracker     *PoolTracker
+	resolved    ResolvedPolicy
+}
+
+type policySnapshot struct {
+	policies []*compiledPolicy
+	byName   map[string]*compiledPolicy
 }
 
 // PolicyStore maintains compiled NodeHealthPolicies sorted by priority and
 // manages isolated per-policy PoolTrackers alongside the default CLI fallback.
 type PolicyStore struct {
-	mu             sync.RWMutex
+	mu             sync.Mutex
 	defaults       ResolvedPolicy
 	defaultTracker *PoolTracker
-	policies       []*compiledPolicy
+	security       PolicySecurityConfig
 	byName         map[string]*compiledPolicy
-	knownNodes     map[string]*corev1.Node
+	snap           atomic.Pointer[policySnapshot]
 }
 
 // NewPolicyStore constructs a PolicyStore backed by CLI defaults and defaultTracker.
@@ -126,12 +160,33 @@ func NewPolicyStore(defaults ResolvedPolicy, defaultTracker *PoolTracker) *Polic
 	defaultTracker.SetBudgetParams(defaults.Budget.MaxUnhealthyPercent, defaults.Budget.MinAllowed)
 	defaults.Budget.Tracker = defaultTracker
 	defaults.PolicyName = ""
-	return &PolicyStore{
+	s := &PolicyStore{
 		defaults:       defaults,
 		defaultTracker: defaultTracker,
-		byName:         make(map[string]*compiledPolicy),
-		knownNodes:     make(map[string]*corev1.Node),
+		security: PolicySecurityConfig{
+			AllowHostNetwork: defaults.DefaultProfile.HostNetwork,
+			AllowIPCLock:     defaults.DefaultProfile.AllowIPCLock,
+		},
+		byName: make(map[string]*compiledPolicy),
 	}
+	s.snap.Store(&policySnapshot{byName: make(map[string]*compiledPolicy)})
+	return s
+}
+
+// SetSecurityConfig configures global security ceilings enforced when compiling
+// NodeHealthPolicy diagnostic profiles.
+func (s *PolicyStore) SetSecurityConfig(cfg PolicySecurityConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg.AllowedImagePrefixes = slices.Clone(cfg.AllowedImagePrefixes)
+	s.security = cfg
+}
+
+func (s *PolicyStore) loadSnap() *policySnapshot {
+	if snap := s.snap.Load(); snap != nil {
+		return snap
+	}
+	return &policySnapshot{}
 }
 
 // OnAdd implements toolscache.ResourceEventHandler for NodeHealthPolicy informers.
@@ -188,26 +243,49 @@ func (s *PolicyStore) NodeEventHandler() toolscache.ResourceEventHandler {
 }
 
 // UpsertPolicy compiles and stores a NodeHealthPolicy, re-sorting policies by
-// descending priority (tie-breaking ascending by name) and re-indexing known nodes.
+// descending priority (tie-breaking ascending by name).
 func (s *PolicyStore) UpsertPolicy(pol *nhv1alpha1.NodeHealthPolicy) error {
+	_, err := s.UpsertPolicyChanged(pol)
+	return err
+}
+
+// UpsertPolicyChanged compiles and stores a NodeHealthPolicy and reports
+// whether callers should reindex cluster Nodes (when a new policy is added,
+// or an existing policy's selector or priority changed).
+// When pol.Generation > 0 matches the already-compiled generation, it returns
+// immediately in lock-free O(1). When only non-selector fields change, the
+// existing PoolTracker (including active optimistic reservations) is preserved.
+func (s *PolicyStore) UpsertPolicyChanged(pol *nhv1alpha1.NodeHealthPolicy) (bool, error) {
 	if pol == nil {
-		return fmt.Errorf("policy is nil")
+		return false, fmt.Errorf("policy is nil")
 	}
-	compiled, err := s.compilePolicy(pol)
-	if err != nil {
-		return err
+	if pol.Generation > 0 {
+		snap := s.loadSnap()
+		if existing, ok := snap.byName[pol.Name]; ok && existing.generation == pol.Generation {
+			return false, nil
+		}
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	existing := s.byName[pol.Name]
+	if existing != nil && pol.Generation > 0 && existing.generation == pol.Generation {
+		return false, nil
+	}
+
+	compiled, needsReindex, err := s.compilePolicyLocked(pol, existing)
+	if err != nil {
+		return false, err
+	}
+
 	s.byName[pol.Name] = compiled
-	s.rebuildSortedLocked()
-	s.reindexNodesLocked()
-	return nil
+	s.publishSnapshotLocked()
+	return needsReindex, nil
 }
 
-// DeletePolicy removes a NodeHealthPolicy by name and re-indexes known nodes.
+// DeletePolicy removes a NodeHealthPolicy by name and publishes a new immutable
+// policy snapshot.
 func (s *PolicyStore) DeletePolicy(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -216,8 +294,28 @@ func (s *PolicyStore) DeletePolicy(name string) {
 		return
 	}
 	delete(s.byName, name)
-	s.rebuildSortedLocked()
-	s.reindexNodesLocked()
+	s.publishSnapshotLocked()
+}
+
+// ReindexNodes re-evaluates pool membership for the provided nodes against the
+// current policy snapshot, assigning each node exclusively to its highest-priority
+// matching policy pool.
+func (s *PolicyStore) ReindexNodes(nodes []corev1.Node) {
+	snap := s.loadSnap()
+	if len(snap.policies) == 0 {
+		return
+	}
+	for i := range nodes {
+		node := &nodes[i]
+		owner := matchPolicy(snap.policies, node)
+		for _, cp := range snap.policies {
+			if cp == owner {
+				cp.tracker.UpdateNode(node)
+			} else {
+				cp.tracker.DeleteNode(node.Name)
+			}
+		}
+	}
 }
 
 // UpdateNode updates defaultTracker and every policy's PoolTracker, assigning
@@ -228,12 +326,12 @@ func (s *PolicyStore) UpdateNode(node *corev1.Node) {
 	}
 	s.defaultTracker.UpdateNode(node)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.knownNodes[node.Name] = node
-	owner := s.matchPolicyLocked(node)
-	for _, cp := range s.policies {
+	snap := s.loadSnap()
+	if len(snap.policies) == 0 {
+		return
+	}
+	owner := matchPolicy(snap.policies, node)
+	for _, cp := range snap.policies {
 		if cp == owner {
 			cp.tracker.UpdateNode(node)
 		} else {
@@ -246,28 +344,23 @@ func (s *PolicyStore) UpdateNode(node *corev1.Node) {
 func (s *PolicyStore) DeleteNode(name string) {
 	s.defaultTracker.DeleteNode(name)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	delete(s.knownNodes, name)
-	for _, cp := range s.policies {
+	snap := s.loadSnap()
+	for _, cp := range snap.policies {
 		cp.tracker.DeleteNode(name)
 	}
 }
 
 // ResolveForNode returns the effective ResolvedPolicy for node and whether node
-// belongs to a managed pool. When no NodeHealthPolicy objects exist, it behaves
-// identically to single-pool CLI mode.
+// belongs to a managed pool in lock-free O(P). When no NodeHealthPolicy objects
+// exist, it behaves identically to single-pool CLI mode.
 func (s *PolicyStore) ResolveForNode(node *corev1.Node) (ResolvedPolicy, bool) {
 	if node == nil {
 		return ResolvedPolicy{}, false
 	}
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if len(s.policies) > 0 {
-		if owner := s.matchPolicyLocked(node); owner != nil {
+	snap := s.loadSnap()
+	if len(snap.policies) > 0 {
+		if owner := matchPolicy(snap.policies, node); owner != nil {
 			return owner.resolved, true
 		}
 	}
@@ -276,11 +369,10 @@ func (s *PolicyStore) ResolveForNode(node *corev1.Node) (ResolvedPolicy, bool) {
 }
 
 // PolicyPoolStats returns the current pool node count, quarantined node count,
-// and quarantine budget limit for a named NodeHealthPolicy.
+// and quarantine budget limit for a named NodeHealthPolicy in lock-free O(1).
 func (s *PolicyStore) PolicyPoolStats(policyName string) (poolNodes, quarantined, budgetLimit int) {
-	s.mu.RLock()
-	cp, ok := s.byName[policyName]
-	s.mu.RUnlock()
+	snap := s.loadSnap()
+	cp, ok := snap.byName[policyName]
 	if !ok {
 		return 0, 0, 0
 	}
@@ -288,27 +380,34 @@ func (s *PolicyStore) PolicyPoolStats(policyName string) (poolNodes, quarantined
 	return total, cp.tracker.PoolQuarantinedCount(), limit
 }
 
-// PolicyCount returns the number of compiled NodeHealthPolicies currently loaded.
+// PolicyCount returns the number of compiled NodeHealthPolicies currently loaded
+// in lock-free O(1).
 func (s *PolicyStore) PolicyCount() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return len(s.policies)
+	return len(s.loadSnap().policies)
 }
 
-// QuarantinedNodeCounts implements metrics.NodeStatsProvider in O(1).
+// QuarantinedNodeCounts implements metrics.NodeStatsProvider in lock-free O(P),
+// matching PoolCapacity's active-pool scope.
 func (s *PolicyStore) QuarantinedNodeCounts() (unhealthy, suspected int) {
-	return s.defaultTracker.QuarantinedNodeCounts()
+	snap := s.loadSnap()
+	if len(snap.policies) == 0 {
+		return s.defaultTracker.QuarantinedNodeCounts()
+	}
+	for _, cp := range snap.policies {
+		u, susp := cp.tracker.QuarantinedNodeCounts()
+		unhealthy += u
+		suspected += susp
+	}
+	return unhealthy, suspected
 }
 
-// PoolCapacity implements metrics.PoolCapacityProvider.
+// PoolCapacity implements metrics.PoolCapacityProvider in lock-free O(P).
 func (s *PolicyStore) PoolCapacity() (totalNodes, budgetLimit int) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if len(s.policies) == 0 {
+	snap := s.loadSnap()
+	if len(snap.policies) == 0 {
 		return s.defaultTracker.PoolCapacity()
 	}
-	for _, cp := range s.policies {
+	for _, cp := range snap.policies {
 		n, limit := cp.tracker.PoolCapacity()
 		totalNodes += n
 		budgetLimit += limit
@@ -316,9 +415,9 @@ func (s *PolicyStore) PoolCapacity() (totalNodes, budgetLimit int) {
 	return totalNodes, budgetLimit
 }
 
-func (s *PolicyStore) matchPolicyLocked(node *corev1.Node) *compiledPolicy {
+func matchPolicy(policies []*compiledPolicy, node *corev1.Node) *compiledPolicy {
 	lbls := labels.Set(node.Labels)
-	for _, cp := range s.policies {
+	for _, cp := range policies {
 		if cp.selector.Matches(lbls) {
 			return cp
 		}
@@ -326,8 +425,10 @@ func (s *PolicyStore) matchPolicyLocked(node *corev1.Node) *compiledPolicy {
 	return nil
 }
 
-func (s *PolicyStore) rebuildSortedLocked() {
+func (s *PolicyStore) publishSnapshotLocked() {
 	list := make([]*compiledPolicy, 0, len(s.byName))
+	byNameCopy := make(map[string]*compiledPolicy, len(s.byName))
+	maps.Copy(byNameCopy, s.byName)
 	for _, cp := range s.byName {
 		list = append(list, cp)
 	}
@@ -340,31 +441,22 @@ func (s *PolicyStore) rebuildSortedLocked() {
 		}
 		return strings.Compare(a.name, b.name)
 	})
-	s.policies = list
+	s.snap.Store(&policySnapshot{
+		policies: list,
+		byName:   byNameCopy,
+	})
 }
 
-func (s *PolicyStore) reindexNodesLocked() {
-	for _, node := range s.knownNodes {
-		owner := s.matchPolicyLocked(node)
-		for _, cp := range s.policies {
-			if cp == owner {
-				cp.tracker.UpdateNode(node)
-			} else {
-				cp.tracker.DeleteNode(node.Name)
-			}
-		}
-	}
-}
-
-func (s *PolicyStore) compilePolicy(pol *nhv1alpha1.NodeHealthPolicy) (*compiledPolicy, error) {
+func (s *PolicyStore) compilePolicyLocked(pol *nhv1alpha1.NodeHealthPolicy, existing *compiledPolicy) (*compiledPolicy, bool, error) {
 	selector := labels.Everything()
 	if pol.Spec.NodeSelector != nil {
 		sel, err := metav1.LabelSelectorAsSelector(pol.Spec.NodeSelector)
 		if err != nil {
-			return nil, fmt.Errorf("invalid nodeSelector in policy %q: %w", pol.Name, err)
+			return nil, false, fmt.Errorf("invalid nodeSelector in policy %q: %w", pol.Name, err)
 		}
 		selector = sel
 	}
+	selectorKey := selector.String()
 
 	resolved := s.defaults
 	resolved.PolicyName = pol.Name
@@ -372,7 +464,7 @@ func (s *PolicyStore) compilePolicy(pol *nhv1alpha1.NodeHealthPolicy) (*compiled
 	if len(pol.Spec.UnhealthyConditions) > 0 {
 		rules, err := ParseConditionRules(pol.Spec.UnhealthyConditions)
 		if err != nil {
-			return nil, fmt.Errorf("invalid unhealthyConditions in policy %q: %w", pol.Name, err)
+			return nil, false, fmt.Errorf("invalid unhealthyConditions in policy %q: %w", pol.Name, err)
 		}
 		resolved.UnhealthyConditions = rules
 	}
@@ -393,11 +485,6 @@ func (s *PolicyStore) compilePolicy(pol *nhv1alpha1.NodeHealthPolicy) (*compiled
 			budget.MinAllowed = int(*pol.Spec.Budget.MinAllowed)
 		}
 	}
-
-	tracker := NewPoolTracker(selector, budget.UnhealthyTaintKey, budget.SuspectedTaintKey)
-	tracker.SetBudgetParams(budget.MaxUnhealthyPercent, budget.MinAllowed)
-	budget.Tracker = tracker
-	resolved.Budget = budget
 
 	if pol.Spec.Aggregation != nil {
 		if pol.Spec.Aggregation.MinDistinctTasks != nil {
@@ -423,9 +510,9 @@ func (s *PolicyStore) compilePolicy(pol *nhv1alpha1.NodeHealthPolicy) (*compiled
 	if pol.Spec.Diagnostics != nil {
 		profiles := make([]DiagnosticProfileConfig, 0, len(pol.Spec.Diagnostics.Profiles))
 		for _, prof := range pol.Spec.Diagnostics.Profiles {
-			cfg, err := compileDiagnosticProfile(prof, s.defaults.DefaultProfile)
+			cfg, err := compileDiagnosticProfile(prof, s.defaults.DefaultProfile, s.security)
 			if err != nil {
-				return nil, fmt.Errorf("invalid diagnostic profile %q in policy %q: %w", prof.Name, pol.Name, err)
+				return nil, false, fmt.Errorf("invalid diagnostic profile %q in policy %q: %w", prof.Name, pol.Name, err)
 			}
 			profiles = append(profiles, cfg)
 		}
@@ -441,16 +528,57 @@ func (s *PolicyStore) compilePolicy(pol *nhv1alpha1.NodeHealthPolicy) (*compiled
 		}
 	}
 
+	var tracker *PoolTracker
+	var needsReindex bool
+	if existing != nil && existing.selectorKey == selectorKey {
+		tracker = existing.tracker
+		tracker.SetBudgetParams(budget.MaxUnhealthyPercent, budget.MinAllowed)
+		needsReindex = existing.priority != pol.Spec.Priority
+	} else {
+		tracker = NewPoolTracker(selector, budget.UnhealthyTaintKey, budget.SuspectedTaintKey)
+		tracker.SetBudgetParams(budget.MaxUnhealthyPercent, budget.MinAllowed)
+		needsReindex = true
+	}
+	budget.Tracker = tracker
+	resolved.Budget = budget
+
 	return &compiledPolicy{
-		name:     pol.Name,
-		priority: pol.Spec.Priority,
-		selector: selector,
-		tracker:  tracker,
-		resolved: resolved,
-	}, nil
+		name:        pol.Name,
+		priority:    pol.Spec.Priority,
+		generation:  pol.Generation,
+		selectorKey: selectorKey,
+		selector:    selector,
+		tracker:     tracker,
+		resolved:    resolved,
+	}, needsReindex, nil
 }
 
-func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback DiagnosticProfileConfig) (DiagnosticProfileConfig, error) {
+func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback DiagnosticProfileConfig, sec PolicySecurityConfig) (DiagnosticProfileConfig, error) {
+	if prof.HostNetwork && !sec.AllowHostNetwork {
+		return DiagnosticProfileConfig{}, &SecurityPolicyError{
+			Message: fmt.Sprintf("diagnostic profile %q requests hostNetwork=true, which is disabled by controller security policy", prof.Name),
+		}
+	}
+	if prof.AllowIPCLock && !sec.AllowIPCLock {
+		return DiagnosticProfileConfig{}, &SecurityPolicyError{
+			Message: fmt.Sprintf("diagnostic profile %q requests allowIPCLock=true, which is disabled by controller security policy", prof.Name),
+		}
+	}
+	if len(sec.AllowedImagePrefixes) > 0 && prof.Image != "" {
+		allowed := false
+		for _, prefix := range sec.AllowedImagePrefixes {
+			if prefix != "" && strings.HasPrefix(prof.Image, prefix) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return DiagnosticProfileConfig{}, &SecurityPolicyError{
+				Message: fmt.Sprintf("diagnostic profile %q image %q does not match any allowed image prefix", prof.Name, prof.Image),
+			}
+		}
+	}
+
 	var extraResources corev1.ResourceList
 	if len(prof.ExtraResources) > 0 {
 		extraResources = make(corev1.ResourceList, len(prof.ExtraResources))
@@ -497,19 +625,26 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		timeout = fallback.TimeoutSeconds
 	}
 
+	accelRes := strings.TrimSpace(fallback.AcceleratorResource)
+	if accelRes == "" {
+		accelRes = DefaultAcceleratorResource
+	}
+
 	return DiagnosticProfileConfig{
-		Name:             prof.Name,
-		MatchReasons:     slices.Clone(prof.MatchReasons),
-		Image:            prof.Image,
-		Command:          slices.Clone(prof.Command),
-		GPUCount:         prof.GPUCount,
-		ShmSize:          prof.ShmSize,
-		ExtraResources:   extraResources,
-		AllowIPCLock:     prof.AllowIPCLock,
-		HostNetwork:      prof.HostNetwork,
-		ImagePullSecrets: slices.Clone(prof.ImagePullSecrets),
-		TimeoutSeconds:   timeout,
-		MinMetricValue:   minVal,
-		MetricOperator:   op,
+		Name:                prof.Name,
+		MatchReasons:        slices.Clone(prof.MatchReasons),
+		Image:               prof.Image,
+		Command:             slices.Clone(prof.Command),
+		Args:                slices.Clone(prof.Args),
+		GPUCount:            prof.GPUCount,
+		AcceleratorResource: accelRes,
+		ShmSize:             prof.ShmSize,
+		ExtraResources:      extraResources,
+		AllowIPCLock:        prof.AllowIPCLock,
+		HostNetwork:         prof.HostNetwork,
+		ImagePullSecrets:    slices.Clone(prof.ImagePullSecrets),
+		TimeoutSeconds:      timeout,
+		MinMetricValue:      minVal,
+		MetricOperator:      op,
 	}, nil
 }

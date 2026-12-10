@@ -27,13 +27,24 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 )
+
+func podNodeNameIndex(obj client.Object) []string {
+	p, ok := obj.(*corev1.Pod)
+	if !ok || p.Spec.NodeName == "" {
+		return nil
+	}
+	return []string{p.Spec.NodeName}
+}
 
 func makeTaintedNode(name string, taintKeys ...string) *corev1.Node {
 	n := makeNode(name)
@@ -165,7 +176,7 @@ func TestDrainSkipsControlPlaneAndExemptNodes(t *testing.T) {
 	cpNode.Labels = map[string]string{controlPlaneRoleLabel: ""}
 
 	exemptNode := makeTaintedNode("exempt-1", DefaultUnhealthyTaintKey)
-	exemptNode.Annotations = map[string]string{DrainExemptNodeAnnotation: annotationValueTrue}
+	exemptNode.Annotations = map[string]string{ExemptAnnotation: annotationValueTrue}
 
 	outOfPoolNode := makeTaintedNode(testCPUNode1, DefaultUnhealthyTaintKey)
 	outOfPoolNode.Labels = map[string]string{testPoolKey: testPoolCPU}
@@ -236,6 +247,7 @@ func TestDrainSkipsProtectedPodsAndTransitionsToDrained(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(node, dsPod, mirrorPod, kubeSysPod, nhSysPod, noDrainPod, succeededPod, failedPod, otherNodePod).
+		WithIndex(&corev1.Pod{}, PodNodeNameIndexField, podNodeNameIndex).
 		WithInterceptorFuncs(rec.funcs()).
 		Build()
 
@@ -281,22 +293,15 @@ func TestDrainEvictsWorkloadPodsAndCompletes(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(node, pod1, pod2).
-		WithIndex(&corev1.Pod{}, PodNodeNameIndexField, func(obj client.Object) []string {
-			p := obj.(*corev1.Pod)
-			if p.Spec.NodeName == "" {
-				return nil
-			}
-			return []string{p.Spec.NodeName}
-		}).
+		WithIndex(&corev1.Pod{}, PodNodeNameIndexField, podNodeNameIndex).
 		WithInterceptorFuncs(rec.funcs()).
 		Build()
 
 	now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
 	var callbackResult string
 	r := &NodeDrainReconciler{
-		Client:          c,
-		UsePodNodeIndex: true,
-		Now:             func() time.Time { return now },
+		Client: c,
+		Now:    func() time.Time { return now },
 		OnDrained: func(_, result, _ string) {
 			callbackResult = result
 		},
@@ -359,6 +364,7 @@ func TestDrainPDBBlockAndTimeoutWithoutForceDelete(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(node, pod).
+		WithIndex(&corev1.Pod{}, PodNodeNameIndexField, podNodeNameIndex).
 		WithInterceptorFuncs(rec.funcs()).
 		Build()
 
@@ -459,6 +465,7 @@ func TestDrainMaxConcurrentDrainsLimitsActiveNodes(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(n1, n2, n3, p1, p2, p3).
+		WithIndex(&corev1.Pod{}, PodNodeNameIndexField, podNodeNameIndex).
 		WithInterceptorFuncs(rec.funcs()).
 		Build()
 
@@ -518,84 +525,6 @@ func TestDrainMaxConcurrentDrainsLimitsActiveNodes(t *testing.T) {
 	}
 }
 
-func TestDrainTransformPodForDrainCache(t *testing.T) {
-	delTime := metav1.NewTime(time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC))
-	pod := &corev1.Pod{
-		Name:              "train-0",
-		Namespace:         "ml",
-		Labels:            map[string]string{"app": "train"},
-		DeletionTimestamp: &delTime,
-		Annotations: map[string]string{
-			NoDrainPodAnnotation:  annotationValueTrue,
-			lastAppliedAnnotation: `{"huge":"json"}`,
-		},
-		OwnerReferences: []metav1.OwnerReference{
-			{Kind: testKindDaemonSet, Name: "ds-1"},
-		},
-		ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubectl"}},
-		Spec: corev1.PodSpec{
-			NodeName: testNode1,
-			Containers: []corev1.Container{
-				{Name: "main", Image: "pytorch:latest", Env: []corev1.EnvVar{{Name: "A", Value: "B"}}},
-			},
-		},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			Conditions: []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-			},
-		},
-	}
-
-	out, err := TransformPodForDrainCache(pod)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	trimmed := out.(*corev1.Pod)
-
-	if trimmed.Name != "train-0" || trimmed.Namespace != "ml" {
-		t.Fatalf("lost Name/Namespace: %s/%s", trimmed.Namespace, trimmed.Name)
-	}
-	if trimmed.Spec.NodeName != testNode1 || len(trimmed.Spec.Containers) != 0 {
-		t.Fatalf("unexpected trimmed Spec: %+v", trimmed.Spec)
-	}
-	if trimmed.Status.Phase != corev1.PodRunning || len(trimmed.Status.Conditions) != 0 {
-		t.Fatalf("unexpected trimmed Status: %+v", trimmed.Status)
-	}
-	if trimmed.Annotations[NoDrainPodAnnotation] != annotationValueTrue || trimmed.Annotations[lastAppliedAnnotation] != "" {
-		t.Fatalf("unexpected trimmed Annotations: %+v", trimmed.Annotations)
-	}
-	if len(trimmed.OwnerReferences) != 1 || trimmed.OwnerReferences[0].Kind != testKindDaemonSet {
-		t.Fatalf("lost OwnerReferences: %+v", trimmed.OwnerReferences)
-	}
-	if trimmed.DeletionTimestamp == nil || !trimmed.DeletionTimestamp.Equal(&delTime) {
-		t.Fatalf("lost DeletionTimestamp: %+v", trimmed.DeletionTimestamp)
-	}
-	if len(trimmed.ManagedFields) != 0 || len(trimmed.Labels) != 0 {
-		t.Fatalf("expected ManagedFields and Labels to be stripped")
-	}
-
-	diagPod := &corev1.Pod{
-		Name:      "diag-rep-1-abc",
-		Namespace: defaultDiagNamespace,
-		Labels: map[string]string{
-			ManagedByLabel: ManagedByValue,
-			"job-name":     "diag-rep-1",
-			"extra":        "drop-me",
-		},
-		Spec:   corev1.PodSpec{NodeName: testNode1},
-		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
-	}
-	diagOut, err := TransformPodForDrainCache(diagPod)
-	if err != nil {
-		t.Fatalf("TransformPodForDrainCache diag pod error: %v", err)
-	}
-	diagTrimmed := diagOut.(*corev1.Pod)
-	if diagTrimmed.Labels[ManagedByLabel] != ManagedByValue || diagTrimmed.Labels["job-name"] != "diag-rep-1" || len(diagTrimmed.Labels) != 2 {
-		t.Fatalf("expected diagnostic pod labels to be preserved, got %+v", diagTrimmed.Labels)
-	}
-}
-
 func TestDrainWaitsForTerminatingEvictablePod(t *testing.T) {
 	s := testScheme(t)
 	node := makeTaintedNode(testNode1, DefaultUnhealthyTaintKey)
@@ -608,6 +537,7 @@ func TestDrainWaitsForTerminatingEvictablePod(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(node, terminatingPod).
+		WithIndex(&corev1.Pod{}, PodNodeNameIndexField, podNodeNameIndex).
 		WithInterceptorFuncs(rec.funcs()).
 		Build()
 
@@ -629,5 +559,272 @@ func TestDrainWaitsForTerminatingEvictablePod(t *testing.T) {
 	}
 	if got.Annotations[DrainStateAnnotation] != DrainStateDraining {
 		t.Fatalf("expected Draining while terminating pod remains, got %q", got.Annotations[DrainStateAnnotation])
+	}
+}
+
+func TestDrainEventPredicateBlocksSelfUpdateAndHealthyHeartbeats(t *testing.T) {
+	r := &NodeDrainReconciler{}
+	pred := r.EventPredicate()
+
+	// Healthy node heartbeat without drain state must be filtered out.
+	healthyOld := makeNode(testNode1)
+	healthyNew := makeNode(testNode1)
+	if pred.Update(event.UpdateEvent{ObjectOld: healthyOld, ObjectNew: healthyNew}) {
+		t.Fatal("expected UpdateFunc to ignore healthy node heartbeat")
+	}
+
+	// Self-update transitioning Draining -> Drained must be blocked.
+	drainingNode := makeTaintedNode(testNode1, DefaultUnhealthyTaintKey)
+	drainingNode.Annotations = map[string]string{DrainStateAnnotation: DrainStateDraining}
+	drainedNode := makeTaintedNode(testNode1, DefaultUnhealthyTaintKey)
+	drainedNode.Annotations = map[string]string{DrainStateAnnotation: DrainStateDrained}
+	if pred.Update(event.UpdateEvent{ObjectOld: drainingNode, ObjectNew: drainedNode}) {
+		t.Fatal("expected UpdateFunc to block self-update to Drained")
+	}
+
+	// Self-update transitioning Draining -> Timeout must be blocked.
+	timeoutNode := makeTaintedNode(testNode1, DefaultUnhealthyTaintKey)
+	timeoutNode.Annotations = map[string]string{DrainStateAnnotation: DrainStateTimeout}
+	if pred.Update(event.UpdateEvent{ObjectOld: drainingNode, ObjectNew: timeoutNode}) {
+		t.Fatal("expected UpdateFunc to block self-update to Timeout")
+	}
+
+	// Subsequent heartbeat while already Drained must remain blocked.
+	drainedNode2 := drainedNode.DeepCopy()
+	if pred.Update(event.UpdateEvent{ObjectOld: drainedNode, ObjectNew: drainedNode2}) {
+		t.Fatal("expected UpdateFunc to ignore heartbeat on already-Drained node")
+	}
+
+	// Unhealthy taint added must pass through.
+	if !pred.Update(event.UpdateEvent{ObjectOld: healthyOld, ObjectNew: makeTaintedNode(testNode1, DefaultUnhealthyTaintKey)}) {
+		t.Fatal("expected UpdateFunc to accept unhealthy taint addition")
+	}
+}
+
+func TestDrainOnDrainedEmittedAtMostOnce(t *testing.T) {
+	s := testScheme(t)
+	node := makeTaintedNode(testNode1, DefaultUnhealthyTaintKey)
+
+	var conflictOnce sync.Mutex
+	failNextDrainedPatch := true
+
+	funcs := interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if n, ok := obj.(*corev1.Node); ok && n.Annotations[DrainStateAnnotation] == DrainStateDrained {
+				conflictOnce.Lock()
+				shouldFail := failNextDrainedPatch
+				failNextDrainedPatch = false
+				conflictOnce.Unlock()
+				if shouldFail {
+					return apierrors.NewConflict(schema.GroupResource{Resource: "nodes"}, n.Name, nil)
+				}
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(node).
+		WithIndex(&corev1.Pod{}, PodNodeNameIndexField, podNodeNameIndex).
+		WithInterceptorFuncs(funcs).
+		Build()
+
+	callbackCount := 0
+	r := &NodeDrainReconciler{
+		Client: c,
+		OnDrained: func(_, _, _ string) {
+			callbackCount++
+		},
+	}
+
+	// First reconcile hits optimistic-lock Conflict on Drained patch -> must return error and NOT emit OnDrained.
+	_, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1})
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("expected conflict error on first reconcile, got: %v", err)
+	}
+	if callbackCount != 0 {
+		t.Fatalf("expected 0 OnDrained callbacks on conflicted patch, got %d", callbackCount)
+	}
+
+	// Retry succeeds -> OnDrained emitted exactly once.
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
+		t.Fatalf("second reconcile error: %v", err)
+	}
+	if callbackCount != 1 {
+		t.Fatalf("expected 1 OnDrained callback after successful patch, got %d", callbackCount)
+	}
+
+	// Repeated reconciles after Drained must never emit OnDrained again.
+	for i := range 3 {
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
+			t.Fatalf("repeat reconcile %d error: %v", i, err)
+		}
+	}
+	if callbackCount != 1 {
+		t.Fatalf("expected OnDrained to be emitted at most once, got %d", callbackCount)
+	}
+}
+
+func TestDrainRespectsPolicyStore(t *testing.T) {
+	s := testScheme(t)
+
+	defaults := ResolvedPolicy{
+		Budget: QuarantineBudget{
+			PoolSelector: labels.SelectorFromSet(labels.Set{testPoolKey: "gpu-default"}),
+		},
+	}
+	store := NewPolicyStore(defaults, nil)
+	pol := &nhv1alpha1.NodeHealthPolicy{
+		Name: "gpu-a-policy",
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			NodeSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{testPoolKey: "gpu-a"},
+			},
+		},
+	}
+	if err := store.UpsertPolicy(pol); err != nil {
+		t.Fatalf("UpsertPolicy error: %v", err)
+	}
+
+	matchedNode := makeTaintedNode("gpu-a-1", DefaultUnhealthyTaintKey)
+	matchedNode.Labels = map[string]string{testPoolKey: "gpu-a"}
+
+	unmatchedNode := makeTaintedNode("cpu-1", DefaultUnhealthyTaintKey)
+	unmatchedNode.Labels = map[string]string{testPoolKey: testPoolCPU}
+
+	rec := &evictionRecorder{deleteOnEv: true}
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(
+			matchedNode, makePodOnNode("ml", "train-a", "gpu-a-1"),
+			unmatchedNode, makePodOnNode("default", "web-cpu", "cpu-1"),
+		).
+		WithIndex(&corev1.Pod{}, PodNodeNameIndexField, podNodeNameIndex).
+		WithInterceptorFuncs(rec.funcs()).
+		Build()
+
+	r := &NodeDrainReconciler{
+		Client:   c,
+		Policies: store,
+	}
+
+	// Node matching PolicyStore policy is drained.
+	res, err := r.Reconcile(context.Background(), ctrl.Request{Name: "gpu-a-1"})
+	if err != nil {
+		t.Fatalf("reconcile matched node error: %v", err)
+	}
+	if res.RequeueAfter != drainPollRequeue {
+		t.Fatalf("expected matched node to start draining, got requeue %v", res.RequeueAfter)
+	}
+
+	// Node outside PolicyStore policies and default selector is skipped.
+	res, err = r.Reconcile(context.Background(), ctrl.Request{Name: "cpu-1"})
+	if err != nil {
+		t.Fatalf("reconcile unmatched node error: %v", err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Fatalf("expected unmatched node to be skipped, got requeue %v", res.RequeueAfter)
+	}
+
+	evicted := rec.evictedNames()
+	if len(evicted) != 1 || evicted[0].Name != "train-a" {
+		t.Fatalf("expected only train-a to be evicted, got %+v", evicted)
+	}
+}
+
+const testDrainPageToken = "tok-2"
+
+type pagedPodReader struct {
+	mu       sync.Mutex
+	pages    map[string][]corev1.Pod
+	listOpts []client.ListOptions
+}
+
+func (p *pagedPodReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "")
+}
+
+func (p *pagedPodReader) List(_ context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	var lo client.ListOptions
+	for _, opt := range opts {
+		opt.ApplyToList(&lo)
+	}
+	p.mu.Lock()
+	p.listOpts = append(p.listOpts, lo)
+	p.mu.Unlock()
+
+	podList, ok := list.(*corev1.PodList)
+	if !ok {
+		return nil
+	}
+	switch lo.Continue {
+	case "":
+		podList.Items = append([]corev1.Pod(nil), p.pages["page1"]...)
+		podList.Continue = testDrainPageToken
+	case testDrainPageToken:
+		podList.Items = append([]corev1.Pod(nil), p.pages["page2"]...)
+		podList.Continue = ""
+	}
+	return nil
+}
+
+func TestDrainUsesPodReaderWithPagination(t *testing.T) {
+	s := testScheme(t)
+	node := makeTaintedNode(testNode1, DefaultUnhealthyTaintKey)
+
+	// Cached Client intentionally contains NO pods (0 cluster-wide Pod cache).
+	rec := &evictionRecorder{}
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(node).
+		WithInterceptorFuncs(rec.funcs()).
+		Build()
+
+	pod1 := makePodOnNode("ml", "train-page1", testNode1)
+	pod2 := makePodOnNode("ml", "train-page2", testNode1)
+	reader := &pagedPodReader{
+		pages: map[string][]corev1.Pod{
+			"page1": {*pod1},
+			"page2": {*pod2},
+		},
+	}
+
+	r := &NodeDrainReconciler{
+		Client:    c,
+		PodReader: reader,
+	}
+
+	res, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.RequeueAfter != drainPollRequeue {
+		t.Fatalf("expected requeue %v after evicting pods, got %v", drainPollRequeue, res.RequeueAfter)
+	}
+
+	evicted := rec.evictedNames()
+	if len(evicted) != 2 {
+		t.Fatalf("expected 2 evictions across 2 pages from PodReader, got %+v", evicted)
+	}
+
+	reader.mu.Lock()
+	calls := len(reader.listOpts)
+	firstLimit := reader.listOpts[0].Limit
+	firstField := reader.listOpts[0].FieldSelector
+	secondContinue := reader.listOpts[1].Continue
+	reader.mu.Unlock()
+
+	if calls != 2 {
+		t.Fatalf("expected 2 paginated List calls on PodReader, got %d", calls)
+	}
+	if firstLimit != drainPodListPageSize {
+		t.Fatalf("expected page limit %d, got %d", drainPodListPageSize, firstLimit)
+	}
+	if firstField == nil || firstField.String() != PodNodeNameIndexField+"="+testNode1 {
+		t.Fatalf("expected field selector %s=%s, got %v", PodNodeNameIndexField, testNode1, firstField)
+	}
+	if secondContinue != testDrainPageToken {
+		t.Fatalf("expected second page to pass Continue=%s, got %q", testDrainPageToken, secondContinue)
 	}
 }

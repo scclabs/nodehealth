@@ -17,11 +17,16 @@ limitations under the License.
 package nodehealth
 
 import (
+	"strings"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-const lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+const (
+	lastAppliedAnnotation      = "kubectl.kubernetes.io/last-applied-configuration"
+	nodeHealthAnnotationPrefix = "nodehealth.scclabs.dev/"
+)
 
 // TransformStripHeavyMetadata strips managedFields and last-applied-configuration
 // annotations from any cached Kubernetes object to reduce informer memory usage.
@@ -39,10 +44,10 @@ func TransformStripHeavyMetadata(obj any) (any, error) {
 }
 
 // TransformNodeForCache strips unused heavy Node fields (images, volumes,
-// addresses, nodeInfo, condition messages/reasons, and metadata bloat) while
-// preserving fields required for reconciliation (Name, Labels, Annotations,
-// DeletionTimestamp, Spec.Taints, Spec.Unschedulable, and Condition
-// Type/Status/LastTransitionTime tuples).
+// addresses, nodeInfo, condition messages/reasons, external annotations, and
+// metadata bloat) while preserving fields required for reconciliation (Name,
+// Labels, nodehealth.scclabs.dev/* Annotations, DeletionTimestamp, Spec.Taints,
+// Spec.Unschedulable, and Condition Type/Status/LastTransitionTime tuples).
 func TransformNodeForCache(obj any) (any, error) {
 	if _, err := TransformStripHeavyMetadata(obj); err != nil {
 		return obj, err
@@ -50,6 +55,18 @@ func TransformNodeForCache(obj any) (any, error) {
 	node, ok := obj.(*corev1.Node)
 	if !ok {
 		return obj, nil
+	}
+	if len(node.Annotations) > 0 {
+		var kept map[string]string
+		for k, v := range node.Annotations {
+			if strings.HasPrefix(k, nodeHealthAnnotationPrefix) {
+				if kept == nil {
+					kept = make(map[string]string, 4)
+				}
+				kept[k] = v
+			}
+		}
+		node.Annotations = kept
 	}
 	node.Spec.PodCIDR = ""
 	node.Spec.PodCIDRs = nil
