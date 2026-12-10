@@ -29,11 +29,13 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -89,6 +91,8 @@ type managerConfig struct {
 	diagnosticAcceleratorResource  string
 	allowedDiagnosticImagePrefixes string
 	diagnosticTimeoutSeconds       int64
+	diagnosticCPULimit             string
+	diagnosticMemoryLimit          string
 	diagnosticShmSize              string
 	diagnosticExtraResources       string
 	diagnosticAllowIPCLock         bool
@@ -178,6 +182,10 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"Optional comma-separated allowed container image prefixes for diagnostic Jobs.")
 	fs.Int64Var(&cfg.diagnosticTimeoutSeconds, "diagnostic-timeout-seconds", 300,
 		"ActiveDeadlineSeconds for diagnostic benchmark Jobs.")
+	fs.StringVar(&cfg.diagnosticCPULimit, "diagnostic-cpu-limit", "2",
+		"Default CPU limit for diagnostic benchmark Jobs ('0' or empty disables).")
+	fs.StringVar(&cfg.diagnosticMemoryLimit, "diagnostic-memory-limit", "2Gi",
+		"Default memory limit for diagnostic benchmark Jobs ('0' or empty disables).")
 	fs.StringVar(&cfg.diagnosticShmSize, "diagnostic-shm-size", "",
 		"Optional /dev/shm memory EmptyDir size limit for diagnostic Jobs (e.g. '2Gi').")
 	fs.StringVar(&cfg.diagnosticExtraResources, "diagnostic-extra-resources", "",
@@ -272,6 +280,12 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 	if err != nil {
 		return parsedConfig{}, fmt.Errorf("invalid flag diagnostic-extra-resources: %w", err)
 	}
+	if err := validateOptionalQuantity("diagnostic-cpu-limit", cfg.diagnosticCPULimit); err != nil {
+		return parsedConfig{}, err
+	}
+	if err := validateOptionalQuantity("diagnostic-memory-limit", cfg.diagnosticMemoryLimit); err != nil {
+		return parsedConfig{}, err
+	}
 
 	allowedPrefixes := splitList(cfg.allowedDiagnosticImagePrefixes)
 	diagImage := strings.TrimSpace(cfg.diagnosticImage)
@@ -292,6 +306,21 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 		diagCmd:              diagCmd,
 		allowedImagePrefixes: allowedPrefixes,
 	}, nil
+}
+
+func validateOptionalQuantity(flagName, raw string) error {
+	v := strings.TrimSpace(raw)
+	if v == "" || v == "0" {
+		return nil
+	}
+	q, err := resource.ParseQuantity(v)
+	if err != nil {
+		return fmt.Errorf("invalid flag %s=%q: %w", flagName, raw, err)
+	}
+	if q.Sign() < 0 {
+		return fmt.Errorf("invalid flag %s=%q: must be non-negative", flagName, raw)
+	}
+	return nil
 }
 
 func matchesAllowedPrefix(image string, prefixes []string) bool {
@@ -437,6 +466,7 @@ func setupControllers(
 
 	if err := (&nodehealth.NodeReportReconciler{
 		Client:                     mgr.GetClient(),
+		APIReader:                  mgr.GetAPIReader(),
 		Scheme:                     mgr.GetScheme(),
 		LogReader:                  podLogReader,
 		MinDistinctTasks:           cfg.minDistinctTasks,
@@ -566,6 +596,8 @@ func main() {
 			Command:             parsed.diagCmd,
 			GPUCount:            int32(cfg.diagnosticGPUCount),
 			AcceleratorResource: accelResource,
+			CPULimit:            cfg.diagnosticCPULimit,
+			MemoryLimit:         cfg.diagnosticMemoryLimit,
 			ShmSize:             cfg.diagnosticShmSize,
 			ExtraResources:      parsed.extraRes,
 			AllowIPCLock:        cfg.diagnosticAllowIPCLock,
@@ -587,7 +619,9 @@ func main() {
 	registerTrackerHandlers(mgr, policyStore, reportTracker)
 	metrics.Register(mgr.GetCache(), policyStore, reportTracker, cfg.unhealthyTaintKey, cfg.suspectedTaintKey)
 
-	kubeClient, err := kubernetes.NewForConfig(mgr.GetConfig())
+	kubeCfg := rest.CopyConfig(mgr.GetConfig())
+	kubeCfg.ContentType = runtime.ContentTypeProtobuf
+	kubeClient, err := kubernetes.NewForConfig(kubeCfg)
 	if err != nil {
 		setupLog.Error(err, "Failed to create kubernetes clientset")
 		os.Exit(1)

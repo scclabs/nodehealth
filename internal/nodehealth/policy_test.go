@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,7 +31,9 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 )
@@ -815,5 +818,304 @@ func TestPolicyDiagnosticProfileArgsAndAcceleratorResource(t *testing.T) {
 	}
 	if got := resolvedAMD.SelectDiagnosticProfile("").AcceleratorResource; got != "amd.com/gpu" {
 		t.Fatalf("expected AcceleratorResource=amd.com/gpu, got %q", got)
+	}
+
+	// CPULimit and MemoryLimit inherited from defaults.DefaultProfile.
+	storeLimits := NewStaticPolicyStore(ResolvedPolicy{
+		Budget: QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+		DefaultProfile: DiagnosticProfileConfig{
+			CPULimit:    "2",
+			MemoryLimit: "2Gi",
+		},
+	})
+	if err := storeLimits.UpsertPolicy(pol); err != nil {
+		t.Fatal(err)
+	}
+	resolvedLimits, ok := storeLimits.ResolveForNode(node)
+	if !ok {
+		t.Fatal("expected limits policy match")
+	}
+	profLimits := resolvedLimits.SelectDiagnosticProfile("")
+	if profLimits.CPULimit != "2" || profLimits.MemoryLimit != "2Gi" {
+		t.Fatalf("expected CPULimit=2 MemoryLimit=2Gi, got cpu=%q mem=%q", profLimits.CPULimit, profLimits.MemoryLimit)
+	}
+}
+
+func TestPolicyNodeEventHandlerHeartbeatPruningAndTaintOnlyRouting(t *testing.T) {
+	const (
+		hbH100Pool = "hb-h100-pool"
+		hbA100Pool = "hb-a100-pool"
+	)
+	store := NewStaticPolicyStore(ResolvedPolicy{
+		Budget: QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+	})
+	polH100 := &nhv1alpha1.NodeHealthPolicy{
+		Name:       hbH100Pool,
+		Generation: 1,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			Priority:     100,
+			NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{testPoolKey: testPoolH100}},
+		},
+	}
+	polA100 := &nhv1alpha1.NodeHealthPolicy{
+		Name:       hbA100Pool,
+		Generation: 1,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			Priority:     100,
+			NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{testPoolKey: testPoolA100}},
+		},
+	}
+	if err := store.UpsertPolicy(polH100); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPolicy(polA100); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := store.NodeEventHandler()
+	h1 := &corev1.Node{
+		Name:   "hb-h100-1",
+		Labels: map[string]string{testPoolKey: testPoolH100},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+	a1 := &corev1.Node{
+		Name:   "hb-a100-1",
+		Labels: map[string]string{testPoolKey: testPoolA100},
+	}
+	handler.OnAdd(h1, false)
+	handler.OnAdd(a1, false)
+
+	verAfterAdd := store.StatsVersion()
+	if verAfterAdd == 0 {
+		t.Fatal("expected StatsVersion > 0 after adding nodes")
+	}
+
+	// Steady-state heartbeat (only LastHeartbeatTime changed) must be pruned
+	// without bumping StatsVersion or mutating trackers.
+	h1Heartbeat := h1.DeepCopy()
+	h1Heartbeat.ResourceVersion = "2"
+	h1Heartbeat.Status.Conditions[0].LastHeartbeatTime = metav1.Now()
+	handler.OnUpdate(h1, h1Heartbeat)
+
+	if got := store.StatsVersion(); got != verAfterAdd {
+		t.Fatalf("expected steady-state heartbeat not to bump StatsVersion (want %d, got %d)", verAfterAdd, got)
+	}
+
+	// Taint-only update (labels unchanged) must route to the owner pool in O(1)
+	// and bump StatsVersion.
+	h1Tainted := h1Heartbeat.DeepCopy()
+	EnsureTaint(h1Tainted, DefaultSuspectedTaintKey, TaintValueTrue)
+	handler.OnUpdate(h1Heartbeat, h1Tainted)
+
+	verAfterTaint := store.StatsVersion()
+	if verAfterTaint <= verAfterAdd {
+		t.Fatalf("expected taint-only update to bump StatsVersion (prev=%d, cur=%d)", verAfterAdd, verAfterTaint)
+	}
+	if n, q, _ := store.PolicyPoolStats(hbH100Pool); n != 1 || q != 1 {
+		t.Fatalf("expected %s (1, 1), got (%d, %d)", hbH100Pool, n, q)
+	}
+	if n, q, _ := store.PolicyPoolStats(hbA100Pool); n != 1 || q != 0 {
+		t.Fatalf("expected %s untouched (1, 0), got (%d, %d)", hbA100Pool, n, q)
+	}
+
+	// Label-change update moves h1 from hbH100Pool to hbA100Pool.
+	h1Relabeled := h1Tainted.DeepCopy()
+	h1Relabeled.Labels[testPoolKey] = testPoolA100
+	handler.OnUpdate(h1Tainted, h1Relabeled)
+
+	verAfterRelabel := store.StatsVersion()
+	if verAfterRelabel <= verAfterTaint {
+		t.Fatalf("expected label change to bump StatsVersion (prev=%d, cur=%d)", verAfterTaint, verAfterRelabel)
+	}
+	if n, q, _ := store.PolicyPoolStats(hbH100Pool); n != 0 || q != 0 {
+		t.Fatalf("expected %s (0, 0) after relabel, got (%d, %d)", hbH100Pool, n, q)
+	}
+	if n, q, _ := store.PolicyPoolStats(hbA100Pool); n != 2 || q != 1 {
+		t.Fatalf("expected %s (2, 1) after relabel, got (%d, %d)", hbA100Pool, n, q)
+	}
+
+	// Deleting the node removes it from its owner pool and bumps StatsVersion.
+	handler.OnDelete(h1Relabeled)
+	if store.StatsVersion() <= verAfterRelabel {
+		t.Fatal("expected delete to bump StatsVersion")
+	}
+	if n, q, _ := store.PolicyPoolStats(hbA100Pool); n != 1 || q != 0 {
+		t.Fatalf("expected %s (1, 0) after delete, got (%d, %d)", hbA100Pool, n, q)
+	}
+}
+
+func TestReportTrackerLockFreePhaseCounts(t *testing.T) {
+	tr := NewReportTracker()
+
+	// Empty phase defaults to Pending.
+	r1 := &nhv1alpha1.NodeReport{Name: "r1"}
+	r2 := &nhv1alpha1.NodeReport{Name: "r2", Status: nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseBlockedByBudget}}
+	r3 := &nhv1alpha1.NodeReport{Name: "r3", Status: nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseDiagnosing}}
+	tr.UpdateReport(r1)
+	tr.UpdateReport(r2)
+	tr.UpdateReport(r3)
+
+	if got := tr.ReportPhaseCount(nhv1alpha1.ReportPhasePending); got != 1 {
+		t.Fatalf("expected Pending=1, got %d", got)
+	}
+	if got := tr.ReportPhaseCount(nhv1alpha1.ReportPhaseBlockedByBudget); got != 1 {
+		t.Fatalf("expected BlockedByBudget=1, got %d", got)
+	}
+	if got := tr.ReportPhaseCount(nhv1alpha1.ReportPhaseDiagnosing); got != 1 {
+		t.Fatalf("expected Diagnosing=1, got %d", got)
+	}
+	if got := tr.ReportPhaseCount(nhv1alpha1.NodeReportPhase("Unknown")); got != 0 {
+		t.Fatalf("expected Unknown=0, got %d", got)
+	}
+
+	// Same-phase update is a no-op.
+	tr.UpdateReport(r1)
+	if got := tr.ReportPhaseCount(nhv1alpha1.ReportPhasePending); got != 1 {
+		t.Fatalf("expected Pending still 1, got %d", got)
+	}
+
+	// Transition r1: Pending -> Diagnosing -> ConfirmedUnhealthy.
+	r1.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
+	tr.UpdateReport(r1)
+	if tr.ReportPhaseCount(nhv1alpha1.ReportPhasePending) != 0 || tr.ReportPhaseCount(nhv1alpha1.ReportPhaseDiagnosing) != 2 {
+		t.Fatalf("unexpected counts after Pending->Diagnosing: %+v", tr.ReportPhaseCounts())
+	}
+
+	r1.Status.Phase = nhv1alpha1.ReportPhaseConfirmedUnhealthy
+	tr.UpdateReport(r1)
+	if tr.ReportPhaseCount(nhv1alpha1.ReportPhaseDiagnosing) != 1 || tr.ReportPhaseCount(nhv1alpha1.ReportPhaseConfirmedUnhealthy) != 1 {
+		t.Fatalf("unexpected counts after Diagnosing->ConfirmedUnhealthy: %+v", tr.ReportPhaseCounts())
+	}
+
+	// Delete reports and verify zero counts.
+	tr.DeleteReport("r1")
+	tr.DeleteReport("r1") // idempotent delete
+	tr.DeleteReport("r2")
+	tr.DeleteReport("r3")
+	counts := tr.ReportPhaseCounts()
+	if len(counts) != 0 {
+		t.Fatalf("expected empty phase counts after deleting all reports, got %+v", counts)
+	}
+
+	// Concurrent reads and writes under -race.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			tr.UpdateReport(&nhv1alpha1.NodeReport{Name: "conc", Status: nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhasePending}})
+			tr.UpdateReport(&nhv1alpha1.NodeReport{Name: "conc", Status: nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseCleared}})
+			tr.DeleteReport("conc")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			_ = tr.ReportPhaseCount(nhv1alpha1.ReportPhasePending)
+			_ = tr.ReportPhaseCount(nhv1alpha1.ReportPhaseCleared)
+			_ = tr.ReportPhaseCounts()
+		}
+	}()
+	wg.Wait()
+}
+
+func TestPolicyReconcilerSkipsStatusWhenVersionUnchanged(t *testing.T) {
+	s := testScheme(t)
+	pol := &nhv1alpha1.NodeHealthPolicy{
+		Name:       "version-pol",
+		Generation: 1,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{testPoolKey: testPoolH100}},
+		},
+	}
+	node := &corev1.Node{
+		Name:   "h100-v1",
+		Labels: map[string]string{testPoolKey: testPoolH100},
+	}
+
+	var statusUpdates int
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(pol, node).
+		WithStatusSubresource(pol).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if subResourceName == "status" {
+					statusUpdates++
+				}
+				return cl.SubResource(subResourceName).Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	store := NewStaticPolicyStore(ResolvedPolicy{
+		Budget: QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+	})
+	rec := &NodeHealthPolicyReconciler{
+		Client:                c,
+		Policies:              store,
+		StatusRefreshInterval: 10 * time.Second,
+	}
+
+	ctx := context.Background()
+	req := ctrl.Request{Name: pol.Name}
+
+	// First reconcile compiles policy, reindexes nodes, and writes status.
+	res, err := rec.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter != 10*time.Second {
+		t.Fatalf("expected RequeueAfter=10s, got %v", res.RequeueAfter)
+	}
+	if statusUpdates != 1 {
+		t.Fatalf("expected 1 status update on initial reconcile, got %d", statusUpdates)
+	}
+
+	// Second reconcile with unchanged StatsVersion must short-circuit without
+	// calling Status().Update.
+	res, err = rec.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter != 10*time.Second {
+		t.Fatalf("expected RequeueAfter=10s on steady-state skip, got %v", res.RequeueAfter)
+	}
+	if statusUpdates != 1 {
+		t.Fatalf("expected steady-state reconcile to skip status update (got %d updates)", statusUpdates)
+	}
+
+	// Mutating node quarantine state bumps StatsVersion and triggers status refresh.
+	tainted := node.DeepCopy()
+	EnsureTaint(tainted, DefaultUnhealthyTaintKey, TaintValueTrue)
+	store.UpdateNode(tainted)
+
+	if _, err := rec.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if statusUpdates != 2 {
+		t.Fatalf("expected status update after StatsVersion bump, got %d", statusUpdates)
+	}
+	var got nhv1alpha1.NodeHealthPolicy
+	if err := c.Get(ctx, types.NamespacedName{Name: pol.Name}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.PoolNodes != 1 || got.Status.QuarantinedNodes != 1 {
+		t.Fatalf("expected PoolNodes=1 QuarantinedNodes=1, got (%d, %d)", got.Status.PoolNodes, got.Status.QuarantinedNodes)
+	}
+
+	// Deleting the policy clears lastVersion entry.
+	if err := c.Delete(ctx, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := rec.lastVersion.Load(pol.Name); exists {
+		t.Fatal("expected lastVersion entry removed after policy deletion")
 	}
 }

@@ -132,6 +132,7 @@ type DiagnosticProfile struct {
 
 	// TimeoutSeconds is the activeDeadlineSeconds for the diagnostic Job.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=86400
 	// +optional
 	TimeoutSeconds int64 `json:"timeoutSeconds,omitempty"`
 

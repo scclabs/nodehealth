@@ -259,26 +259,6 @@ func BenchmarkNodeReport_ListForNode(b *testing.B) {
 
 func BenchmarkMetricsCollector(b *testing.B) {
 	for _, n := range []int{100, 10000} {
-		b.Run(fmt.Sprintf("%d_nodes_and_reports_scan", n), func(b *testing.B) {
-			s := benchScheme(b)
-			now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
-			objs := append(makeHeavyNodes(n), makeBenchReports(n, now)...)
-			c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
-			reg := prometheus.NewRegistry()
-			reg.MustRegister(&metrics.Collector{
-				Reader:            c,
-				UnhealthyTaintKey: DefaultUnhealthyTaintKey,
-				SuspectedTaintKey: DefaultSuspectedTaintKey,
-			})
-
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				if _, err := reg.Gather(); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
 		b.Run(fmt.Sprintf("%d_nodes_and_reports_tracker_o1", n), func(b *testing.B) {
 			now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 			nodes := makeHeavyNodes(n)
@@ -422,6 +402,27 @@ func BenchmarkNodeHeartbeatPredicate100k(b *testing.B) {
 		if pred.Update(upd) {
 			b.Fatal("expected heartbeat filtered out")
 		}
+	}
+}
+
+func BenchmarkPolicyStoreHeartbeat100k(b *testing.B) {
+	const (
+		numPolicies = 50
+		numNodes    = 100000
+	)
+	store := makeBenchPolicies(b, numPolicies)
+	nodes := makeLightPoolNodes(numNodes, numPolicies)
+	handler := store.NodeEventHandler()
+
+	oldNode := nodes[numNodes/2]
+	handler.OnAdd(oldNode, false)
+	newNode := oldNode.DeepCopy()
+	newNode.Status.Conditions[0].LastHeartbeatTime = metav1.Now()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		handler.OnUpdate(oldNode, newNode)
 	}
 }
 
