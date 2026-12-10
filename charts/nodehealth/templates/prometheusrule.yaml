@@ -1,0 +1,57 @@
+{{- if and .Values.metrics.enabled .Values.metrics.prometheusRule .Values.metrics.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ .Release.Name }}-nodehealth
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: nodehealth
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- with .Values.metrics.prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: nodehealth.rules
+      rules:
+        - alert: NodeHealthBudgetBlocked
+          expr: increase(nodehealth_budget_blocks_total[15m]) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: NodeHealth quarantine budget circuit breaker triggered
+            description: NodeHealth blocked one or more node quarantine attempts in the last 15 minutes because the blast-radius budget limit was reached.
+        - alert: NodeHealthQuarantineBudgetNearLimit
+          expr: nodehealth_budget_limit > 0 and (sum(nodehealth_quarantined_nodes) / nodehealth_budget_limit) >= 0.8
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: NodeHealth quarantined nodes approaching budget limit
+            description: Quarantined node count has reached at least 80% of the configured blast-radius quarantine budget limit.
+        - alert: NodeHealthHighDiagnosticFailureRate
+          expr: increase(nodehealth_diagnostics_total{verdict="confirmed_unhealthy"}[30m]) >= 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: High rate of confirmed unhealthy nodes from diagnostics
+            description: Three or more nodes failed active diagnostics and were confirmed unhealthy within the last 30 minutes.
+        - alert: NodeHealthNodeFlapping
+          expr: increase(nodehealth_node_flapping_total[1h]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: NodeHealth detected flapping node diagnostics
+            description: One or more nodes exceeded the diagnostic frequency limit within the flapping window and require operator inspection.
+        - alert: NodeHealthWebhookDrops
+          expr: increase(nodehealth_webhook_dropped_total[15m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: NodeHealth webhook notification events dropped
+            description: One or more webhook notification events were dropped due to queue saturation in the last 15 minutes.
+{{- end }}

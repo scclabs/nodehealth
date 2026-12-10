@@ -1,0 +1,245 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// BudgetSpec configures the quarantine blast-radius circuit breaker for a node pool.
+type BudgetSpec struct {
+	// MaxUnhealthyPercent is the maximum percentage of pool nodes that may be
+	// quarantined simultaneously.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	MaxUnhealthyPercent *int32 `json:"maxUnhealthyPercent,omitempty"`
+
+	// MinAllowed is the floor on the number of nodes that may be quarantined in
+	// the pool regardless of pool size.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MinAllowed *int32 `json:"minAllowed,omitempty"`
+}
+
+// AggregationSpec configures multi-task aggregation for Suspected NodeReports.
+type AggregationSpec struct {
+	// MinDistinctTasks is the minimum number of distinct tasks that must report a
+	// node within Window before it is quarantined as suspected.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MinDistinctTasks *int32 `json:"minDistinctTasks,omitempty"`
+
+	// Window is the rolling aggregation time window for Suspected reports.
+	// +optional
+	Window *metav1.Duration `json:"window,omitempty"`
+}
+
+// CooldownSpec configures diagnostic cooldown and flapping protection for a pool.
+type CooldownSpec struct {
+	// DiagnosticCooldown is the minimum duration after a Cleared verdict before
+	// another automatic diagnostic Job may be scheduled on the same node.
+	// +optional
+	DiagnosticCooldown *metav1.Duration `json:"diagnosticCooldown,omitempty"`
+
+	// FlappingWindow is the rolling window used to count recent diagnostic runs
+	// for flapping detection.
+	// +optional
+	FlappingWindow *metav1.Duration `json:"flappingWindow,omitempty"`
+
+	// MaxDiagnosticsPerWindow is the maximum number of automatic diagnostics
+	// allowed on a node within FlappingWindow before flapping protection triggers.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxDiagnosticsPerWindow *int32 `json:"maxDiagnosticsPerWindow,omitempty"`
+}
+
+// DiagnosticProfile defines one diagnostic benchmark configuration and the fault
+// reasons it handles.
+type DiagnosticProfile struct {
+	// Name uniquely identifies this diagnostic profile within the policy.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+
+	// MatchReasons lists NodeReport spec.reason values routed to this profile.
+	// +optional
+	MatchReasons []string `json:"matchReasons,omitempty"`
+
+	// Image is the container image used to run the diagnostic benchmark Job.
+	// +kubebuilder:validation:MinLength=1
+	Image string `json:"image"`
+
+	// Command overrides the container entrypoint/command for the diagnostic Job.
+	// +optional
+	Command []string `json:"command,omitempty"`
+
+	// GPUCount is the number of nvidia.com/gpu devices requested by the Job.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	GPUCount int32 `json:"gpuCount,omitempty"`
+
+	// ShmSize configures an in-memory /dev/shm volume size limit (e.g. "4Gi").
+	// +optional
+	ShmSize string `json:"shmSize,omitempty"`
+
+	// ExtraResources specifies additional extended resources (e.g. RDMA devices)
+	// requested by the diagnostic container.
+	// +optional
+	ExtraResources map[string]string `json:"extraResources,omitempty"`
+
+	// AllowIPCLock adds the IPC_LOCK capability to the diagnostic container when
+	// required for RDMA/InfiniBand benchmarks.
+	// +optional
+	AllowIPCLock bool `json:"allowIPCLock,omitempty"`
+
+	// HostNetwork enables host networking on the diagnostic Pod when required for
+	// RDMA/InfiniBand benchmarks.
+	// +optional
+	HostNetwork bool `json:"hostNetwork,omitempty"`
+
+	// ImagePullSecrets lists Secret names used to pull private diagnostic images.
+	// +optional
+	ImagePullSecrets []string `json:"imagePullSecrets,omitempty"`
+
+	// TimeoutSeconds is the activeDeadlineSeconds for the diagnostic Job.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	TimeoutSeconds int64 `json:"timeoutSeconds,omitempty"`
+
+	// MinMetricValue is the decimal threshold value (serialized as a string) used
+	// to evaluate the diagnostic metric.
+	// +optional
+	MinMetricValue string `json:"minMetricValue,omitempty"`
+
+	// MetricOperator controls how the parsed metric is compared against
+	// MinMetricValue ("gte" for throughput/bandwidth, "lte" for latency/errors).
+	// +kubebuilder:validation:Enum=gte;lte
+	// +optional
+	MetricOperator string `json:"metricOperator,omitempty"`
+}
+
+// DiagnosticsSpec configures the diagnostic benchmark profiles for a node pool.
+type DiagnosticsSpec struct {
+	// DefaultProfile is the name of the fallback profile used when no profile's
+	// MatchReasons matches the NodeReport reason.
+	// +optional
+	DefaultProfile string `json:"defaultProfile,omitempty"`
+
+	// Profiles lists the available diagnostic benchmark profiles for this pool.
+	// +optional
+	Profiles []DiagnosticProfile `json:"profiles,omitempty"`
+}
+
+// NodeHealthPolicySpec defines health isolation, budget, cooldown, and diagnostic
+// settings for a selected pool of nodes.
+type NodeHealthPolicySpec struct {
+	// Priority determines which policy owns a node when multiple policies match.
+	// Higher values take precedence; ties are broken lexicographically by name.
+	// +kubebuilder:default=0
+	// +optional
+	Priority int32 `json:"priority,omitempty"`
+
+	// NodeSelector selects the Kubernetes Nodes governed by this policy.
+	// +optional
+	NodeSelector *metav1.LabelSelector `json:"nodeSelector,omitempty"`
+
+	// UnhealthyConditions lists NodeCondition rules (e.g. "GPUXidError=True")
+	// that trigger L1 deterministic quarantine.
+	// +optional
+	UnhealthyConditions []string `json:"unhealthyConditions,omitempty"`
+
+	// ConditionHoldDuration is the minimum time an unhealthy NodeCondition must
+	// persist before L1 quarantine is applied.
+	// +optional
+	ConditionHoldDuration *metav1.Duration `json:"conditionHoldDuration,omitempty"`
+
+	// AutoClearHealthy controls whether the controller automatically removes the
+	// unhealthy taint when all unhealthy NodeConditions recover.
+	// +optional
+	AutoClearHealthy *bool `json:"autoClearHealthy,omitempty"`
+
+	// Budget configures the quarantine blast-radius circuit breaker for this pool.
+	// +optional
+	Budget *BudgetSpec `json:"budget,omitempty"`
+
+	// Aggregation configures multi-task aggregation for Suspected reports.
+	// +optional
+	Aggregation *AggregationSpec `json:"aggregation,omitempty"`
+
+	// Cooldown configures diagnostic cooldown and flapping protection.
+	// +optional
+	Cooldown *CooldownSpec `json:"cooldown,omitempty"`
+
+	// Diagnostics configures active diagnostic benchmark profiles for this pool.
+	// +optional
+	Diagnostics *DiagnosticsSpec `json:"diagnostics,omitempty"`
+}
+
+// NodeHealthPolicyStatus reports the live pool size and quarantine budget usage.
+type NodeHealthPolicyStatus struct {
+	// PoolNodes is the number of nodes currently governed by this policy.
+	PoolNodes int32 `json:"poolNodes,omitempty"`
+
+	// QuarantinedNodes is the number of pool nodes currently quarantined.
+	QuarantinedNodes int32 `json:"quarantinedNodes,omitempty"`
+
+	// BudgetLimit is the current maximum number of pool nodes allowed to be
+	// quarantined simultaneously.
+	BudgetLimit int32 `json:"budgetLimit,omitempty"`
+
+	// ObservedGeneration is the last spec generation reconciled.
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Conditions are standard Kubernetes conditions.
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Cluster,shortName=nhp
+// +kubebuilder:printcolumn:name="Priority",type=integer,JSONPath=`.spec.priority`
+// +kubebuilder:printcolumn:name="PoolNodes",type=integer,JSONPath=`.status.poolNodes`
+// +kubebuilder:printcolumn:name="Quarantined",type=integer,JSONPath=`.status.quarantinedNodes`
+// +kubebuilder:printcolumn:name="BudgetLimit",type=integer,JSONPath=`.status.budgetLimit`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+
+// NodeHealthPolicy defines per-pool node health isolation and diagnostic rules.
+type NodeHealthPolicy struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   NodeHealthPolicySpec   `json:"spec,omitempty"`
+	Status NodeHealthPolicyStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// NodeHealthPolicyList contains a list of NodeHealthPolicy.
+type NodeHealthPolicyList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []NodeHealthPolicy `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(func(scheme *runtime.Scheme) error {
+		scheme.AddKnownTypes(SchemeGroupVersion, &NodeHealthPolicy{}, &NodeHealthPolicyList{})
+		return nil
+	})
+}

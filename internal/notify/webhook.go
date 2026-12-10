@@ -1,0 +1,544 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package notify provides asynchronous external notifications for nodehealth events.
+package notify
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/go-logr/logr"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+)
+
+const (
+	// DefaultPayloadVersion is the schema version included in webhook payloads.
+	DefaultPayloadVersion = "v1alpha1"
+
+	// DefaultTimeout is the default HTTP request timeout for webhook delivery.
+	DefaultTimeout = 5 * time.Second
+
+	// DefaultQueueSize is the default bounded channel capacity for asynchronous delivery.
+	DefaultQueueSize = 256
+
+	// DefaultMaxAttempts is the default maximum number of delivery attempts per event.
+	DefaultMaxAttempts = 3
+
+	// DefaultInitialBackoff is the default base delay for exponential backoff retries.
+	DefaultInitialBackoff = 200 * time.Millisecond
+
+	// DefaultCircuitFailureThreshold is the default consecutive failure count that opens the circuit breaker.
+	DefaultCircuitFailureThreshold = 5
+
+	// DefaultCircuitCooldown is the default cooldown period before the circuit breaker allows a half-open probe.
+	DefaultCircuitCooldown = 30 * time.Second
+
+	// SignatureHeader is the HTTP header carrying the HMAC-SHA256 payload signature.
+	SignatureHeader = "X-NodeHealth-Signature"
+
+	// EventHeader is the HTTP header carrying the event name.
+	EventHeader = "X-NodeHealth-Event"
+
+	// SignaturePrefix is prepended to the hex-encoded HMAC-SHA256 digest.
+	SignaturePrefix = "sha256="
+
+	// Standard webhook event names.
+	EventNodeQuarantined           = "NodeQuarantined"
+	EventQuarantineBlockedByBudget = "QuarantineBlockedByBudget"
+	EventDiagnosticFailed          = "DiagnosticFailed"
+	EventNodeDrained               = "NodeDrained"
+
+	// Delivery result labels passed to OnSent.
+	ResultSucceeded   = "succeeded"
+	ResultFailed      = "failed"
+	ResultCircuitOpen = "circuit_open"
+
+	maxResponseDrainBytes = 4096
+)
+
+// DefaultEvents returns a copy of the default subscribed webhook event names.
+func DefaultEvents() []string {
+	return []string{
+		EventNodeQuarantined,
+		EventQuarantineBlockedByBudget,
+		EventDiagnosticFailed,
+		EventNodeDrained,
+	}
+}
+
+// EventPayload is the standardized JSON payload delivered to external webhook endpoints.
+type EventPayload struct {
+	Version   string                       `json:"version"`
+	Event     string                       `json:"event"`
+	Timestamp time.Time                    `json:"timestamp"`
+	Cluster   string                       `json:"cluster,omitempty"`
+	Node      string                       `json:"node"`
+	Layer     string                       `json:"layer,omitempty"`
+	Reason    string                       `json:"reason,omitempty"`
+	Report    string                       `json:"report,omitempty"`
+	Metric    *nhv1alpha1.DiagnosticMetric `json:"metric,omitempty"`
+	Message   string                       `json:"message,omitempty"`
+}
+
+// Notifier dispatches nodehealth lifecycle events without blocking the caller.
+type Notifier interface {
+	Notify(payload EventPayload)
+}
+
+// NoopNotifier discards all events.
+type NoopNotifier struct{}
+
+// Notify implements Notifier by ignoring the event.
+func (NoopNotifier) Notify(EventPayload) {}
+
+// WebhookConfig configures a WebhookNotifier.
+type WebhookConfig struct {
+	// URL is the target webhook endpoint. Must use https:// unless AllowHTTP is true.
+	URL string
+
+	// AllowHTTP permits plain http:// webhook URLs (for in-cluster or local testing).
+	AllowHTTP bool
+
+	// SecretFile is an optional path to a file containing the HMAC-SHA256 signing secret.
+	SecretFile string
+
+	// Events filters which payload.Event values are delivered. Empty defaults to DefaultEvents().
+	Events []string
+
+	// Timeout is the per-attempt HTTP timeout. Defaults to 5s.
+	Timeout time.Duration
+
+	// ClusterName populates EventPayload.Cluster when not already set on the payload.
+	ClusterName string
+
+	// QueueSize is the bounded async buffer capacity. Defaults to 256.
+	QueueSize int
+
+	// OnSent is an optional callback invoked after each delivery attempt sequence completes or is short-circuited.
+	OnSent func(event, result string)
+
+	// OnDropped is an optional callback invoked when an event is dropped because the queue is full.
+	OnDropped func(event string)
+
+	// MaxAttempts is the maximum number of delivery attempts per event. Defaults to 3.
+	MaxAttempts int
+
+	// InitialBackoff is the delay after the first failed attempt; subsequent retries double it. Defaults to 200ms.
+	InitialBackoff time.Duration
+
+	// CircuitFailureThreshold is the consecutive failure count that trips the circuit breaker. Defaults to 5.
+	CircuitFailureThreshold int
+
+	// CircuitCooldown is how long the circuit breaker stays open before probing. Defaults to 30s.
+	CircuitCooldown time.Duration
+
+	// HTTPClient optionally supplies a base HTTP client (e.g. for custom TLS roots in tests).
+	// Redirect following is always disabled regardless of the supplied client configuration.
+	HTTPClient *http.Client
+
+	// Now optionally overrides time.Now for deterministic testing.
+	Now func() time.Time
+
+	// Logger optionally overrides the default controller-runtime logger.
+	Logger logr.Logger
+}
+
+// WebhookNotifier delivers nodehealth events to an HTTP(S) webhook asynchronously
+// via a bounded queue, exponential backoff retries, and a consecutive-failure circuit breaker.
+type WebhookNotifier struct {
+	endpoint                string
+	secret                  []byte
+	events                  map[string]struct{}
+	clusterName             string
+	client                  *http.Client
+	queue                   chan EventPayload
+	onSent                  func(event, result string)
+	onDropped               func(event string)
+	maxAttempts             int
+	initialBackoff          time.Duration
+	circuitFailureThreshold int
+	circuitCooldown         time.Duration
+	now                     func() time.Time
+	logger                  logr.Logger
+
+	// Circuit breaker state, accessed exclusively by the Start worker goroutine.
+	consecutiveFailures int
+	circuitOpenUntil    time.Time
+}
+
+var (
+	_ Notifier         = (*WebhookNotifier)(nil)
+	_ manager.Runnable = (*WebhookNotifier)(nil)
+)
+
+// NewWebhookNotifier validates cfg and constructs a WebhookNotifier ready to be started.
+func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
+	if err := validateWebhookURL(cfg.URL, cfg.AllowHTTP); err != nil {
+		return nil, err
+	}
+
+	var secret []byte
+	if cfg.SecretFile != "" {
+		raw, err := os.ReadFile(cfg.SecretFile)
+		if err != nil {
+			return nil, fmt.Errorf("read webhook secret file: %w", err)
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			return nil, fmt.Errorf("webhook secret file %q is empty", cfg.SecretFile)
+		}
+		secret = trimmed
+	}
+
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+
+	queueSize := cfg.QueueSize
+	if queueSize <= 0 {
+		queueSize = DefaultQueueSize
+	}
+
+	maxAttempts := cfg.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = DefaultMaxAttempts
+	}
+
+	initialBackoff := cfg.InitialBackoff
+	if initialBackoff <= 0 {
+		initialBackoff = DefaultInitialBackoff
+	}
+
+	failureThreshold := cfg.CircuitFailureThreshold
+	if failureThreshold <= 0 {
+		failureThreshold = DefaultCircuitFailureThreshold
+	}
+
+	cooldown := cfg.CircuitCooldown
+	if cooldown <= 0 {
+		cooldown = DefaultCircuitCooldown
+	}
+
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	logger := cfg.Logger
+	if logger.GetSink() == nil {
+		logger = log.Log.WithName("webhook-notifier")
+	}
+
+	httpClient := buildHTTPClient(cfg.HTTPClient, timeout)
+
+	return &WebhookNotifier{
+		endpoint:                cfg.URL,
+		secret:                  secret,
+		events:                  buildEventSet(cfg.Events),
+		clusterName:             cfg.ClusterName,
+		client:                  httpClient,
+		queue:                   make(chan EventPayload, queueSize),
+		onSent:                  cfg.OnSent,
+		onDropped:               cfg.OnDropped,
+		maxAttempts:             maxAttempts,
+		initialBackoff:          initialBackoff,
+		circuitFailureThreshold: failureThreshold,
+		circuitCooldown:         cooldown,
+		now:                     nowFn,
+		logger:                  logger,
+	}, nil
+}
+
+// Notify enqueues a webhook event without blocking. Events that do not match the
+// configured event filter are silently ignored; events arriving when the queue is
+// full are dropped and reported via OnDropped.
+func (w *WebhookNotifier) Notify(payload EventPayload) {
+	if _, ok := w.events[payload.Event]; !ok {
+		return
+	}
+
+	if payload.Version == "" {
+		payload.Version = DefaultPayloadVersion
+	}
+	if payload.Timestamp.IsZero() {
+		payload.Timestamp = w.now().UTC()
+	}
+	if payload.Cluster == "" && w.clusterName != "" {
+		payload.Cluster = w.clusterName
+	}
+	if payload.Metric != nil {
+		metricCopy := *payload.Metric
+		payload.Metric = &metricCopy
+	}
+
+	select {
+	case w.queue <- payload:
+	default:
+		w.logger.Info("Dropped webhook event because queue is full",
+			"event", payload.Event,
+			"node", payload.Node,
+			"queueSize", cap(w.queue),
+		)
+		if w.onDropped != nil {
+			w.onDropped(payload.Event)
+		}
+	}
+}
+
+// Start runs the background delivery worker until ctx is canceled.
+// It implements controller-runtime's manager.Runnable interface.
+func (w *WebhookNotifier) Start(ctx context.Context) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case payload := <-w.queue:
+			w.handlePayload(ctx, payload)
+		}
+	}
+}
+
+// ComputeSignature computes the X-NodeHealth-Signature header value for body using secret.
+func ComputeSignature(body, secret []byte) string {
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write(body)
+	return SignaturePrefix + hex.EncodeToString(mac.Sum(nil))
+}
+
+func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayload) {
+	now := w.now()
+	halfOpen := false
+
+	if !w.circuitOpenUntil.IsZero() {
+		if now.Before(w.circuitOpenUntil) {
+			w.logger.Info("Skipped webhook delivery because circuit breaker is open",
+				"event", payload.Event,
+				"node", payload.Node,
+				"retryAfter", w.circuitOpenUntil.Sub(now),
+			)
+			w.recordSent(payload.Event, ResultCircuitOpen)
+			return
+		}
+		halfOpen = true
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		w.logger.Error(err, "Failed to marshal webhook event payload",
+			"event", payload.Event,
+			"node", payload.Node,
+		)
+		w.recordSent(payload.Event, ResultFailed)
+		return
+	}
+
+	attempts := w.maxAttempts
+	if halfOpen {
+		attempts = 1
+	}
+
+	err = w.deliverWithRetry(ctx, payload.Event, body, attempts)
+	if err == nil {
+		if halfOpen {
+			w.logger.Info("Closed webhook circuit breaker after successful delivery",
+				"event", payload.Event,
+				"node", payload.Node,
+			)
+		}
+		w.consecutiveFailures = 0
+		w.circuitOpenUntil = time.Time{}
+		w.recordSent(payload.Event, ResultSucceeded)
+		return
+	}
+
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
+		return
+	}
+
+	w.consecutiveFailures++
+	if halfOpen {
+		w.circuitOpenUntil = w.now().Add(w.circuitCooldown)
+		w.logger.Error(err, "Reopened webhook circuit breaker after probe failure",
+			"event", payload.Event,
+			"node", payload.Node,
+			"cooldown", w.circuitCooldown,
+		)
+	} else if w.consecutiveFailures >= w.circuitFailureThreshold {
+		w.circuitOpenUntil = w.now().Add(w.circuitCooldown)
+		w.logger.Error(err, "Opened webhook circuit breaker after consecutive failures",
+			"event", payload.Event,
+			"node", payload.Node,
+			"consecutiveFailures", w.consecutiveFailures,
+			"cooldown", w.circuitCooldown,
+		)
+	} else {
+		w.logger.Error(err, "Failed to deliver webhook event",
+			"event", payload.Event,
+			"node", payload.Node,
+			"consecutiveFailures", w.consecutiveFailures,
+		)
+	}
+
+	w.recordSent(payload.Event, ResultFailed)
+}
+
+func (w *WebhookNotifier) deliverWithRetry(ctx context.Context, event string, body []byte, maxAttempts int) error {
+	var lastErr error
+	backoff := w.initialBackoff
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		retryable, err := w.sendOnce(ctx, event, body)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retryable || attempt == maxAttempts {
+			return lastErr
+		}
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+	}
+
+	return lastErr
+}
+
+func (w *WebhookNotifier) sendOnce(ctx context.Context, event string, body []byte) (retryable bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return false, fmt.Errorf("build webhook request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "nodehealth-controller/"+DefaultPayloadVersion)
+	req.Header.Set(EventHeader, event)
+	if len(w.secret) > 0 {
+		req.Header.Set(SignatureHeader, ComputeSignature(body, w.secret))
+	}
+
+	resp, err := w.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return true, fmt.Errorf("send webhook request: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrainBytes))
+		_ = resp.Body.Close()
+	}()
+
+	switch {
+	case resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices:
+		return false, nil
+	case resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest:
+		return false, fmt.Errorf("webhook redirect rejected with status %d", resp.StatusCode)
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout:
+		return true, fmt.Errorf("webhook returned retryable status %d", resp.StatusCode)
+	case resp.StatusCode >= http.StatusInternalServerError:
+		return true, fmt.Errorf("webhook returned server error status %d", resp.StatusCode)
+	default:
+		return false, fmt.Errorf("webhook returned client error status %d", resp.StatusCode)
+	}
+}
+
+func (w *WebhookNotifier) recordSent(event, result string) {
+	if w.onSent != nil {
+		w.onSent(event, result)
+	}
+}
+
+func validateWebhookURL(rawURL string, allowHTTP bool) error {
+	if strings.TrimSpace(rawURL) == "" {
+		return errors.New("webhook URL must not be empty")
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("parse webhook URL: %w", err)
+	}
+	if parsed.Host == "" {
+		return errors.New("webhook URL must include a host")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	switch scheme {
+	case "https":
+		return nil
+	case "http":
+		if allowHTTP {
+			return nil
+		}
+		return errors.New("webhook URL must use https:// unless AllowHTTP is enabled")
+	default:
+		return fmt.Errorf("unsupported webhook URL scheme %q", parsed.Scheme)
+	}
+}
+
+func buildHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
+	client := &http.Client{
+		Timeout: timeout,
+	}
+	if base != nil {
+		copied := *base
+		copied.Timeout = timeout
+		client = &copied
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return client
+}
+
+func buildEventSet(events []string) map[string]struct{} {
+	source := events
+	if len(source) == 0 {
+		source = DefaultEvents()
+	}
+	set := make(map[string]struct{}, len(source))
+	for _, ev := range source {
+		trimmed := strings.TrimSpace(ev)
+		if trimmed != "" {
+			set[trimmed] = struct{}{}
+		}
+	}
+	if len(set) == 0 {
+		for _, ev := range DefaultEvents() {
+			set[ev] = struct{}{}
+		}
+	}
+	return set
+}

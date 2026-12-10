@@ -60,6 +60,15 @@ spec:
             description: NodeReportSpec describes a suspected or confirmed node fault
               report.
             properties:
+              action:
+                default: Report
+                description: |-
+                  Action controls whether the report files a new fault (Report) or requests
+                  post-repair diagnostic verification of an already-quarantined node (Verify).
+                enum:
+                - Report
+                - Verify
+                type: string
               evidence:
                 description: Evidence carries optional diagnostic details (error line,
                   Xid, etc.).
@@ -202,6 +211,24 @@ spec:
                 - name
                 - value
                 type: object
+              metrics:
+                description: Metrics holds all benchmark metrics parsed from the diagnostic
+                  Job.
+                items:
+                  description: DiagnosticMetric holds one parsed metric produced by
+                    a diagnostic benchmark job.
+                  properties:
+                    name:
+                      type: string
+                    unit:
+                      type: string
+                    value:
+                      type: string
+                  required:
+                  - name
+                  - value
+                  type: object
+                type: array
               observedGeneration:
                 description: ObservedGeneration is the last spec generation reconciled.
                 format: int64
