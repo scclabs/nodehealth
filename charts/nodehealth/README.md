@@ -1,0 +1,140 @@
+# NodeHealth Helm Chart
+
+本目录包含 NodeHealth 控制器的 Helm Chart，用于部署控制器 `Deployment`、`NodeReport` / `NodeHealthPolicy` CRD、最小权限 RBAC 以及可选的 `ServiceMonitor`、`PrometheusRule`、`PodDisruptionBudget` 和 `NetworkPolicy`。
+
+## 安装与升级
+
+从 GHCR OCI 仓库直接安装（默认拉取最新可用 Chart）：
+
+```bash
+helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
+  --namespace nodehealth-system --create-namespace \
+  --set controller.poolSelector="node-role.kubernetes.io/gpu=true"
+```
+
+如需从本地源码目录安装或调试：
+
+```bash
+helm upgrade --install nodehealth ./charts/nodehealth \
+  --namespace nodehealth-system --create-namespace \
+  --set controller.poolSelector="node-role.kubernetes.io/gpu=true"
+```
+
+卸载 Release（CRD 默认受 `crds.keep=true` 保护，避免误删现存 `NodeReport` / `NodeHealthPolicy` 资源）：
+
+```bash
+helm uninstall nodehealth --namespace nodehealth-system
+```
+
+若需配合 `node-problem-detector`（NPD）上报 GPU Xid / RDMA 断链等内核事件，请独立部署官方 NPD Chart 并参考 [docs/integrations/npd-rules-example.yaml](../../docs/integrations/npd-rules-example.yaml) 加载自定义规则。
+
+## 配置参数参考
+
+### 镜像、部署与基础资源
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `image.repository` | `ghcr.io/scclabs/nodehealth` | 控制器镜像仓库 |
+| `image.tag` | `""` | 镜像标签（留空时使用 Chart 的 `appVersion`） |
+| `image.pullPolicy` | `IfNotPresent` | 镜像拉取策略 |
+| `replicaCount` | `1` | 控制器副本数 |
+| `leaderElection` | `true` | 是否启用选主（多副本高可用必需） |
+| `leaderElectionID` | `"nodehealth.scclabs.dev"` | 选主 `Lease` 锁名称 |
+| `serviceAccount.create` | `true` | 是否创建 `ServiceAccount` |
+| `serviceAccount.name` | `nodehealth` | `ServiceAccount` 名称 |
+| `rbac.create` | `true` | 是否创建最小权限 RBAC 资源 |
+| `crds.install` | `true` | 是否随 Chart 安装 CRD |
+| `crds.keep` | `true` | 卸载 Chart 时保留 CRD（`helm.sh/resource-policy: keep`） |
+| `resources` | `requests: 50m/64Mi`, `limits: 300m/192Mi` | 控制器容器资源请求与上限 |
+| `nodeSelector` | `{}` | 控制器节点选择器 |
+| `tolerations` | 容忍 `node-role.kubernetes.io/control-plane:NoSchedule` | 控制器容忍度 |
+
+### 监控指标、高可用与网络隔离
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `metrics.enabled` | `true` | 是否暴露 Prometheus 指标端口 |
+| `metrics.secure` | `true` | 是否启用 HTTPS 与 `TokenReview`/`SubjectAccessReview` 鉴权 |
+| `metrics.port` | `8443` | 指标监听端口 |
+| `metrics.serviceMonitor.enabled` | `false` | 是否创建 Prometheus Operator `ServiceMonitor` |
+| `metrics.serviceMonitor.interval` | `"30s"` | 抓取间隔 |
+| `metrics.serviceMonitor.scrapeTimeout` | `"10s"` | 抓取超时 |
+| `metrics.serviceMonitor.additionalLabels` | `{}` | 附加到 `ServiceMonitor` 的标签 |
+| `metrics.serviceMonitor.tlsConfig` | `{}` | 生产环境自定义 TLS 校验（建议设置 `caFile` 与 `serverName`） |
+| `metrics.prometheusRule.enabled` | `false` | 是否创建内置告警规则 `PrometheusRule` |
+| `metrics.prometheusRule.additionalLabels` | `{}` | 附加到 `PrometheusRule` 的标签 |
+| `podDisruptionBudget.enabled` | `false` | 是否创建 `PodDisruptionBudget` |
+| `podDisruptionBudget.minAvailable` | `1` | 最小可用副本数（也可在自定义 values 中改设 `maxUnavailable`） |
+| `networkPolicy.enabled` | `false` | 是否创建 `NetworkPolicy` 收敛入站/出站流量 |
+| `networkPolicy.apiServerPorts` | `[443, 6443]` | 允许控制器访问 Kubernetes API Server 的出站 TCP 端口 |
+| `networkPolicy.webhookPorts` | `[443]` | 允许控制器访问 Webhook 的出站 TCP 端口 |
+| `networkPolicy.webhookCIDRs` | `[]` | 允许访问的外部 Webhook CIDR 列表（为空时按端口放行集群内 Webhook） |
+
+### 控制器核心与 L1 / L2 策略
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `controller.unhealthyConditions` | `"GPUXidError=True,RDMALinkDown=True,GPUHealthy=False"` | 触发 L1 确定性隔离的 `NodeCondition` 规则 |
+| `controller.unhealthyTaintKey` | `"scclabs.dev/node-unhealthy"` | 确诊故障节点污点键（`NoSchedule`） |
+| `controller.suspectedTaintKey` | `"scclabs.dev/node-suspected"` | 疑似故障节点临时污点键（`NoSchedule`） |
+| `controller.poolSelector` | `""` | 默认节点池标签选择器（如 `node-role.kubernetes.io/gpu=true`） |
+| `controller.maxUnhealthyPercent` | `5` | 池内同时隔离节点比例上限（`0`-`100`） |
+| `controller.maxUnhealthyMin` | `1` | 小节点池隔离保底台数 |
+| `controller.autoClearHealthy` | `false` | L1 故障条件全部恢复后是否自动移除永久污点 |
+| `controller.allowControlPlane` | `false` | 是否允许隔离控制面节点（默认禁用） |
+| `controller.dryRun` | `false` | 演练模式：仅评估与记录，不修改节点污点或创建诊断 `Job` |
+| `controller.reportTTL` | `"72h"` | 终态 `NodeReport` 自动 GC TTL（`"0"` 关闭） |
+| `controller.conditionHoldDuration` | `"0s"` | L1 条件持续异常多久后才触发隔离 |
+| `controller.diagnosticCooldown` | `"0s"` | 诊断通过后再次自动诊断的冷却时间 |
+| `controller.flappingWindow` | `"24h"` | 诊断震荡统计时间窗 |
+| `controller.maxDiagnosticsPerWindow` | `0` | 震荡时间窗内单节点最大自动诊断次数（`0` 关闭） |
+| `controller.minDistinctTasks` | `2` | L2 聚合所需不同 `taskRef` 最小数量 |
+| `controller.aggregationWindow` | `"30m"` | L2 聚合滑动时间窗 |
+| `controller.clusterName` | `""` | Webhook 载荷中的集群标识 |
+| `controller.maxConcurrentReconciles` | `4` | 每个控制器的最大并发协调数 |
+| `controller.kubeAPIQPS` | `50` | 访问 API Server 的客户端 QPS 上限 |
+| `controller.kubeAPIBurst` | `100` | 访问 API Server 的客户端 Burst 上限 |
+
+### L3 主动诊断 Job 配置
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `controller.diagnosticImage` | `""` | 默认诊断压测镜像 |
+| `controller.diagnosticCommand` | `""` | 诊断命令（为空时默认 `all_reduce_perf -b 8M -e 256M -f 2 -g 1`） |
+| `controller.diagnosticGPUCount` | `0` | 诊断 `Job` 请求的加速器数量（`0` 表示不申请加速器） |
+| `controller.diagnosticAcceleratorResource` | `"nvidia.com/gpu"` | 加速器设备插件资源名（如 `amd.com/gpu`） |
+| `controller.allowedDiagnosticImagePrefixes` | `""` | 允许的诊断镜像前缀白名单（逗号分隔） |
+| `controller.diagnosticTimeoutSeconds` | `300` | 诊断 `Job` `activeDeadlineSeconds`（上限 `86400`） |
+| `controller.diagnosticCPULimit` | `"2"` | 诊断容器默认 CPU 上限（`"0"` 或空关闭） |
+| `controller.diagnosticMemoryLimit` | `"2Gi"` | 诊断容器默认内存上限（`"0"` 或空关闭） |
+| `controller.diagnosticShmSize` | `""` | 可选 `/dev/shm` 内存盘大小（如 `"4Gi"`） |
+| `controller.diagnosticExtraResources` | `""` | 附加扩展资源（逗号分隔 `k=v`，如 `rdma/rdma_shared_device_a=1`） |
+| `controller.diagnosticAllowIPCLock` | `false` | 是否为 RDMA/InfiniBand 压测授予 `IPC_LOCK` 能力 |
+| `controller.diagnosticHostNetwork` | `false` | 是否为诊断 Pod 启用 `hostNetwork` |
+| `controller.diagnosticImagePullSecrets` | `""` | 私有诊断镜像拉取凭据 Secret 名称（逗号分隔） |
+| `controller.diagnosticMetricOperator` | `"gte"` | 指标阈值比较操作符：`gte`（`>=`）或 `lte`（`<=`） |
+| `controller.extraTolerationKeys` | `"nvidia.com/gpu"` | 诊断 `Job` 额外容忍的污点键（逗号分隔） |
+| `controller.minMetricValue` | `0` | 诊断通过的指标阈值（`0` 跳过阈值校验） |
+
+### 安全驱逐（Safe Drain）与 Webhook 通知
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `controller.drain.enabled` | `false` | 是否启用安全驱逐（仅作用于 `node-unhealthy` 节点） |
+| `controller.drain.maxConcurrentDrains` | `2` | 并发驱逐节点上限 |
+| `controller.drain.timeout` | `"30m"` | 单节点驱逐超时时间（超时不强杀 Pod） |
+| `controller.drain.skipNamespaces` | `"kube-system,nodehealth-system"` | 驱逐时跳过的命名空间列表 |
+| `controller.webhook.url` | `""` | 外部告警 Webhook URL（默认要求 `https://`） |
+| `controller.webhook.allowHTTP` | `false` | 是否放行明文 `http://` Webhook |
+| `controller.webhook.allowPrivateIPs` | `false` | 是否放行私网/回环 IP（链路本地与云元数据 IP 始终阻断） |
+| `controller.webhook.secretName` | `""` | HMAC-SHA256 签名密钥 Secret 名称（只读挂载，支持热轮换） |
+| `controller.webhook.secretKey` | `"secret"` | Secret 中保存签名密钥的键名 |
+| `controller.webhook.events` | `""` | 订阅事件列表（默认 `NodeQuarantined,QuarantineBlockedByBudget,DiagnosticFailed,NodeDrained`） |
+| `controller.webhook.timeout` | `"5s"` | 单次 Webhook 请求超时 |
+
+## 相关文档
+
+- [CRD 接口参考](../../docs/crd-reference.md)
+- [配置与运维指南](../../docs/configuration.md)
+- [安全与隔离架构](../../docs/security.md)
+- [监控指标与可观测性](../../docs/observability.md)

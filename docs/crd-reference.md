@@ -1,0 +1,200 @@
+# CRD 接口参考
+
+NodeHealth 在 API Group `nodehealth.scclabs.dev/v1alpha1` 下提供两个集群级（`scope: Cluster`）自定义资源：`NodeReport` 与 `NodeHealthPolicy`。
+
+---
+
+## `NodeReport`（简称 `nr`）
+
+`NodeReport` 用于由工作负载算子、外部检测组件或运维人员提交疑似/确诊节点故障，或对硬件维修后的节点发起复检放行。
+
+### `spec` 字段
+
+`NodeReport.spec` 创建后受 CRD CEL 规则校验不可变（`self == oldSelf`），防止跨节点篡改与事后提权。
+
+| 字段 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `nodeName` | `string` | 是 | — | 目标节点名称，必须满足 DNS-1123 子域名格式（≤253 字符） |
+| `reason` | `string` | 是 | — | 机器可读的故障分类标识（≤128 字符，如 `NCCLTimeout`、`SlowNode`） |
+| `severity` | `string` | 否 | `Suspected` | 枚举 `Suspected` / `Confirmed`：`Suspected` 需经多任务聚合与诊断压测；`Confirmed` 可配合 `skipDiagnostic: true` 直接封锁 |
+| `taskRef` | `string` | 否 | `""` | 受影响工作负载标识（≤253 字符，如 `namespace/traintask`）；空值统一折叠计为单一来源，防止匿名刷票绕过 `minDistinctTasks` 阈值 |
+| `source` | `string` | 否 | `""` | 上报来源标签（≤128 字符，如 `user`、`trainjob`、`npd`、`dcgm`） |
+| `evidence` | `string` | 否 | `""` | 可选诊断证据（≤2048 字符，如报错日志片段或 Xid 信息） |
+| `action` | `string` | 否 | `Report` | 枚举 `Report` / `Verify`：`Report` 提交故障；`Verify` 对已带 `scclabs.dev/node-unhealthy` 污点的维修节点执行复检压测 |
+| `skipDiagnostic` | `bool` | 否 | `false` | `severity: Confirmed` 时跳过主动诊断并直接施加永久污点；CRD CEL 强制禁止 `action: Verify` 与 `skipDiagnostic: true` 组合绕过压测 |
+
+### `status` 字段与生命周期
+
+| 字段 | 说明 |
+| --- | --- |
+| `phase` | 生命周期阶段：`Pending`、`BlockedByBudget`、`Diagnosing`、`Cleared`（终态）、`ConfirmedUnhealthy`（终态） |
+| `message` | 当前阶段或最终判决的可读说明 |
+| `distinctTasks` | 聚合时间窗内上报同一节点的不同 `taskRef` 计数 |
+| `diagnosticJob` | 关联的诊断 `batch/v1 Job` 引用（`namespace/name`） |
+| `metric` | 诊断 `Job` 输出的主指标（`metrics` 的最后一项），包含 `name`、`value`、`unit` |
+| `metrics` | 诊断 `Job` 按时间顺序解析出的全部指标列表 |
+| `completedAt` | 进入终态（`Cleared` / `ConfirmedUnhealthy`）的时间戳 |
+| `observedGeneration` | 控制器最近一次协调处理的 `metadata.generation` |
+| `conditions` | 标准 Kubernetes `Condition` 列表 |
+
+### 维修后复检流程（`action: Verify`）
+
+当带 `scclabs.dev/node-unhealthy` 永久污点的节点完成硬件维修后，可提交 `action: Verify` 的 `NodeReport`：
+
+1. 控制器先校验节点上的 L1 确定性异常 `NodeCondition` 已全部恢复；若仍存在异常条件，拒绝放行并维持永久污点。
+2. 通过 `NodeAffinity` 调度独占诊断 `Job` 执行复检压测（CRD CEL 禁止通过 `skipDiagnostic: true` 绕过）。
+3. 仅当诊断成功且指标满足阈值时，控制器才移除 `scclabs.dev/node-unhealthy` 永久污点及隔离溯源注解，并将报告置为 `Cleared`。
+
+### 终态 TTL 自动回收（GC）
+
+通过 `--report-ttl`（Helm：`controller.reportTTL`，默认 `72h`，设为 `0` 关闭），控制器自动删除已进入终态（`Cleared` / `ConfirmedUnhealthy`）且无 Finalizer 的过期 `NodeReport`，防止长期运行导致 etcd 与 Informer 缓存膨胀。
+
+### 使用示例
+
+上报疑似节点故障（L2 聚合 + L3 压测）：
+
+```yaml
+apiVersion: nodehealth.scclabs.dev/v1alpha1
+kind: NodeReport
+metadata:
+  name: nccl-timeout-gpu-node-01-job-a
+spec:
+  nodeName: gpu-node-01
+  severity: Suspected
+  reason: NCCLTimeout
+  source: trainjob
+  taskRef: ml-prod/llm-pretrain-a
+  evidence: "NCCL WARN Call to connect returned Connection timed out"
+```
+
+维修后发起复检放行：
+
+```yaml
+apiVersion: nodehealth.scclabs.dev/v1alpha1
+kind: NodeReport
+metadata:
+  name: verify-gpu-node-01
+spec:
+  nodeName: gpu-node-01
+  action: Verify
+  reason: PostRepairVerify
+  source: ops
+```
+
+---
+
+## `NodeHealthPolicy`（简称 `nhp`）
+
+`NodeHealthPolicy` 用于在异构 GPU/RDMA 集群中按 `nodeSelector` 与 `priority` 划分独立节点池，为每个节点池单独配置熔断预算、L1 检测条件、L2 聚合参数、防抖震荡保护与分级诊断套件。
+
+### 路由与回退规则
+
+- 当一个节点同时命中多个 `NodeHealthPolicy` 时，`spec.priority`（范围 `-10000` ~ `10000`，默认 `0`）数值更高者生效；优先级相同时按策略名称字典序决胜。
+- 未命中任何 `NodeHealthPolicy` 的节点自动回退至全局 CLI / Helm 默认配置（见 [charts/nodehealth/README.md](../charts/nodehealth/README.md)）。
+- 每个节点池的 `QuarantineBudget` 相互独立计算与熔断。
+
+### `spec` 字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `priority` | 策略优先级（`-10000` ~ `10000`，默认 `0`） |
+| `nodeSelector` | 标准 `LabelSelector`，匹配该节点池纳管的节点 |
+| `unhealthyConditions` | 覆盖 L1 确定性异常 `NodeCondition` 列表（最多 32 项，如 `GPUXidError=True`） |
+| `conditionHoldDuration` | L1 异常条件持续保持时长，避免瞬时抖动误隔离 |
+| `autoClearHealthy` | L1 条件全部恢复后是否自动清除永久污点 |
+| `budget` | 独立 `QuarantineBudget`：`maxUnhealthyPercent`（`0`-`100`）与 `minAllowed`（`>=0`） |
+| `aggregation` | L2 聚合参数：`minDistinctTasks`（`>=1`）与 `window` |
+| `cooldown` | 防震荡参数：`diagnosticCooldown`、`flappingWindow`、`maxDiagnosticsPerWindow`（`>=0`） |
+| `diagnostics` | 诊断套件配置：`defaultProfile` 与 `profiles`（最多 32 个 `DiagnosticProfile`） |
+
+### `DiagnosticProfile` 字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `name` | 诊断套件名称（必填，≤63 字符） |
+| `matchReasons` | 匹配 `NodeReport.spec.reason` 的列表（最多 32 项）；未命中时回退至 `defaultProfile` |
+| `image` | 诊断容器镜像（必填，受全局 `--allowed-diagnostic-image-prefixes` 白名单约束） |
+| `command` | 覆盖容器入口命令（最多 16 项） |
+| `args` | 无 Shell 直连执行参数（最多 32 项）；设置 `args` 或多元素 `command` 时直接执行，不经过 `/bin/sh -c` |
+| `gpuCount` | 请求的加速器设备数量（使用全局 `--diagnostic-accelerator-resource` 指定的资源名） |
+| `shmSize` | `/dev/shm` 内存盘上限（如 `4Gi`） |
+| `extraResources` | 附加扩展资源映射（最多 16 项，如 `rdma/rdma_shared_device_a: "1"`） |
+| `allowIPCLock` | 是否授予 `IPC_LOCK` 能力（RDMA/InfiniBand 压测按需开启） |
+| `hostNetwork` | 是否启用 `hostNetwork`（RDMA/InfiniBand 压测按需开启） |
+| `imagePullSecrets` | 私有镜像拉取 Secret 名称列表（最多 16 项） |
+| `timeoutSeconds` | 诊断 `Job` `activeDeadlineSeconds`（`0` ~ `86400` 秒） |
+| `minMetricValue` | 指标阈值（字符串形式的十进制数） |
+| `metricOperator` | 阈值比较方向：`gte`（`>=`，适用于带宽/吞吐）或 `lte`（`<=`，适用于延迟/错误数） |
+
+### `status` 字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `poolNodes` | 当前由该策略纳管的节点总数 |
+| `quarantinedNodes` | 当前节点池内处于隔离状态的节点数 |
+| `budgetLimit` | 当前池内允许同时隔离的最大节点数 |
+| `observedGeneration` | 最近一次协调处理的 `metadata.generation` |
+| `conditions` | 标准 Kubernetes `Condition` 列表 |
+
+### 使用示例
+
+```yaml
+apiVersion: nodehealth.scclabs.dev/v1alpha1
+kind: NodeHealthPolicy
+metadata:
+  name: gpu-h100-pool
+spec:
+  priority: 100
+  nodeSelector:
+    matchLabels:
+      node-pool: h100
+  unhealthyConditions:
+    - GPUXidError=True
+    - RDMALinkDown=True
+    - GPUHealthy=False
+  conditionHoldDuration: 30s
+  budget:
+    maxUnhealthyPercent: 5
+    minAllowed: 1
+  aggregation:
+    minDistinctTasks: 2
+    window: 30m
+  cooldown:
+    diagnosticCooldown: 1h
+    flappingWindow: 24h
+    maxDiagnosticsPerWindow: 3
+  diagnostics:
+    defaultProfile: nccl-allreduce
+    profiles:
+      - name: nccl-allreduce
+        matchReasons:
+          - NCCLTimeout
+          - SlowNode
+        image: registry.example.com/nodehealth/nccl-tests:latest
+        command:
+          - /usr/local/bin/all_reduce_perf
+        args:
+          - "-b"
+          - "8M"
+          - "-e"
+          - "256M"
+          - "-f"
+          - "2"
+          - "-g"
+          - "8"
+        gpuCount: 8
+        shmSize: 4Gi
+        extraResources:
+          rdma/rdma_shared_device_a: "1"
+        allowIPCLock: true
+        hostNetwork: true
+        timeoutSeconds: 600
+        minMetricValue: "150"
+        metricOperator: gte
+```
+
+## 相关文档
+
+- [配置与运维指南](configuration.md)
+- [安全与隔离架构](security.md)
+- [Helm Chart 部署与参数参考](../charts/nodehealth/README.md)

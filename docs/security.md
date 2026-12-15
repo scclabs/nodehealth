@@ -1,0 +1,65 @@
+# 安全与隔离架构
+
+NodeHealth 面向大规模生产 GPU/RDMA 集群设计，从权限边界、爆炸半径熔断、诊断容器沙箱、外部通信防护到网络安全全面遵循最小权限与纵深防御原则。
+
+---
+
+## 最小权限 RBAC
+
+Helm Chart 默认创建的权限严格区分集群级与命名空间级作用域：
+
+- **`ClusterRole`（集群级最小权限）**：
+  - `nodes`：`get`、`list`、`watch`、`patch`（不授予 `create` / `delete` / `update`）
+  - `events`（`""` 与 `events.k8s.io`）：`create`、`patch`
+  - `nodereports`（含 `status`、`finalizers`）：完整读写与 `delete`（用于终态 TTL 自动回收）
+  - `nodehealthpolicies`：仅只读（`get`、`list`、`watch`）及 `status` 更新
+- **按需授予的驱逐权限**：仅在显式开启 `controller.drain.enabled=true` 时，才向 `ClusterRole` 追加集群级 `pods`（`get`、`list`、`watch`）与 `pods/eviction`（`create`）权限。
+- **`Role`（严格收敛至控制器部署命名空间）**：
+  - `batch/jobs`（`create`、`delete`、`get`、`list`、`watch`）
+  - `pods`（`get`、`list`、`watch`）与 `pods/log`（`get`）
+  - `coordination.k8s.io/leases`（选主锁管理）
+
+---
+
+## 爆炸半径熔断与控制面保护
+
+- **强制 `QuarantineBudget` 熔断**：所有自动施加隔离污点的操作（L1 快路与 L2/L3 链路）均必须通过 `QuarantineBudget` 校验（默认池内上限 `5%`，小池保底 `1` 台），严禁绕过熔断器封锁节点。
+- **O(1) 计数与乐观预留防并发超额**：`PoolTracker` 通过 Informer 维护 O(1) 节点池与隔离计数，在执行 `Node` `Patch` 前写入并发互斥的乐观预留，消除 Informer 传播延迟导致的并发超额封锁；若 `Patch` 失败立即释放预留。
+- **控制面节点保护**：默认拒绝隔离带有 `node-role.kubernetes.io/control-plane` 或 `node-role.kubernetes.io/master` 标签的节点（仅当显式配置 `--allow-control-plane` / `controller.allowControlPlane=true` 时覆盖），并在启动时严格校验 `poolSelector` 语法。
+- **双污点严格分层**：`scclabs.dev/node-suspected` 仅拦截新调度、严禁触发驱逐；`scclabs.dev/node-unhealthy` 表示确诊硬件故障。
+
+---
+
+## 诊断 Job 沙箱隔离与供应链约束
+
+- **最小权限容器沙箱**：诊断 `Job` 默认设置 `automountServiceAccountToken: false`，启用 `seccompProfile: RuntimeDefault`、`allowPrivilegeEscalation: false` 与 `capabilities.drop: ["ALL"]`；仅当用户显式开启 `allowIPCLock` / `hostNetwork` 时才放行对应 RDMA 压测能力。
+- **精确节点调度**：诊断 Pod 仅通过 `NodeAffinity` 定向调度至目标节点，并只容忍隔离污点与显式配置的 `extraTolerationKeys`。
+- **镜像前缀白名单**：支持通过 `--allowed-diagnostic-image-prefixes`（`controller.allowedDiagnosticImagePrefixes`）限制全局及所有 `NodeHealthPolicy` 允许拉取的诊断镜像前缀，防止策略配置引用未授权镜像。
+- **无 Shell 直连执行**：`DiagnosticProfile.args`（或多元素 `command`）支持直接执行二进制及参数，避免经过 `/bin/sh -c` 引入命令注入面。
+- **资源与超时护栏**：默认注入 CPU/内存 `Limits`（`--diagnostic-cpu-limit` 默认 `"2"`、`--diagnostic-memory-limit` 默认 `"2Gi"`），防止异常诊断镜像 OOM 拖垮宿主机；`timeoutSeconds` 受 CRD 校验上限 `86400` 秒限制。
+- **CRD 不可变与防绕过校验**：`NodeReport.spec` 创建后受 CEL 约束不可变（`self == oldSelf`），且强制禁止 `action: Verify` 与 `skipDiagnostic: true` 组合绕过维修后复检压测。
+
+---
+
+## Webhook SSRF 防护与凭据安全
+
+- **强制 HTTPS 与禁止重定向**：默认仅接受 `https://` 目标地址（除非显式开启 `--webhook-allow-http`），并始终禁用 HTTP 3xx 重定向跟踪。
+- **拨号层 IP 校验（防 SSRF / DNS Rebinding）**：在 `net.Dialer.Control` 阶段对解析后的真实目标 IP 执行拦截，默认阻断回环、RFC1918/ULA 私网、链路本地/云元数据（如 `169.254.169.254`）、未指定及组播地址；内网部署可通过 `--webhook-allow-private-ips`（`controller.webhook.allowPrivateIPs`）按需放行私网/回环 IP，链路本地与云元数据地址始终保持阻断。
+- **签名凭据保护与日志脱敏**：HMAC-SHA256 签名密钥通过 Kubernetes Secret 以只读卷挂载（不通过环境变量或命令行参数传递），支持 Secret 更新热轮换；日志中自动剔除 Webhook URL 中的凭据信息、查询参数与片段。
+
+---
+
+## 网络隔离与安全指标采集
+
+- **`NetworkPolicy`**：开启 `networkPolicy.enabled=true` 后：
+  - **入站**：仅放行健康检查端口 `:8081` 与指标端口（`metrics.port`）。
+  - **出站**：仅放行 DNS（TCP/UDP `53`）、Kubernetes API Server 端口（`networkPolicy.apiServerPorts`，默认 `[443, 6443]`）及 Webhook 目标端口与 CIDR（`networkPolicy.webhookPorts` 默认 `[443]`，`networkPolicy.webhookCIDRs` 为空时按端口放行集群内 Webhook）。
+- **控制器容器硬化**：控制器 Pod 默认以非 root 用户运行（`runAsNonRoot: true`），启用只读根文件系统（`readOnlyRootFilesystem: true`）、`seccompProfile: RuntimeDefault`、`allowPrivilegeEscalation: false` 及 `capabilities.drop: ["ALL"]`。
+- **安全指标采集**：指标端点默认启用 HTTPS 并通过 `TokenReview` / `SubjectAccessReview` 鉴权；生产环境启用 `ServiceMonitor` 时建议配置 `metrics.serviceMonitor.tlsConfig`（`caFile` 与 `serverName`）完成完整 TLS 证书校验。
+
+## 相关文档
+
+- [CRD 接口参考](crd-reference.md)
+- [配置与运维指南](configuration.md)
+- [监控指标与可观测性](observability.md)
+- [Helm Chart 部署与参数参考](../charts/nodehealth/README.md)
