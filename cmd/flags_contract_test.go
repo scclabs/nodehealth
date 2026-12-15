@@ -253,11 +253,11 @@ func TestMetricsMatchPrometheusRules(t *testing.T) {
 	}
 }
 
-func TestReadmeMetricsMatchCode(t *testing.T) {
-	readmePath := filepath.Join("..", "README.md")
-	raw, err := os.ReadFile(readmePath)
+func TestObservabilityDocMetricsMatchCode(t *testing.T) {
+	docPath := filepath.Join("..", "docs", "observability.md")
+	raw, err := os.ReadFile(docPath)
 	if err != nil {
-		t.Fatalf("read %s: %v", readmePath, err)
+		t.Fatalf("read %s: %v", docPath, err)
 	}
 
 	registered := registeredMetricSet()
@@ -265,16 +265,58 @@ func TestReadmeMetricsMatchCode(t *testing.T) {
 	for _, name := range metricNamePattern.FindAllString(string(raw), -1) {
 		documented[name] = struct{}{}
 		if _, ok := registered[name]; !ok {
-			t.Errorf("README.md documents unregistered metric %q", name)
+			t.Errorf("docs/observability.md documents unregistered metric %q", name)
 		}
 	}
 	if len(documented) == 0 {
-		t.Fatalf("no nodehealth_* metrics found in %s", readmePath)
+		t.Fatalf("no nodehealth_* metrics found in %s", docPath)
 	}
 
 	for _, name := range metrics.RegisteredMetricNames() {
 		if _, ok := documented[name]; !ok {
-			t.Errorf("registered metric %q is missing from README.md", name)
+			t.Errorf("registered metric %q is missing from docs/observability.md", name)
+		}
+	}
+}
+
+var (
+	pinnedHelmVersionPattern = regexp.MustCompile(`--version\s+v?\d+\.\d+\.\d+`)
+	markdownLinkPattern      = regexp.MustCompile(`\[[^]]+\]\(([^)]+)\)`)
+)
+
+func TestUserDocsNoPinnedHelmVersionAndValidLinks(t *testing.T) {
+	docPaths := []string{
+		filepath.Join("..", "README.md"),
+		filepath.Join("..", "charts", "nodehealth", "README.md"),
+		filepath.Join("..", "docs", "crd-reference.md"),
+		filepath.Join("..", "docs", "configuration.md"),
+		filepath.Join("..", "docs", "security.md"),
+		filepath.Join("..", "docs", "observability.md"),
+	}
+
+	for _, docPath := range docPaths {
+		raw, err := os.ReadFile(docPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", docPath, err)
+		}
+		content := string(raw)
+		if m := pinnedHelmVersionPattern.FindString(content); m != "" {
+			t.Errorf("%s contains pinned chart version %q", docPath, m)
+		}
+		for _, match := range markdownLinkPattern.FindAllStringSubmatch(content, -1) {
+			target := strings.TrimSpace(match[1])
+			if target == "" || strings.HasPrefix(target, "http://") ||
+				strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "#") {
+				continue
+			}
+			relPath, _, _ := strings.Cut(target, "#")
+			if relPath == "" {
+				continue
+			}
+			resolved := filepath.Join(filepath.Dir(docPath), relPath)
+			if _, err := os.Stat(resolved); err != nil {
+				t.Errorf("%s has broken relative link %q (%s): %v", docPath, target, resolved, err)
+			}
 		}
 	}
 }

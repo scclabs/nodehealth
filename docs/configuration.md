@@ -1,0 +1,123 @@
+# 配置与运维指南
+
+本文档说明 NodeHealth 的日常运维机制、诊断压测配置、安全驱逐（Safe Drain）、外部告警 Webhook、NPD 集成及大规模集群性能调优。完整 Helm 参数列表见 [charts/nodehealth/README.md](../charts/nodehealth/README.md)。
+
+---
+
+## Dry-Run 演练模式
+
+在首次上线或调整 `unhealthyConditions`、`maxUnhealthyPercent`、`minMetricValue` 等规则时，可开启演练模式：
+
+- CLI：`--dry-run=true`
+- Helm：`controller.dryRun=true`
+
+开启后，控制器完整执行规则匹配、L2 聚合与 `QuarantineBudget` 校验，但**不修改 Node 污点、不创建诊断 `Job`**，仅输出 Kubernetes Event、结构化日志与带 `dry_run="true"` 标签的 Prometheus 指标，便于灰度评估规则命中率。
+
+---
+
+## 运维逃生舱与隔离溯源注解
+
+NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离逃生舱与状态溯源：
+
+| 注解键 | 作用对象 | 说明 |
+| --- | --- | --- |
+| `nodehealth.scclabs.dev/exempt: "true"` | Node | 运维逃生舱：豁免 L1/L2/L3 自动隔离与安全驱逐 |
+| `nodehealth.scclabs.dev/quarantine-reason` | Node | 隔离时自动写入的故障原因，解封时自动清理 |
+| `nodehealth.scclabs.dev/quarantine-source` | Node | 隔离时自动写入的触发层级或来源报告，解封时自动清理 |
+| `nodehealth.scclabs.dev/quarantined-at` | Node | 隔离生效的 RFC3339 时间戳，解封时自动清理 |
+| `nodehealth.scclabs.dev/last-cleared-at` | Node | 最近一次诊断通过（`Cleared`）的 RFC3339 时间戳（用于冷却期判定） |
+| `nodehealth.scclabs.dev/diag-history` | Node | 震荡时间窗内近期诊断通过时间戳列表（逗号分隔） |
+| `nodehealth.scclabs.dev/drain-state` | Node | 安全驱逐状态：`Draining` / `Drained` / `Timeout`（移除永久污点后自动清理） |
+| `nodehealth.scclabs.dev/drain-started-at` | Node | 安全驱逐开始的 RFC3339 时间戳 |
+| `nodehealth.scclabs.dev/no-drain: "true"` | Pod | 安全驱逐时跳过该 Pod |
+
+---
+
+## 防抖动与震荡保护
+
+为降低瞬时抖动误报并避免问题节点在“隔离 → 诊断通过 → 再次上报”之间反复震荡消耗算力，控制器提供三项保护参数（支持全局配置及 `NodeHealthPolicy` 按池覆盖）：
+
+- **L1 条件持续保持时长**：`--condition-hold-duration`（`controller.conditionHoldDuration`，默认 `0s`）。要求异常 `NodeCondition` 持续保持超过该时长后才施加永久污点。
+- **诊断通过后冷却期**：`--diagnostic-cooldown`（`controller.diagnosticCooldown`，默认 `0s`）。节点诊断通过（`Cleared`）后，在冷却期内不再对新的疑似报告重复拉起自动诊断。
+- **诊断频次熔断（Flapping Protection）**：`--flapping-window`（`controller.flappingWindow`，默认 `24h`）与 `--max-diagnostics-per-window`（`controller.maxDiagnosticsPerWindow`，默认 `0` 关闭）。当单节点在时间窗内自动诊断通过次数达到上限时停止自动诊断并递增 `nodehealth_node_flapping_total` 指标，等待人工介入排查。
+
+---
+
+## L3 主动诊断 Job 硬件压测配置
+
+当节点触发 L3 诊断时，控制器在 `--diagnostic-namespace`（Helm 部署下为 Release 所在命名空间）内创建独占诊断 `batch/v1 Job`，仅通过 `NodeAffinity` 调度至目标节点，排队等待在途任务自然结束并释放加速器后再执行压测。
+
+### 硬件与资源适配
+
+- **多厂商加速器适配**：通过 `--diagnostic-accelerator-resource`（`controller.diagnosticAcceleratorResource`，默认 `nvidia.com/gpu`）指定设备插件资源名（例如 `amd.com/gpu`），配合 `--diagnostic-gpu-count`（`controller.diagnosticGPUCount`）声明申请数量。
+- **默认 CPU / 内存限额**：通过 `--diagnostic-cpu-limit`（`controller.diagnosticCPULimit`，默认 `"2"`）与 `--diagnostic-memory-limit`（`controller.diagnosticMemoryLimit`，默认 `"2Gi"`）设置容器上限，防止异常诊断镜像 OOM 拖垮宿主机（设 `"0"` 或空字符串关闭）。
+- **超时护栏**：通过 `--diagnostic-timeout-seconds`（`controller.diagnosticTimeoutSeconds`，默认 `300`）或 `DiagnosticProfile.timeoutSeconds` 配置 `activeDeadlineSeconds`，上限受 CRD 校验限制为 `86400` 秒。
+- **多卡 NCCL 与 RDMA 增强**：按需开启 `/dev/shm` 内存盘（`diagnosticShmSize`）、RDMA 扩展资源（`diagnosticExtraResources`，逗号分隔 `k=v`）、`IPC_LOCK` 能力（`diagnosticAllowIPCLock`）、`hostNetwork`（`diagnosticHostNetwork`）与私有镜像拉取凭据（`diagnosticImagePullSecrets`）。
+- **无 Shell 直连执行**：在 `NodeHealthPolicy` 的 `DiagnosticProfile.args` 中直接声明参数列表（或提供多元素 `command`），控制器将直接执行命令而不包裹 `/bin/sh -c`，消除 Shell 注入面。
+
+### 指标输出格式与阈值校验
+
+诊断容器退出成功后，控制器从 Pod 日志按时间顺序提取全部指标写入 `NodeReport.status.metrics`，并将最后一项写入主指标 `NodeReport.status.metric`，支持两种日志格式：
+
+1. **JSON Marker**（单行 JSON，推荐用于自定义压测脚本与多指标输出）：
+   ```json
+   {"metric":{"name":"rdma-bw","value":182.4,"unit":"GB/s"}}
+   ```
+2. **`nccl-tests` 标准汇总行**：
+   ```text
+   # Avg bus bandwidth    : 185.62
+   ```
+
+当配置了 `--min-metric-value`（或 `DiagnosticProfile.minMetricValue`）时，控制器按 `--diagnostic-metric-operator`（`controller.diagnosticMetricOperator`，默认 `gte`）执行阈值判定：
+
+- `gte`：要求实测值 `>=` 阈值（适用于带宽、吞吐、算力）。
+- `lte`：要求实测值 `<=` 阈值（适用于延迟、丢包率、错误计数）。
+
+---
+
+## 可选安全驱逐（Safe Drain）
+
+Safe Drain 默认关闭（`--enable-drain=false` / `controller.drain.enabled=false`）。启用后：
+
+- **严格分层红线**：仅对确诊带有 `scclabs.dev/node-unhealthy` 永久污点的节点执行驱逐，**严禁驱逐**仅带 `scclabs.dev/node-suspected` 污点的节点。
+- **尊重 PDB 且不强杀**：通过 Kubernetes `policy/v1` Eviction API 排空业务 Pod，自动跳过 Mirror Pod、DaemonSet Pod、标记 `nodehealth.scclabs.dev/no-drain: "true"` 的 Pod 及 `skipNamespaces` 中的 Pod；达到超时后标记 `nodehealth.scclabs.dev/drain-state: Timeout` 而不强制删除 Pod。
+- **并发受控**：通过 `--max-concurrent-drains`（默认 `2`）、`--drain-timeout`（默认 `30m`）与 `--drain-skip-namespaces`（默认 `kube-system,nodehealth-system`）控制排空节奏。
+- **零全集群 Pod 缓存开销**：按需使用 `FieldSelector`（`spec.nodeName`）直接查询目标故障节点上的 Pod，不维护全集群 Pod Informer Cache。
+
+---
+
+## 外部告警 Webhook 通知
+
+配置 `--webhook-url`（`controller.webhook.url`）后，控制器以异步非阻塞有界队列（支持指数退避重试与连续失败熔断）向外部系统推送标准 JSON 载荷：
+
+- **默认订阅事件**：`NodeQuarantined`、`QuarantineBlockedByBudget`、`DiagnosticFailed`、`NodeDrained`（可通过 `controller.webhook.events` 自定义过滤）。
+- **请求头**：`Content-Type: application/json`、`X-NodeHealth-Event: <event>`，配置签名密钥时附加 `X-NodeHealth-Signature: sha256=<hex>`。
+- **可选字段**：`controller.clusterName` 填充载荷中的 `cluster` 字段；`controller.webhook.timeout` 控制单次请求超时（默认 `5s`）；`controller.webhook.secretName` / `secretKey` 通过只读卷挂载 HMAC-SHA256 签名密钥并自动检测文件变更实现热轮换。
+
+Webhook 的 HTTPS 强制校验与 SSRF IP 阻断机制见 [安全与隔离架构](security.md#webhook-ssrf-防护与凭据安全)。
+
+---
+
+## 外部组件集成（NPD）
+
+NodeHealth 与 `node-problem-detector`（NPD）、DCGM、告警系统及外部调度器完全解耦，不内嵌任何外部 Chart 或组件：
+
+- 独立部署官方 NPD Chart，并参考 [docs/integrations/npd-rules-example.yaml](integrations/npd-rules-example.yaml) 加载 GPU Xid / RDMA 断链等内核日志监控规则。
+- 任意可写入标准 `NodeCondition` 的检测器（如 DCGM Exporter / GPU Operator 健康检查）只需将条件名与状态写入 `--unhealthy-conditions`（或 `NodeHealthPolicy.spec.unhealthyConditions`）即可接入 L1 快路。
+
+---
+
+## 大规模缓存裁剪与性能调优
+
+控制器针对大规模集群（万级至十万级节点）内置了多层内存与锁争用优化：
+
+- **节点与 Pod 缓存裁剪**：Informer Transform 自动裁剪 Node 的 `Images`、`VolumesAttached`、`VolumesInUse`、`Addresses`、`Capacity`、`Allocatable`、`NodeInfo`、`ManagedFields`、`last-applied-configuration` 及非 `nodehealth.scclabs.dev/` 注解；Pod 缓存严格收敛至诊断命名空间内带 `nodehealth.scclabs.dev/managed-by` 标签的诊断 Pod 并裁剪容器明细。
+- **事件 Predicate 与无锁快路径**：`NodeConditionReconciler`、`NodeReportReconciler`、`NodeDrainReconciler` 与 `PolicyStore` 入口均配备心跳剪枝与回环过滤，稳态 kubelet 心跳在无锁快路径中直接丢弃。
+- **并发与 API 限流参数**：可按集群规模调整 `--max-concurrent-reconciles`（默认 `4`）、`--kube-api-qps`（默认 `50`）与 `--kube-api-burst`（默认 `100`）。
+
+## 相关文档
+
+- [CRD 接口参考](crd-reference.md)
+- [安全与隔离架构](security.md)
+- [监控指标与可观测性](observability.md)
+- [Helm Chart 部署与参数参考](../charts/nodehealth/README.md)
