@@ -342,10 +342,22 @@ func (r *NodeReportReconciler) findOrAttachDiagnosticJob(
 	}
 
 	var jobs batchv1.JobList
-	if err := r.List(ctx, &jobs, client.InNamespace(diagNS), client.MatchingLabels{
-		ManagedByLabel: ManagedByValue,
-		NodeLabel:      SafeLabelValue(nodeName),
-	}); err != nil {
+	var listOpts []client.ListOption
+	if r.UseJobIndex {
+		listOpts = []client.ListOption{
+			client.InNamespace(diagNS),
+			client.MatchingFields{JobNodeLabelIndexField: SafeLabelValue(nodeName)},
+		}
+	} else {
+		listOpts = []client.ListOption{
+			client.InNamespace(diagNS),
+			client.MatchingLabels{
+				ManagedByLabel: ManagedByValue,
+				NodeLabel:      SafeLabelValue(nodeName),
+			},
+		}
+	}
+	if err := r.List(ctx, &jobs, listOpts...); err != nil {
 		return nil, false, err
 	}
 	for i := range jobs.Items {

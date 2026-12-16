@@ -38,7 +38,8 @@ func ensureResourceMaps(resources *corev1.ResourceRequirements) {
 }
 
 func applyDiagnosticResourceLimits(resources *corev1.ResourceRequirements, prof DiagnosticProfileConfig) {
-	if _, exists := prof.ExtraResources[corev1.ResourceCPU]; !exists && prof.CPULimit != "" && prof.CPULimit != "0" {
+	if extraCPU, exists := prof.ExtraResources[corev1.ResourceCPU]; (!exists || extraCPU.Sign() <= 0) &&
+		prof.CPULimit != "" && prof.CPULimit != "0" {
 		if limitQty, err := resource.ParseQuantity(prof.CPULimit); err == nil && limitQty.Sign() > 0 {
 			ensureResourceMaps(resources)
 			resources.Limits[corev1.ResourceCPU] = limitQty
@@ -46,7 +47,8 @@ func applyDiagnosticResourceLimits(resources *corev1.ResourceRequirements, prof 
 			resources.Requests[corev1.ResourceCPU] = *resource.NewMilliQuantity(reqMilli, resource.DecimalSI)
 		}
 	}
-	if _, exists := prof.ExtraResources[corev1.ResourceMemory]; !exists && prof.MemoryLimit != "" && prof.MemoryLimit != "0" {
+	if extraMem, exists := prof.ExtraResources[corev1.ResourceMemory]; (!exists || extraMem.Sign() <= 0) &&
+		prof.MemoryLimit != "" && prof.MemoryLimit != "0" {
 		if limitQty, err := resource.ParseQuantity(prof.MemoryLimit); err == nil && limitQty.Sign() > 0 {
 			ensureResourceMaps(resources)
 			resources.Limits[corev1.ResourceMemory] = limitQty

@@ -342,6 +342,11 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                 type: object
+                x-kubernetes-validations:
+                - message: defaultProfile must reference an existing profile name
+                  rule: '!has(self.defaultProfile) || size(self.defaultProfile) ==
+                    0 || (has(self.profiles) && self.profiles.exists(p, p.name ==
+                    self.defaultProfile))'
               drain:
                 description: |-
                   Drain configures optional per-pool safe drain overrides for confirmed

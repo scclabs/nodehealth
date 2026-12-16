@@ -49,6 +49,10 @@ type NodeHealthPolicyReconciler struct {
 	// Policies stores compiled NodeHealthPolicies and per-policy PoolTrackers.
 	Policies *PolicyStore
 
+	// Shard restricts status writes in active-active multi-shard deployments to
+	// Shard.ID == 0 while still compiling and reindexing policies on every shard.
+	Shard ShardConfig
+
 	// StatusRefreshInterval controls periodic status requeuing (defaults to 30s).
 	StatusRefreshInterval time.Duration
 
@@ -56,6 +60,22 @@ type NodeHealthPolicyReconciler struct {
 	Now func() time.Time
 
 	lastVersion sync.Map // policyName (string) -> uint64 statsVersion
+}
+
+func (r *NodeHealthPolicyReconciler) shouldWriteStatus() bool {
+	return !r.Shard.Enabled() || r.Shard.ID == 0
+}
+
+func (r *NodeHealthPolicyReconciler) reindexPolicies(ctx context.Context) error {
+	if r.Policies.ReindexFromStore() {
+		return nil
+	}
+	var nodeList corev1.NodeList
+	if err := r.List(ctx, &nodeList); err != nil {
+		return err
+	}
+	r.Policies.ReindexNodes(nodeList.Items)
+	return nil
 }
 
 // Reconcile compiles a NodeHealthPolicy into PolicyStore and updates its status.
@@ -69,11 +89,9 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			if r.Policies != nil {
 				r.Policies.DeletePolicy(req.Name)
 				if r.Policies.NeedsReindex() {
-					var nodeList corev1.NodeList
-					if listErr := r.List(ctx, &nodeList); listErr != nil {
-						logger.Error(listErr, "Failed to list Nodes for policy reindex after delete", "policy", req.Name)
-					} else {
-						r.Policies.ReindexNodes(nodeList.Items)
+					if listErr := r.reindexPolicies(ctx); listErr != nil {
+						logger.Error(listErr, "Failed to reindex Nodes after NodeHealthPolicy deletion", "policy", req.Name)
+						return ctrl.Result{}, listErr
 					}
 				}
 			}
@@ -88,9 +106,12 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	needsReindex, err := r.Policies.UpsertPolicyChanged(&policy)
 	if err != nil {
-		origStatus := policy.Status.DeepCopy()
 		r.lastVersion.Delete(policy.Name)
 		logger.Error(err, "Failed to compile NodeHealthPolicy", "policy", policy.Name)
+		if !r.shouldWriteStatus() {
+			return ctrl.Result{}, nil
+		}
+		origStatus := policy.Status.DeepCopy()
 		reason := "InvalidSpec"
 		if _, ok := errors.AsType[*SecurityPolicyError](err); ok {
 			reason = "SecurityPolicyViolation"
@@ -115,6 +136,9 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	needsReindex = needsReindex || r.Policies.NeedsReindex()
 
 	if !needsReindex {
+		if !r.shouldWriteStatus() {
+			return ctrl.Result{}, nil
+		}
 		curVer := r.Policies.StatsVersion()
 		if prev, ok := r.lastVersion.Load(policy.Name); ok && prev.(uint64) == curVer && policy.Status.ObservedGeneration == policy.Generation {
 			return ctrl.Result{RequeueAfter: r.statusRefreshInterval()}, nil
@@ -122,11 +146,13 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	if needsReindex {
-		var nodeList corev1.NodeList
-		if listErr := r.List(ctx, &nodeList); listErr != nil {
+		if listErr := r.reindexPolicies(ctx); listErr != nil {
 			return ctrl.Result{}, listErr
 		}
-		r.Policies.ReindexNodes(nodeList.Items)
+	}
+
+	if !r.shouldWriteStatus() {
+		return ctrl.Result{}, nil
 	}
 
 	curVer := r.Policies.StatsVersion()
@@ -136,11 +162,15 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	policy.Status.QuarantinedNodes = int32(quarantined)
 	policy.Status.BudgetLimit = int32(budgetLimit)
 	policy.Status.ObservedGeneration = policy.Generation
+	msg := fmt.Sprintf("policy active for %d pool nodes (%d quarantined, budget limit %d)", poolNodes, quarantined, budgetLimit)
+	if r.Shard.Enabled() {
+		msg = fmt.Sprintf("shard 0/%d: %s", r.Shard.Count, msg)
+	}
 	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
 		Type:               conditionTypeReady,
 		Status:             metav1.ConditionTrue,
 		Reason:             "Reconciled",
-		Message:            fmt.Sprintf("policy active for %d pool nodes (%d quarantined, budget limit %d)", poolNodes, quarantined, budgetLimit),
+		Message:            msg,
 		ObservedGeneration: policy.Generation,
 		LastTransitionTime: metav1.NewTime(r.now()),
 	})

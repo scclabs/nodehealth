@@ -2,12 +2,15 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "title": "NodeHealth Helm Values",
   "type": "object",
+  "additionalProperties": false,
   "properties": {
+    "global": { "type": "object" },
     "replicaCount": { "type": "integer", "minimum": 1 },
     "leaderElection": { "type": "boolean" },
     "leaderElectionID": { "type": "string", "minLength": 1 },
     "image": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "repository": { "type": "string", "minLength": 1 },
         "tag": { "type": "string" },
@@ -21,14 +24,39 @@
     "priorityClassName": { "type": "string" },
     "podAnnotations": { "type": "object" },
     "podLabels": { "type": "object" },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": { "type": "boolean" },
+        "name": { "type": "string", "minLength": 1 }
+      }
+    },
+    "rbac": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": { "type": "boolean" }
+      }
+    },
+    "crds": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "install": { "type": "boolean" },
+        "keep": { "type": "boolean" }
+      }
+    },
     "metrics": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
         "secure": { "type": "boolean" },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "tls": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "secretName": { "type": "string" },
             "certName": { "type": "string" },
@@ -37,30 +65,48 @@
         },
         "serviceMonitor": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "enabled": { "type": "boolean" },
             "interval": { "type": "string" },
             "scrapeTimeout": { "type": "string" },
             "scheme": { "type": "string", "enum": ["", "http", "https"] },
-            "bearerTokenFile": { "type": "string" }
+            "bearerTokenFile": { "type": "string" },
+            "additionalLabels": { "type": "object" },
+            "tlsConfig": { "type": "object" }
           }
         },
         "prometheusRule": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
-            "enabled": { "type": "boolean" }
+            "enabled": { "type": "boolean" },
+            "additionalLabels": { "type": "object" }
           }
         },
         "grafanaDashboard": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
-            "enabled": { "type": "boolean" }
+            "enabled": { "type": "boolean" },
+            "labels": { "type": "object" },
+            "annotations": { "type": "object" }
           }
         }
       }
     },
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minAvailable": { "type": ["integer", "string"] },
+        "maxUnavailable": { "type": ["integer", "string"] }
+      }
+    },
     "networkPolicy": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
         "dnsNamespace": { "type": "string" },
@@ -71,6 +117,7 @@
         "webhookCIDRs": { "type": "array", "items": { "type": "string" } },
         "diagnosticPodIsolation": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "enabled": { "type": "boolean" },
             "egress": { "type": "array", "items": { "type": "object" } }
@@ -80,53 +127,87 @@
     },
     "controller": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
+        "shardSelector": { "type": "string" },
+        "shardID": { "type": "integer", "minimum": 0 },
+        "shardCount": { "type": "integer", "minimum": 1 },
+        "unhealthyConditions": { "type": "string" },
+        "unhealthyTaintKey": { "type": "string", "minLength": 1 },
+        "suspectedTaintKey": { "type": "string", "minLength": 1 },
+        "poolSelector": { "type": "string" },
         "maxUnhealthyPercent": { "type": "integer", "minimum": 0, "maximum": 100 },
         "maxUnhealthyMin": { "type": "integer", "minimum": 0 },
         "autoClearHealthy": { "type": "boolean" },
         "enableAutoVerify": { "type": "boolean" },
         "allowControlPlane": { "type": "boolean" },
         "dryRun": { "type": "boolean" },
-        "shardSelector": { "type": "string" },
-        "shardID": { "type": "integer", "minimum": 0 },
-        "shardCount": { "type": "integer", "minimum": 1 },
+        "reportTTL": { "type": "string" },
+        "conditionHoldDuration": { "type": "string" },
+        "diagnosticCooldown": { "type": "string" },
+        "flappingWindow": { "type": "string" },
+        "maxDiagnosticsPerWindow": { "type": "integer", "minimum": 0 },
         "minDistinctTasks": { "type": "integer", "minimum": 1 },
+        "aggregationWindow": { "type": "string" },
+        "diagnosticImage": { "type": "string" },
+        "diagnosticCommand": { "type": "string" },
         "diagnosticGPUCount": { "type": "integer", "minimum": 0 },
+        "diagnosticAcceleratorResource": { "type": "string" },
+        "diagnosticRuntimeClassName": { "type": "string" },
+        "allowedDiagnosticImagePrefixes": { "type": "string" },
         "diagnosticTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+        "diagnosticCPULimit": { "type": "string" },
+        "diagnosticMemoryLimit": { "type": "string" },
         "diagnosticMaxCPULimit": { "type": "string" },
         "diagnosticMaxMemoryLimit": { "type": "string" },
         "diagnosticMaxTmpSizeLimit": { "type": "string" },
         "diagnosticMaxShmSize": { "type": "string" },
+        "diagnosticShmSize": { "type": "string" },
+        "diagnosticExtraResources": { "type": "string" },
         "diagnosticAllowIPCLock": { "type": "boolean" },
         "diagnosticHostNetwork": { "type": "boolean" },
         "diagnosticRunAsNonRoot": { "type": "boolean" },
         "diagnosticRunAsUser": { "type": "integer", "minimum": 0 },
+        "diagnosticImagePullSecrets": { "type": "string" },
         "diagnosticMetricOperator": { "type": "string", "enum": ["gte", "lte"] },
-        "maxDiagnosticsPerWindow": { "type": "integer", "minimum": 0 },
-        "diagnosticRuntimeClassName": { "type": "string" },
+        "extraTolerationKeys": { "type": "string" },
+        "minMetricValue": { "type": "number" },
+        "clusterName": { "type": "string" },
         "maxConcurrentReconciles": { "type": "integer", "minimum": 1 },
         "kubeAPIQPS": { "type": "number", "exclusiveMinimum": 0 },
         "kubeAPIBurst": { "type": "integer", "minimum": 1 },
         "drain": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "enabled": { "type": "boolean" },
-            "maxConcurrentDrains": { "type": "integer", "minimum": 1 }
+            "maxConcurrentDrains": { "type": "integer", "minimum": 1 },
+            "timeout": { "type": "string" },
+            "skipNamespaces": { "type": "string" }
           }
         },
         "webhook": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "url": { "type": "string" },
             "allowHTTP": { "type": "boolean" },
             "allowPrivateIPs": { "type": "boolean" },
+            "allowProxy": { "type": "boolean" },
             "secretName": { "type": "string" },
             "secretKey": { "type": "string" },
             "authHeaderSecretName": { "type": "string" },
-            "authHeaderSecretKey": { "type": "string" }
+            "authHeaderSecretKey": { "type": "string" },
+            "events": { "type": "string" },
+            "timeout": { "type": "string" }
           }
         }
       }
-    }
+    },
+    "resources": { "type": "object" },
+    "nodeSelector": { "type": "object" },
+    "affinity": { "type": "object" },
+    "topologySpreadConstraints": { "type": "array", "items": { "type": "object" } },
+    "tolerations": { "type": "array", "items": { "type": "object" } }
   }
 }

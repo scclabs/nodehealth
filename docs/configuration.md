@@ -12,7 +12,7 @@
 - Helm：`controller.dryRun=true`
 - 单池灰度演练：在全局 `dryRun=false` 时，可在指定 `NodeHealthPolicy.spec.dryRun=true` 单独对该节点池开启 Shadow Mode 观察。
 
-开启后，控制器完整执行规则匹配、L2 聚合与 `QuarantineBudget` 校验，但**不修改 Node 污点、不创建诊断 `Job`**，仅输出 Kubernetes Event、结构化日志与带 `dry_run="true"` 标签的 Prometheus 指标，便于灰度评估规则命中率。
+开启后，控制器完整执行规则匹配、L2 聚合与 `QuarantineBudget` 校验，但**不修改 Node 污点、不创建诊断 `Job`、不执行安全驱逐（Safe Drain）**，仅输出 Kubernetes Event、结构化日志与带 `dry_run="true"` 标签的 Prometheus 指标，便于灰度评估规则命中率。
 
 ---
 
@@ -114,10 +114,11 @@ NodeHealth 与 `node-problem-detector`（NPD）、DCGM、告警系统及外部�
 
 ## 运维插件（`kubectl-nodehealth`）
 
-通过 `make build-cli` 可构建轻量零常驻的 `kubectl` 插件 `bin/kubectl-nodehealth`：
+通过 `make build-cli` 可构建轻量零常驻的 `kubectl` 插件 `bin/kubectl-nodehealth`（支持 Flag 与位置参数自由混排、分页大集群扫描及 JSON 输出）：
 
 ```bash
 kubectl nodehealth status
+kubectl nodehealth status -l node-role.kubernetes.io/gpu=true -o json
 kubectl nodehealth verify gpu-node-01 --watch
 kubectl nodehealth exempt gpu-node-01
 kubectl nodehealth report gpu-node-01 --reason NCCLTimeout --task-ref ml/job-a
@@ -129,9 +130,9 @@ kubectl nodehealth report gpu-node-01 --reason NCCLTimeout --task-ref ml/job-a
 
 控制器针对大规模集群（万级至十万级节点）内置了多层内存与锁争用优化：
 
-- **节点与 Pod 缓存裁剪**：Informer Transform 自动裁剪 Node 的 `Images`、`VolumesAttached`、`VolumesInUse`、`Addresses`、`Capacity`、`Allocatable`、`NodeInfo`、`ManagedFields`、`last-applied-configuration`、高频噪声标签 `nvidia.com/gfd.timestamp` 及非 `nodehealth.scclabs.dev/` 注解；Pod 缓存严格收敛至诊断命名空间内带 `nodehealth.scclabs.dev/managed-by` 标签的诊断 Pod 并裁剪容器明细。
-- **GFD 噪声免疫与 O(1) 路由**：`PolicyStore` 仅对比策略与默认选择器引用的标签键与被监控的 `NodeCondition` 类型（无视 `nvidia.com/gfd.timestamp` 等 50+ 无关标签刷新与非监控条件抖动），并通过版本化标签哈希缓存实现 O(1) 策略解析、单锁批量 `ReindexNodes` 及 4 合 1 紧凑 `uint8` 位图 `PoolTracker`。
-- **并发、水平分片、退避限流与抖动 GC**：可按集群规模调整 `--max-concurrent-reconciles`（默认 `4`）、`--kube-api-qps`（默认 `50`）、`--kube-api-burst`（默认 `100`）；所有控制器均内置指数退避 `RateLimiter`（`100ms` ~ `5m`），终态 `NodeReport` GC 叠加 0–5% 确定性哈希抖动防止集中打满 etcd；超十万至百万节点场景可配置 `--shard-selector`（按拓扑标签分片）或 `--shard-id` / `--shard-count`（基于 FNV-1a 的确定性多主水平分片，自动隔离各分片选主锁）。
+- **节点、报告与 Pod 缓存裁剪**：Informer Transform 自动裁剪 Node 的 `Images`、`VolumesAttached`、`VolumesInUse`、`Addresses`、`Capacity`、`Allocatable`、`NodeInfo`、`ManagedFields`、`last-applied-configuration`、高频噪声标签 `nvidia.com/gfd.timestamp` 及非 `nodehealth.scclabs.dev/` 注解；启用 `--shard-count > 1` 时，非本分片 `Node` 与 `NodeReport` 在缓存层即被剥离为空骨架（大幅降低单副本堆内存）；Pod 缓存严格收敛至诊断命名空间内带 `nodehealth.scclabs.dev/managed-by` 标签的诊断 Pod 并裁剪容器明细。
+- **GFD 噪声免疫、倒排选择器索引与零拷贝重索引**：`PolicyStore` 在不可变快照中预编译 `watchedLabelKeys`、`watchedConditions` 与等值标签倒排索引（多池匹配冷热路径均逼近 O(1)），通过 64 分片值类型 `ownerCache` 消除 `sync.Map` 装箱开销，并以 Informer Store 零拷贝迭代 + `reindexMu` 线性化执行 `Reindex`，避免策略变更时的全量 `NodeList` DeepCopy 风暴与并发污点丢失；`NodeReportReconciler` 为 `NodeReport`（`spec.nodeName`）、诊断 `Job`（`NodeLabel`）与诊断 `Pod`（`job-name`）均建立 Informer Field Indexer 实现 O(1) 关联检索，并在 Pod 缓存滞后时自动回退 `APIReader` 防止误判。
+- **并发、水平分片、退避限流与抖动 GC**：可按集群规模调整 `--max-concurrent-reconciles`（默认 `4`）、`--kube-api-qps`（默认 `50`）、`--kube-api-burst`（默认 `100`）；所有控制器均内置指数退避 `RateLimiter`（`100ms` ~ `5m`），终态 `NodeReport` GC 叠加 0–5% 确定性哈希抖动防止集中打满 etcd；超十万至百万节点场景可配置 `--shard-selector`（按拓扑标签分片）或 `--shard-id` / `--shard-count`（基于 FNV-1a 的确定性多主水平分片，自动隔离选主锁、按分片统计 `ReportTracker` 指标并由 Shard 0 独占写回 `NodeHealthPolicy.status` 避免并发覆盖）。
 
 ## 相关文档
 

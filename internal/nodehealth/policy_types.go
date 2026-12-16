@@ -18,6 +18,7 @@ package nodehealth
 
 import (
 	"slices"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -146,13 +147,36 @@ type compiledPolicy struct {
 	resolved    ResolvedPolicy
 }
 
+// indexedPolicy binds an immutable compiledPolicy to its priority rank within a
+// specific policySnapshot without mutating the shared compiledPolicy struct.
+type indexedPolicy struct {
+	cp       *compiledPolicy
+	index    int
+	singleEq bool
+}
+
+// eqIndexBucket maps one label key to value -> priority-ordered candidate policies.
+type eqIndexBucket struct {
+	key   string
+	byVal map[string][]indexedPolicy
+}
+
 type policySnapshot struct {
 	version           uint64
 	policies          []*compiledPolicy
 	byName            map[string]*compiledPolicy
+	eqBuckets         []eqIndexBucket
+	fallbackPolicies  []indexedPolicy
 	watchedLabelKeys  []string
 	watchAllLabels    bool
 	watchedConditions []corev1.NodeConditionType
+}
+
+const ownerCacheShards = 64
+
+type ownerShard struct {
+	mu sync.RWMutex
+	m  map[string]ownerCacheEntry
 }
 
 type ownerCacheEntry struct {

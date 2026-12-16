@@ -157,7 +157,7 @@ func (r *NodeReportReconciler) reconcileConfirmedImmediate(
 		Timestamp: now.UTC(),
 		Policy:    eff.PolicyName,
 		Node:      node.Name,
-		Layer:     "L3",
+		Layer:     "L2",
 		Reason:    report.Spec.Reason,
 		Report:    report.Name,
 		Message:   msg,
@@ -295,7 +295,8 @@ func (r *NodeReportReconciler) settleSiblingReports(
 	}
 	for i := range items {
 		sib := &items[i]
-		if sib.Name == settled.Name || sib.Status.Phase.IsTerminal() || !sib.DeletionTimestamp.IsZero() {
+		if sib.Name == settled.Name || sib.Spec.Action == nhv1alpha1.ActionVerify ||
+			sib.Status.Phase.IsTerminal() || !sib.DeletionTimestamp.IsZero() {
 			continue
 		}
 		r.applySettledStatus(sib, settled, reason, now)
@@ -341,7 +342,9 @@ func (r *NodeReportReconciler) countDistinctTasks(ctx context.Context, nodeName 
 	seen := map[string]struct{}{}
 	for i := range items {
 		item := &items[i]
-		if item.Status.Phase == nhv1alpha1.ReportPhaseCleared || !item.DeletionTimestamp.IsZero() {
+		if item.Spec.Action == nhv1alpha1.ActionVerify ||
+			item.Status.Phase == nhv1alpha1.ReportPhaseCleared ||
+			!item.DeletionTimestamp.IsZero() {
 			continue
 		}
 		if !item.CreationTimestamp.IsZero() && item.CreationTimestamp.Time.Before(cutoff) {

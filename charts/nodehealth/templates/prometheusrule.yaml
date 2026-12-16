@@ -70,4 +70,20 @@ spec:
           annotations:
             summary: NodeHealth webhook notification events dropped
             description: One or more webhook notification events were dropped due to queue saturation in the last 15 minutes.
+        - alert: NodeHealthWebhookCircuitOpen
+          expr: nodehealth_webhook_circuit_open == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: NodeHealth webhook circuit breaker is open
+            description: Outbound webhook notifications have been short-circuited for over 5 minutes after consecutive delivery failures.
+        - alert: NodeHealthPolicyInvalid
+          expr: nodehealth_policies_invalid > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: One or more NodeHealthPolicies failed compilation or security validation
+            description: Check NodeHealthPolicy status conditions for InvalidSpec or SecurityPolicyViolation details.
 {{- end }}

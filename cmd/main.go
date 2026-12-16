@@ -25,6 +25,7 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
@@ -36,6 +37,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -69,6 +71,7 @@ func buildNotifier(cfg managerConfig) (notify.Notifier, *notify.WebhookNotifier)
 		URL:             strings.TrimSpace(cfg.webhookURL),
 		AllowHTTP:       cfg.webhookAllowHTTP,
 		AllowPrivateIPs: cfg.webhookAllowPrivateIPs,
+		AllowProxy:      cfg.webhookAllowProxy,
 		SecretFile:      strings.TrimSpace(cfg.webhookSecretFile),
 		AuthHeaderFile:  strings.TrimSpace(cfg.webhookAuthHeaderFile),
 		Events:          splitList(cfg.webhookEvents),
@@ -88,7 +91,9 @@ func buildNotifier(cfg managerConfig) (notify.Notifier, *notify.WebhookNotifier)
 	return webhookNotifier, webhookNotifier
 }
 
-func buildManagerOptions(cfg managerConfig, shardSel labels.Selector) ctrl.Options {
+const defaultGracefulShutdownTimeout = 25 * time.Second
+
+func buildManagerOptions(cfg managerConfig, shardSel labels.Selector, shard nodehealth.ShardConfig) ctrl.Options {
 	var tlsOpts []func(*tls.Config)
 	if !cfg.enableHTTP2 {
 		tlsOpts = append(tlsOpts, func(c *tls.Config) {
@@ -119,7 +124,7 @@ func buildManagerOptions(cfg managerConfig, shardSel labels.Selector) ctrl.Optio
 	}
 
 	nodeCacheCfg := cache.ByObject{
-		Transform: nodehealth.TransformNodeForCache,
+		Transform: nodehealth.NewShardAwareNodeTransform(shard),
 	}
 	if shardSel != nil {
 		nodeCacheCfg.Label = shardSel
@@ -132,10 +137,14 @@ func buildManagerOptions(cfg managerConfig, shardSel labels.Selector) ctrl.Optio
 		LeaderElection:                cfg.enableLeaderElection,
 		LeaderElectionID:              leaderElectionID,
 		LeaderElectionReleaseOnCancel: true,
+		GracefulShutdownTimeout:       new(defaultGracefulShutdownTimeout),
 		Cache: cache.Options{
 			DefaultTransform: nodehealth.TransformStripHeavyMetadata,
 			ByObject: map[client.Object]cache.ByObject{
 				&corev1.Node{}: nodeCacheCfg,
+				&nhv1alpha1.NodeReport{}: {
+					Transform: nodehealth.NewShardAwareReportTransform(shard),
+				},
 				&corev1.Pod{}: {
 					Namespaces: map[string]cache.Config{cfg.diagnosticNamespace: {}},
 					Label:      diagSelector,
@@ -158,9 +167,14 @@ func registerTrackerHandlers(
 	if nodeInformer, err := mgr.GetCache().GetInformer(context.Background(), &corev1.Node{}); err != nil {
 		setupLog.Error(err, "Failed to register Node informer handler")
 		os.Exit(1)
-	} else if _, err := nodeInformer.AddEventHandler(policyStore.NodeEventHandler()); err != nil {
-		setupLog.Error(err, "Failed to attach PolicyStore to Node informer")
-		os.Exit(1)
+	} else {
+		if si, ok := nodeInformer.(toolscache.SharedInformer); ok {
+			policyStore.SetNodeStore(si.GetStore())
+		}
+		if _, err := nodeInformer.AddEventHandler(policyStore.NodeEventHandler()); err != nil {
+			setupLog.Error(err, "Failed to attach PolicyStore to Node informer")
+			os.Exit(1)
+		}
 	}
 	if polInformer, err := mgr.GetCache().GetInformer(context.Background(), &nhv1alpha1.NodeHealthPolicy{}); err != nil {
 		setupLog.Error(err, "Failed to register NodeHealthPolicy informer handler")
@@ -185,7 +199,7 @@ func setupControllers(
 	policyStore *nodehealth.PolicyStore,
 	notifier notify.Notifier,
 	podLogReader nodehealth.PodLogReader,
-) {
+) metrics.DrainStatsProvider {
 	if err := (&nodehealth.NodeConditionReconciler{
 		Client:                  mgr.GetClient(),
 		Policies:                policyStore,
@@ -225,13 +239,14 @@ func setupControllers(
 	if err := (&nodehealth.NodeHealthPolicyReconciler{
 		Client:   mgr.GetClient(),
 		Policies: policyStore,
+		Shard:    shard,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-policies")
 		os.Exit(1)
 	}
 
 	if cfg.enableDrain {
-		if err := (&nodehealth.NodeDrainReconciler{
+		drainRec := &nodehealth.NodeDrainReconciler{
 			Client:                  mgr.GetClient(),
 			PodReader:               mgr.GetAPIReader(),
 			Policies:                policyStore,
@@ -241,13 +256,17 @@ func setupControllers(
 			MaxConcurrentDrains:     cfg.maxConcurrentDrains,
 			DrainTimeout:            cfg.drainTimeout,
 			SkipNamespaces:          splitList(cfg.drainSkipNamespaces),
+			DryRun:                  cfg.dryRun,
 			Notifier:                notifier,
 			MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
-		}).SetupWithManager(mgr); err != nil {
+		}
+		if err := drainRec.SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-drain")
 			os.Exit(1)
 		}
+		return drainRec
 	}
+	return nil
 }
 
 type cacheSyncRunnable struct {
@@ -295,7 +314,7 @@ func main() {
 	restCfg.QPS = float32(cfg.kubeAPIQPS)
 	restCfg.Burst = cfg.kubeAPIBurst
 
-	mgr, err := ctrl.NewManager(restCfg, buildManagerOptions(cfg, parsed.shardSel))
+	mgr, err := ctrl.NewManager(restCfg, buildManagerOptions(cfg, parsed.shardSel, parsed.shard))
 	if err != nil {
 		setupLog.Error(err, "Failed to start nodehealth manager")
 		os.Exit(1)
@@ -375,9 +394,9 @@ func main() {
 		AllowedImagePrefixes: parsed.allowedImagePrefixes,
 	})
 	reportTracker := nodehealth.NewReportTracker()
+	reportTracker.SetShard(parsed.shard)
 
 	registerTrackerHandlers(mgr, policyStore, reportTracker)
-	metrics.Register(policyStore, reportTracker)
 
 	kubeCfg := rest.CopyConfig(mgr.GetConfig())
 	kubeCfg.ContentType = runtime.ContentTypeProtobuf
@@ -398,7 +417,15 @@ func main() {
 		return string(raw), nil
 	}
 
-	setupControllers(mgr, cfg, parsed.shard, policyStore, notifier, podLogReader)
+	drainStats := setupControllers(mgr, cfg, parsed.shard, policyStore, notifier, podLogReader)
+	var metricOpts []metrics.CollectorOption
+	if drainStats != nil {
+		metricOpts = append(metricOpts, metrics.WithDrainStats(drainStats))
+	}
+	if webhookNotifier != nil {
+		metricOpts = append(metricOpts, metrics.WithWebhookStats(webhookNotifier))
+	}
+	metrics.Register(policyStore, reportTracker, metricOpts...)
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")

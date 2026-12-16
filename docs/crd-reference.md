@@ -21,7 +21,7 @@ NodeHealth 在 API Group `nodehealth.scclabs.dev/v1alpha1` 下提供两个集群
 | `source` | `string` | 否 | `""` | 上报来源标签（≤128 字符，如 `user`、`trainjob`、`npd`、`dcgm`） |
 | `evidence` | `string` | 否 | `""` | 可选诊断证据（≤2048 字符，如报错日志片段或 Xid 信息） |
 | `action` | `string` | 否 | `Report` | 枚举 `Report` / `Verify`：`Report` 提交故障；`Verify` 对已带 `scclabs.dev/node-unhealthy` 污点的维修节点执行复检压测 |
-| `skipDiagnostic` | `bool` | 否 | `false` | `severity: Confirmed` 时跳过主动诊断并直接施加永久污点；CRD CEL 强制禁止 `action: Verify` 与 `skipDiagnostic: true`、`taskRef` 非空或 `severity: Confirmed` 组合 |
+| `skipDiagnostic` | `bool` | 否 | `false` | `severity: Confirmed` 时跳过主动诊断并直接施加永久污点；CRD CEL 强制禁止 `action: Verify` 与 `skipDiagnostic: true`、`taskRef` 非空或 `severity: Confirmed` 组合，同时禁止 `severity: Suspected` 搭配 `skipDiagnostic: true` |
 
 ### `status` 字段与生命周期
 
@@ -104,10 +104,10 @@ spec:
 | `autoClearHealthy` | L1 条件全部恢复后是否自动清除永久污点 |
 | `dryRun` | 单池灰度演练开关（为 `true` 时该池仅记录事件/指标不打污点也不建诊断 `Job`；全局 `--dry-run=true` 始终优先不可被覆盖为 `false`） |
 | `drain` | 单池安全驱逐覆盖：`enabled`（开启需受全局 `--enable-drain=true` 安全上限保护）、`timeout`、`skipNamespaces` |
-| `budget` | 独立 `QuarantineBudget`：`maxUnhealthyPercent`（`0`-`100`）与 `minAllowed`（`>=0`） |
-| `aggregation` | L2 聚合参数：`minDistinctTasks`（`>=1`）与 `window` |
-| `cooldown` | 防震荡参数：`diagnosticCooldown`、`flappingWindow`、`maxDiagnosticsPerWindow`（`>=0`） |
-| `diagnostics` | 诊断套件配置：`defaultProfile`（编译期校验必须存在于 `profiles` 中）与 `profiles`（最多 32 个 `DiagnosticProfile`，`name` 全局唯一） |
+| `budget` | 独立 `QuarantineBudget`：`maxUnhealthyPercent`（`0`-`100`，`0` 表示严格 `0%`，配合 `minAllowed: 0` 可冻结自动隔离）与 `minAllowed`（`>=0`） |
+| `aggregation` | L2 聚合参数：`minDistinctTasks`（`>=1`）与 `window`（必须 `> 0`） |
+| `cooldown` | 防震荡参数：`diagnosticCooldown`（`>=0`）、`flappingWindow`（`>=0`）、`maxDiagnosticsPerWindow`（`>=0`） |
+| `diagnostics` | 诊断套件配置：`defaultProfile`（CRD CEL 准入校验必须存在于 `profiles` 中）与 `profiles`（最多 32 个 `DiagnosticProfile`，`name` 全局唯一） |
 
 ### `DiagnosticProfile` 字段
 
@@ -199,8 +199,11 @@ spec:
         allowIPCLock: true
         hostNetwork: true
         timeoutSeconds: 600
-        minMetricValue: "150"
-        metricOperator: gte
+        metricRules:
+          - name: avg-bus-bandwidth
+            operator: gte
+            threshold: "150"
+            required: true
 ```
 
 ## 相关文档

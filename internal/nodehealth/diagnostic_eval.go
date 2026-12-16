@@ -168,16 +168,13 @@ func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 	var parsed *nhv1alpha1.DiagnosticMetric
 	var allMetrics []nhv1alpha1.DiagnosticMetric
 	if r.LogReader != nil {
-		var pods corev1.PodList
-		if err := r.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{
-			ManagedByLabel: ManagedByValue,
-			"job-name":     jobName,
-		}); err != nil {
+		pods, listErr := r.listDiagnosticPodsForJob(ctx, namespace, jobName)
+		if listErr != nil {
 			if needMetrics {
-				return false, nil, nil, "", err
+				return false, nil, nil, "", listErr
 			}
-		} else if len(pods.Items) > 0 {
-			podName := selectDiagnosticPod(pods.Items)
+		} else if len(pods) > 0 {
+			podName := selectDiagnosticPod(pods)
 			raw, logErr := r.LogReader(ctx, namespace, podName, diagnosticContainerName)
 			if logErr != nil {
 				if needMetrics && !apierrors.IsNotFound(logErr) {
@@ -241,6 +238,47 @@ func evaluateMetricRules(allMetrics []nhv1alpha1.DiagnosticMetric, rules []Compi
 		return false, fmt.Sprintf("Diagnostic metric rules failed (%s); node quarantined", strings.Join(failures, "; "))
 	}
 	return true, fmt.Sprintf("Diagnostic met all %d metric rules; %s", len(rules), clearDesc)
+}
+
+func (r *NodeReportReconciler) listDiagnosticPodsForJob(
+	ctx context.Context,
+	namespace, jobName string,
+) ([]corev1.Pod, error) {
+	var pods corev1.PodList
+	var listOpts []client.ListOption
+	if r.UsePodIndex {
+		listOpts = []client.ListOption{
+			client.InNamespace(namespace),
+			client.MatchingFields{PodJobNameIndexField: jobName},
+		}
+	} else {
+		listOpts = []client.ListOption{
+			client.InNamespace(namespace),
+			client.MatchingLabels{
+				ManagedByLabel: ManagedByValue,
+				"job-name":     jobName,
+			},
+		}
+	}
+	if err := r.List(ctx, &pods, listOpts...); err != nil {
+		return nil, err
+	}
+	if len(pods.Items) > 0 || r.APIReader == nil {
+		return pods.Items, nil
+	}
+	// Pod informer cache lag fallback: query API server directly before
+	// concluding the diagnostic Job has no pods and falsely quarantining a node.
+	var direct corev1.PodList
+	if err := r.APIReader.List(ctx, &direct,
+		client.InNamespace(namespace),
+		client.MatchingLabels{
+			ManagedByLabel: ManagedByValue,
+			"job-name":     jobName,
+		},
+	); err != nil {
+		return nil, err
+	}
+	return direct.Items, nil
 }
 
 func selectDiagnosticPod(pods []corev1.Pod) string {

@@ -50,6 +50,7 @@ const (
 	maxK8sNameLen    = 63
 	maxMetricNameLen = 64
 	maxMetricUnitLen = 32
+	maxParsedMetrics = 64
 	floatEqEpsilon   = 1e-9
 )
 
@@ -100,6 +101,130 @@ func DiagnosticJobNameWithUID(reportName, uid string) string {
 		shortUID = shortUID[:6]
 	}
 	return truncateWithHash("diag-"+reportName+"-"+shortUID, reportName+"/"+uid, "diag", true)
+}
+
+// FormatReportName builds a valid <=63 character DNS-1123 NodeReport name from
+// prefix, nodeName, and suffix while always preserving suffix (e.g. a timestamp)
+// even when nodeName is long, appending a deterministic hash when truncated.
+func FormatReportName(prefix, nodeName, suffix string) string {
+	var b strings.Builder
+	b.Grow(len(nodeName))
+	for i := range len(nodeName) {
+		c := nodeName[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			b.WriteByte(c)
+		} else if c >= 'A' && c <= 'Z' {
+			b.WriteByte(c + ('a' - 'A'))
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	nodePart := strings.Trim(b.String(), "-")
+	if nodePart == "" {
+		nodePart = "node"
+	}
+	suffix = strings.Trim(strings.ToLower(suffix), "-")
+	prefix = strings.Trim(strings.ToLower(prefix), "-")
+
+	var full string
+	switch {
+	case prefix != "" && suffix != "":
+		full = prefix + "-" + nodePart + "-" + suffix
+	case prefix != "":
+		full = prefix + "-" + nodePart
+	case suffix != "":
+		full = nodePart + "-" + suffix
+	default:
+		full = nodePart
+	}
+	if len(full) <= maxK8sNameLen {
+		return full
+	}
+
+	// Preserve prefix and suffix; truncate nodePart and insert a 6-char hash
+	// so distinct long node names never collide and timestamps are never lost.
+	sum := sha256.Sum256([]byte(prefix + "/" + nodeName + "/" + suffix))
+	hash := hex.EncodeToString(sum[:])[:6]
+
+	tail := hash
+	if suffix != "" {
+		tail = hash + "-" + suffix
+	}
+	headPrefix := ""
+	if prefix != "" {
+		headPrefix = prefix + "-"
+	}
+	avail := maxK8sNameLen - len(headPrefix) - 1 - len(tail)
+	if avail <= 0 {
+		out := headPrefix + tail
+		if len(out) > maxK8sNameLen {
+			return out[len(out)-maxK8sNameLen:]
+		}
+		return strings.Trim(out, "-")
+	}
+	headNode := nodePart
+	if len(headNode) > avail {
+		headNode = headNode[:avail]
+	}
+	headNode = strings.TrimRight(headNode, "-")
+	if headNode == "" {
+		return headPrefix + tail
+	}
+	return headPrefix + headNode + "-" + tail
+}
+
+// ValidateDiagnosticImage checks that image is a non-empty, well-formed
+// container image reference free of whitespace, control characters, and ".."
+// path traversal segments.
+func ValidateDiagnosticImage(image string) error {
+	trimmed := strings.TrimSpace(image)
+	if trimmed == "" {
+		return fmt.Errorf("diagnostic image must not be empty")
+	}
+	if trimmed != image {
+		return fmt.Errorf("diagnostic image %q must not have leading or trailing whitespace", image)
+	}
+	for i := range len(trimmed) {
+		c := trimmed[i]
+		if c <= 0x20 || c >= 0x7f {
+			return fmt.Errorf("diagnostic image %q contains invalid whitespace or control character", image)
+		}
+	}
+	for seg := range strings.SplitSeq(trimmed, "/") {
+		if seg == ".." {
+			return fmt.Errorf("diagnostic image %q must not contain '..' path segments", image)
+		}
+	}
+	return nil
+}
+
+// MatchesAllowedImagePrefix reports whether image matches at least one prefix
+// in prefixes using boundary-safe registry/repository matching. A prefix not
+// ending in '/', ':', or '@' only matches if the following character in image
+// is '/', ':', '@' or end-of-string, preventing subdomain/repo prefix confusion
+// (e.g. "ghcr.io/scclabs" will NOT match "ghcr.io/scclabs-evil/img:v1").
+func MatchesAllowedImagePrefix(image string, prefixes []string) bool {
+	if err := ValidateDiagnosticImage(image); err != nil {
+		return false
+	}
+	for _, rawPrefix := range prefixes {
+		p := strings.TrimSpace(rawPrefix)
+		if p == "" || !strings.HasPrefix(image, p) {
+			continue
+		}
+		last := p[len(p)-1]
+		if last == '/' || last == ':' || last == '@' {
+			return true
+		}
+		if len(image) == len(p) {
+			return true
+		}
+		next := image[len(p)]
+		if next == '/' || next == ':' || next == '@' {
+			return true
+		}
+	}
+	return false
 }
 
 // SafeLabelValue normalizes s into a valid <=63 character Kubernetes label value,
@@ -207,7 +332,8 @@ func parseNCCLSummary(line string) (*nhv1alpha1.DiagnosticMetric, bool) {
 }
 
 // ParseAllDiagnosticMetrics extracts all reported diagnostic measurements (JSON
-// metric markers or nccl-tests summary lines) from container output in chronological order.
+// metric markers or nccl-tests summary lines) from container output in chronological order,
+// capping the returned slice to the last maxParsedMetrics entries to bound etcd status size.
 func ParseAllDiagnosticMetrics(output string) []nhv1alpha1.DiagnosticMetric {
 	var metrics []nhv1alpha1.DiagnosticMetric
 	rem := output
@@ -221,19 +347,29 @@ func ParseAllDiagnosticMetrics(output string) []nhv1alpha1.DiagnosticMetric {
 			raw = rem
 			rem = ""
 		}
-		line := strings.TrimSpace(raw)
-		if line == "" {
+		// Fast-path scan: skip leading whitespace without slicing unless needed.
+		start := 0
+		for start < len(raw) && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r') {
+			start++
+		}
+		if start == len(raw) {
 			continue
 		}
-		if strings.HasPrefix(line, "{") {
+		if raw[start] == '{' {
+			line := strings.TrimRight(raw[start:], " \t\r")
 			if m, ok := parseJSONMarker(line); ok {
 				metrics = append(metrics, *m)
 			}
 			continue
 		}
-		if m, ok := parseNCCLSummary(line); ok {
-			metrics = append(metrics, *m)
+		if strings.Contains(raw[start:], ncclSummaryLabel) {
+			if m, ok := parseNCCLSummary(raw[start:]); ok {
+				metrics = append(metrics, *m)
+			}
 		}
+	}
+	if len(metrics) > maxParsedMetrics {
+		metrics = append([]nhv1alpha1.DiagnosticMetric(nil), metrics[len(metrics)-maxParsedMetrics:]...)
 	}
 	return metrics
 }

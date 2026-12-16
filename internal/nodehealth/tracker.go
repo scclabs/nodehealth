@@ -323,15 +323,6 @@ func (t *PoolTracker) Reserve(targetNode *corev1.Node, maxUnhealthyPercent, minA
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	// Fast-path skip pruning when no reservations are active.
-	if len(t.reservations) > 0 {
-		for name, exp := range t.reservations {
-			if !now.Before(exp) {
-				delete(t.reservations, name)
-			}
-		}
-	}
-
 	// Ensure targetNode is represented in pool size if informer hasn't delivered it yet.
 	total := len(t.nodes)
 	targetBits, tracked := t.nodes[targetNode.Name]
@@ -346,18 +337,23 @@ func (t *PoolTracker) Reserve(targetNode *corev1.Node, maxUnhealthyPercent, minA
 	// concurrent reconcile already tainted it while caller holds a stale copy),
 	// allow without consuming an additional budget slot.
 	if targetBits&nodeFlagAnyTaint != 0 {
+		delete(t.reservations, targetNode.Name)
 		return true, ""
 	}
 
-	// Count quarantined pool nodes + active non-overlapping reservations.
+	// Single-pass reservation pruning + non-overlapping count.
 	quarantined := int(t.nQuarantined)
 	if len(t.reservations) > 0 {
-		// If targetNode already holds an active reservation, refresh TTL and allow.
-		if _, reserved := t.reservations[targetNode.Name]; reserved {
-			t.reservations[targetNode.Name] = now.Add(t.reservationTTL)
-			return true, ""
-		}
-		for name := range t.reservations {
+		for name, exp := range t.reservations {
+			if !now.Before(exp) {
+				delete(t.reservations, name)
+				continue
+			}
+			if name == targetNode.Name {
+				// Target already holds a live reservation: refresh TTL and allow.
+				t.reservations[targetNode.Name] = now.Add(t.reservationTTL)
+				return true, ""
+			}
 			if bits := t.nodes[name]; bits&nodeFlagAnyTaint == 0 {
 				quarantined++
 			}
@@ -407,15 +403,37 @@ func phaseIndex(p nhv1alpha1.NodeReportPhase) int {
 // ReportTracker maintains O(1) lock-free per-phase NodeReport counts for Prometheus scrapes.
 type ReportTracker struct {
 	mu          sync.Mutex
+	shardID     atomic.Int64
+	shardCount  atomic.Int64
 	phases      map[string]nhv1alpha1.NodeReportPhase
 	phaseCounts [5]atomic.Int64
 }
 
 // NewReportTracker constructs a ReportTracker.
 func NewReportTracker() *ReportTracker {
-	return &ReportTracker{
+	t := &ReportTracker{
 		phases: make(map[string]nhv1alpha1.NodeReportPhase),
 	}
+	t.shardCount.Store(1)
+	return t
+}
+
+// SetShard configures deterministic hash sharding so metrics count only
+// NodeReports targeting nodes owned by this shard.
+func (t *ReportTracker) SetShard(shard ShardConfig) {
+	if shard.Count <= 0 {
+		shard = ShardConfig{ID: 0, Count: 1}
+	}
+	t.shardID.Store(int64(shard.ID))
+	t.shardCount.Store(int64(shard.Count))
+}
+
+func (t *ReportTracker) ownsNode(nodeName string) bool {
+	count := int(t.shardCount.Load())
+	if count <= 1 {
+		return true
+	}
+	return int(fnv32a(nodeName)%uint32(count)) == int(t.shardID.Load())
 }
 
 // OnAdd implements toolscache.ResourceEventHandler.
@@ -444,7 +462,7 @@ func (t *ReportTracker) OnDelete(obj any) {
 
 // UpdateReport records the current phase of a NodeReport in O(1).
 func (t *ReportTracker) UpdateReport(rep *nhv1alpha1.NodeReport) {
-	if rep == nil {
+	if rep == nil || !t.ownsNode(rep.Spec.NodeName) {
 		return
 	}
 	phase := rep.Status.Phase

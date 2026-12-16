@@ -36,6 +36,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,6 +45,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+	"github.com/scclabs/nodehealth/internal/metrics"
 )
 
 const (
@@ -96,6 +98,32 @@ const (
 	ResultCircuitOpen = "circuit_open"
 
 	maxResponseDrainBytes = 4096
+	maxSecretFileBytes    = 64 * 1024
+)
+
+var (
+	// alwaysBlockedPrefixes are non-routable, broadcast, documentation, NAT64,
+	// or cloud instance metadata CIDRs that are ALWAYS blocked regardless of AllowPrivateIPs.
+	alwaysBlockedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),          // RFC 1122 "this network"
+		netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud IMDS
+		netip.MustParsePrefix("192.0.0.0/24"),       // RFC 6890 IETF protocol assignments
+		netip.MustParsePrefix("192.0.2.0/24"),       // RFC 5737 TEST-NET-1
+		netip.MustParsePrefix("198.18.0.0/15"),      // RFC 2544 benchmarking
+		netip.MustParsePrefix("198.51.100.0/24"),    // RFC 5737 TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),     // RFC 5737 TEST-NET-3
+		netip.MustParsePrefix("240.0.0.0/4"),        // RFC 1112 reserved + 255.255.255.255 broadcast
+		netip.MustParsePrefix("64:ff9b::/96"),       // RFC 6052 NAT64 well-known prefix
+		netip.MustParsePrefix("64:ff9b:1::/48"),     // RFC 8215 NAT64 local-use prefix
+		netip.MustParsePrefix("100::/64"),           // RFC 6666 discard-only
+		netip.MustParsePrefix("2001:db8::/32"),      // RFC 3849 documentation
+		netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IMDSv2 IPv6 endpoint
+	}
+
+	// privateOnlyPrefixes are shared/private address spaces blocked unless AllowPrivateIPs is true.
+	privateOnlyPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"), // RFC 6598 CGNAT shared address space
+	}
 )
 
 var errBlockedTargetIP = errors.New("webhook target IP blocked")
@@ -306,12 +334,24 @@ type WebhookNotifier struct {
 	// Circuit breaker state, accessed exclusively by the Start worker goroutine.
 	consecutiveFailures int
 	circuitOpenUntil    time.Time
+	circuitOpen         atomic.Bool
 }
 
 var (
-	_ Notifier         = (*WebhookNotifier)(nil)
-	_ manager.Runnable = (*WebhookNotifier)(nil)
+	_ Notifier                     = (*WebhookNotifier)(nil)
+	_ manager.Runnable             = (*WebhookNotifier)(nil)
+	_ metrics.WebhookStatsProvider = (*WebhookNotifier)(nil)
 )
+
+// WebhookQueueLength implements metrics.WebhookStatsProvider in lock-free O(1).
+func (w *WebhookNotifier) WebhookQueueLength() int {
+	return len(w.queue)
+}
+
+// WebhookCircuitOpen implements metrics.WebhookStatsProvider in lock-free O(1).
+func (w *WebhookNotifier) WebhookCircuitOpen() bool {
+	return w.circuitOpen.Load()
+}
 
 // NewWebhookNotifier validates cfg and constructs a WebhookNotifier ready to be started.
 func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
@@ -435,6 +475,7 @@ func (w *WebhookNotifier) Notify(payload EventPayload) {
 // a bounded best-effort drain of any buffered events before returning.
 // It implements controller-runtime's manager.Runnable interface.
 func (w *WebhookNotifier) Start(ctx context.Context) error {
+	defer w.client.CloseIdleConnections()
 	for {
 		if ctx.Err() != nil {
 			w.drainOnShutdown(nil)
@@ -524,6 +565,7 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 		}
 		w.consecutiveFailures = 0
 		w.circuitOpenUntil = time.Time{}
+		w.circuitOpen.Store(false)
 		w.recordSent(payload.Event, ResultSucceeded)
 		return
 	}
@@ -535,6 +577,7 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 	w.consecutiveFailures++
 	if halfOpen {
 		w.circuitOpenUntil = w.now().Add(w.circuitCooldown)
+		w.circuitOpen.Store(true)
 		w.logger.Error(err, "Reopened webhook circuit breaker after probe failure",
 			"endpoint", SanitizeURLForLog(w.endpoint),
 			"event", payload.Event,
@@ -543,6 +586,7 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 		)
 	} else if w.consecutiveFailures >= w.circuitFailureThreshold {
 		w.circuitOpenUntil = w.now().Add(w.circuitCooldown)
+		w.circuitOpen.Store(true)
 		w.logger.Error(err, "Opened webhook circuit breaker after consecutive failures",
 			"endpoint", SanitizeURLForLog(w.endpoint),
 			"event", payload.Event,
@@ -696,13 +740,19 @@ func loadSecretFile(path, kind string) ([]byte, time.Time, int64, string, error)
 	if err != nil {
 		return nil, time.Time{}, 0, "", fmt.Errorf("stat webhook %s file: %w", kind, err)
 	}
-	raw, err := io.ReadAll(f)
+	raw, err := io.ReadAll(io.LimitReader(f, maxSecretFileBytes+1))
 	if err != nil {
 		return nil, time.Time{}, 0, "", fmt.Errorf("read webhook %s file: %w", kind, err)
+	}
+	if len(raw) > maxSecretFileBytes {
+		return nil, time.Time{}, 0, "", fmt.Errorf("webhook %s file %q exceeds max size %d bytes", kind, path, maxSecretFileBytes)
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, time.Time{}, 0, "", fmt.Errorf("webhook %s file %q is empty", kind, path)
+	}
+	if kind == "auth-header" && bytes.ContainsAny(trimmed, "\r\n") {
+		return nil, time.Time{}, 0, "", fmt.Errorf("webhook %s file %q must not contain newline characters", kind, path)
 	}
 	return trimmed, info.ModTime(), info.Size(), resolved, nil
 }
@@ -723,8 +773,20 @@ func validateTargetIP(ip netip.Addr, allowPrivateIPs bool) error {
 	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return fmt.Errorf("%w: %s", errBlockedTargetIP, ip)
 	}
-	if !allowPrivateIPs && (ip.IsLoopback() || ip.IsPrivate()) {
-		return fmt.Errorf("%w: %s", errBlockedTargetIP, ip)
+	for _, p := range alwaysBlockedPrefixes {
+		if p.Contains(ip) {
+			return fmt.Errorf("%w: %s", errBlockedTargetIP, ip)
+		}
+	}
+	if !allowPrivateIPs {
+		if ip.IsLoopback() || ip.IsPrivate() {
+			return fmt.Errorf("%w: %s", errBlockedTargetIP, ip)
+		}
+		for _, p := range privateOnlyPrefixes {
+			if p.Contains(ip) {
+				return fmt.Errorf("%w: %s", errBlockedTargetIP, ip)
+			}
+		}
 	}
 	return nil
 }
