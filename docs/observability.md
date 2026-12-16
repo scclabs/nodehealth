@@ -2,7 +2,7 @@
 
 ## 指标端点、就绪探针与内置模板
 
-- **安全指标端点**：Helm Chart 默认在 `:8443` 暴露受 `TokenReview` / `SubjectAccessReview` 保护的 HTTPS Prometheus 指标（直接运行二进制时 `--metrics-bind-address` 默认为 `0` 关闭）。
+- **安全指标端点**：Helm Chart 默认在 `:8443` 暴露受 `TokenReview` / `SubjectAccessReview` 保护的 HTTPS Prometheus 指标（直接运行二进制时 `--metrics-bind-address` 默认为 `0` 关闭），并支持通过 `--metrics-cert-dir`（Helm：`metrics.tls.secretName`）挂载正式 CA 签发证书。
 - **真实缓存同步就绪探针**：`/readyz` 在 Informer Cache 完成首次同步前返回 `503`，同步完成后返回 `200`（多副本选主场景下主备副本均会同步缓存并独立就绪）。
 - **`ServiceMonitor`**：通过 `metrics.serviceMonitor.enabled=true` 启用，支持自定义 `interval`、`scrapeTimeout`、`scheme`、`bearerTokenFile`、`additionalLabels` 及 `metrics.serviceMonitor.tlsConfig`（生产环境推荐配置 `caFile` 与 `serverName` 进行完整 TLS 校验）。
 - **`PrometheusRule`**：通过 `metrics.prometheusRule.enabled=true` 启用，内置 7 条生产告警规则：
@@ -18,7 +18,7 @@
 
 ## Prometheus 指标清单
 
-所有实时水位 Gauge 均直接从 O(1)/O(P) 内存计数器无锁采集，不扫描集群 `NodeList` 或 `NodeReportList`；`nodehealth_quarantine_actions_total` 的 `reason` 标签受内置白名单与动态基数上限（最多 64 个动态值，超出归一化为 `other`）保护，防止高基数 DoS；Per-Pool 指标的 `pool` 标签严格限定为已编译的 `NodeHealthPolicy` 名称（无策略时为 `default`）。
+所有实时水位 Gauge 均直接从 O(1)/O(P) 内存计数器无锁采集，不扫描集群 `NodeList` 或 `NodeReportList`；`nodehealth_quarantine_actions_total` 的 `reason` 标签受内置白名单与动态基数上限（最多 64 个动态值，超出归一化为 `other`）保护，防止高基数 DoS；Per-Pool 指标的 `pool` 标签严格限定为已编译的 `NodeHealthPolicy` 名称（未命中任何策略而回退至默认 `poolSelector` 的节点独占计入 `default` 池，零重复、零漏统）。
 
 | 指标名称 | 类型 | 标签 | 说明 |
 | --- | --- | --- | --- |

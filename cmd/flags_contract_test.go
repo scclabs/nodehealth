@@ -20,6 +20,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 	"github.com/scclabs/nodehealth/internal/metrics"
 )
 
@@ -67,6 +69,22 @@ func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
 			t.Errorf("Helm deployment.yaml references unknown CLI flag --%s", name)
 		}
 	}
+
+	// Reverse contract: every CLI flag registered by manager (except explicit
+	// binary-only flags) must be wired in charts/nodehealth/templates/deployment.yaml.
+	binaryOnlyFlags := map[string]struct{}{
+		"version":      {},
+		"enable-http2": {},
+	}
+	fs.VisitAll(func(f *flag.Flag) {
+		if _, skip := binaryOnlyFlags[f.Name]; skip {
+			return
+		}
+		if _, wired := seen[f.Name]; !wired {
+			t.Errorf("CLI flag --%s is registered in cmd/config.go "+
+				"but missing from charts/nodehealth/templates/deployment.yaml", f.Name)
+		}
+	})
 
 	// Verify default diagnostic-image validation against allowed-diagnostic-image-prefixes.
 	badCfg := cfg
@@ -124,6 +142,18 @@ func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
 			t.Fatalf("expected validateAndParseConfig to accept diagnostic-runtime-class-name=%q, got: %v", valid, err)
 		}
 	}
+
+	// Verify resource ceiling and runAsUser flag validation.
+	badCeiling := cfg
+	badCeiling.diagnosticMaxMemoryLimit = "-1Gi"
+	if _, err := validateAndParseConfig(badCeiling); err == nil {
+		t.Fatal("expected validateAndParseConfig to reject negative diagnostic-max-memory-limit")
+	}
+	badUID := cfg
+	badUID.diagnosticRunAsUser = -1
+	if _, err := validateAndParseConfig(badUID); err == nil {
+		t.Fatal("expected validateAndParseConfig to reject negative diagnostic-run-as-user")
+	}
 }
 
 func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
@@ -135,6 +165,7 @@ func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
 	cfg.leaderElectionID = "custom-lock.scclabs.dev"
 	cfg.diagnosticNamespace = "custom-diag-ns"
 	cfg.shardSelectorStr = "topology.kubernetes.io/zone=az-a"
+	cfg.metricsCertDir = "/etc/nodehealth/metrics-certs"
 
 	parsed, err := validateAndParseConfig(cfg)
 	if err != nil {
@@ -147,6 +178,9 @@ func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
 	opts := buildManagerOptions(cfg, parsed.shardSel)
 	if opts.LeaderElectionID != "custom-lock.scclabs.dev" {
 		t.Fatalf("expected LeaderElectionID=%q, got %q", "custom-lock.scclabs.dev", opts.LeaderElectionID)
+	}
+	if opts.Metrics.CertDir != "/etc/nodehealth/metrics-certs" {
+		t.Fatalf("expected Metrics.CertDir=/etc/nodehealth/metrics-certs, got %q", opts.Metrics.CertDir)
 	}
 
 	var nodeCfg *cache.ByObject
@@ -350,6 +384,138 @@ func TestUserDocsNoPinnedHelmVersionAndValidLinks(t *testing.T) {
 			resolved := filepath.Join(filepath.Dir(docPath), relPath)
 			if _, err := os.Stat(resolved); err != nil {
 				t.Errorf("%s has broken relative link %q (%s): %v", docPath, target, resolved, err)
+			}
+		}
+	}
+}
+
+func TestHelmValuesNoDuplicatesAndDocumentedInChartREADME(t *testing.T) {
+	valuesPath := filepath.Join("..", "charts", "nodehealth", "values.yaml")
+	rawValues, err := os.ReadFile(valuesPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", valuesPath, err)
+	}
+	readmePath := filepath.Join("..", "charts", "nodehealth", "README.md")
+	rawReadme, err := os.ReadFile(readmePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", readmePath, err)
+	}
+	readme := string(rawReadme)
+
+	type scopeFrame struct {
+		indent int
+		key    string
+	}
+	var (
+		stack        []scopeFrame
+		seenByPath   = make(map[string]int)
+		leafPaths    []string
+		parentKeys   = make(map[string]struct{})
+		inListIndent = -1
+	)
+	lines := strings.Split(string(rawValues), "\n")
+	for lineIdx, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if strings.HasPrefix(trimmed, "-") {
+			if inListIndent < 0 || indent < inListIndent {
+				inListIndent = indent
+			}
+			continue
+		}
+		if inListIndent >= 0 {
+			if indent > inListIndent {
+				continue
+			}
+			inListIndent = -1
+		}
+		colon := strings.IndexByte(trimmed, ':')
+		if colon <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(trimmed[:colon])
+		if key == "" {
+			continue
+		}
+		for len(stack) > 0 && stack[len(stack)-1].indent >= indent {
+			stack = stack[:len(stack)-1]
+		}
+		parts := make([]string, 0, len(stack)+1)
+		for _, f := range stack {
+			parts = append(parts, f.key)
+		}
+		if len(parts) > 0 {
+			parentKeys[strings.Join(parts, ".")] = struct{}{}
+		}
+		parts = append(parts, key)
+		fullPath := strings.Join(parts, ".")
+		if prevLine, dup := seenByPath[fullPath]; dup {
+			t.Errorf("charts/nodehealth/values.yaml defines duplicate key %q (lines %d and %d)", fullPath, prevLine, lineIdx+1)
+		}
+		seenByPath[fullPath] = lineIdx + 1
+		leafPaths = append(leafPaths, fullPath)
+		stack = append(stack, scopeFrame{indent: indent, key: key})
+	}
+
+	// Subtrees documented at parent level in charts/nodehealth/README.md.
+	parentDocumentedPrefixes := []string{"resources.", "metrics.grafanaDashboard.labels."}
+	for _, p := range leafPaths {
+		if _, isParent := parentKeys[p]; isParent {
+			continue
+		}
+		skip := false
+		for _, pref := range parentDocumentedPrefixes {
+			if strings.HasPrefix(p, pref) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		if !strings.Contains(readme, "`"+p+"`") {
+			t.Errorf("Helm value %q from values.yaml is missing from charts/nodehealth/README.md", p)
+		}
+	}
+}
+
+func TestCRDTypesDocumentedInReference(t *testing.T) {
+	docPath := filepath.Join("..", "docs", "crd-reference.md")
+	raw, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", docPath, err)
+	}
+	doc := string(raw)
+
+	crdTypes := []reflect.Type{
+		reflect.TypeFor[nhv1alpha1.NodeReportSpec](),
+		reflect.TypeFor[nhv1alpha1.NodeReportStatus](),
+		reflect.TypeFor[nhv1alpha1.DiagnosticMetric](),
+		reflect.TypeFor[nhv1alpha1.NodeHealthPolicySpec](),
+		reflect.TypeFor[nhv1alpha1.BudgetSpec](),
+		reflect.TypeFor[nhv1alpha1.AggregationSpec](),
+		reflect.TypeFor[nhv1alpha1.CooldownSpec](),
+		reflect.TypeFor[nhv1alpha1.DrainSpec](),
+		reflect.TypeFor[nhv1alpha1.DiagnosticsSpec](),
+		reflect.TypeFor[nhv1alpha1.DiagnosticProfile](),
+		reflect.TypeFor[nhv1alpha1.MetricRule](),
+		reflect.TypeFor[nhv1alpha1.NodeHealthPolicyStatus](),
+	}
+	for _, rt := range crdTypes {
+		for field := range rt.Fields() {
+			tag := field.Tag.Get("json")
+			if tag == "" || tag == "-" {
+				continue
+			}
+			jsonName, _, _ := strings.Cut(tag, ",")
+			if jsonName == "" {
+				continue
+			}
+			if !strings.Contains(doc, "`"+jsonName+"`") {
+				t.Errorf("CRD field %s.%s (json:%q) is missing from docs/crd-reference.md", rt.Name(), field.Name, jsonName)
 			}
 		}
 	}

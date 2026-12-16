@@ -436,22 +436,33 @@ func (w *WebhookNotifier) Notify(payload EventPayload) {
 // It implements controller-runtime's manager.Runnable interface.
 func (w *WebhookNotifier) Start(ctx context.Context) error {
 	for {
+		if ctx.Err() != nil {
+			w.drainOnShutdown(nil)
+			return nil
+		}
 		select {
 		case <-ctx.Done():
-			w.drainOnShutdown()
+			w.drainOnShutdown(nil)
 			return nil
 		case payload := <-w.queue:
+			if ctx.Err() != nil {
+				w.drainOnShutdown(&payload)
+				return nil
+			}
 			w.handlePayload(ctx, payload, w.maxAttempts)
 		}
 	}
 }
 
-func (w *WebhookNotifier) drainOnShutdown() {
-	if len(w.queue) == 0 {
+func (w *WebhookNotifier) drainOnShutdown(first *EventPayload) {
+	if first == nil && len(w.queue) == 0 {
 		return
 	}
 	drainCtx, cancel := context.WithTimeout(context.Background(), w.shutdownDrainTimeout)
 	defer cancel()
+	if first != nil {
+		w.handlePayload(drainCtx, *first, 1)
+	}
 	for {
 		select {
 		case <-drainCtx.Done():

@@ -1,0 +1,259 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package nodehealth
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+	"github.com/scclabs/nodehealth/internal/metrics"
+	"github.com/scclabs/nodehealth/internal/notify"
+)
+
+func (r *NodeReportReconciler) applyDiagnosticVerdict(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	node *corev1.Node,
+	job *batchv1.Job,
+	eff ResolvedPolicy,
+	prof DiagnosticProfileConfig,
+	now time.Time,
+) (ctrl.Result, error) {
+	isVerify := report.Spec.Action == nhv1alpha1.ActionVerify
+	passed, metric, allMetrics, evalMsg, evalErr := r.evaluateDiagnosticOutput(ctx, job.Namespace, job.Name, prof, isVerify)
+	if evalErr != nil {
+		return ctrl.Result{}, evalErr
+	}
+	report.Status.Metric = metric //nolint:staticcheck // Backward-compatible v1alpha1 mirror of Metrics[last].
+	report.Status.Metrics = allMetrics
+
+	observeDuration := func(verdict string) {
+		if job != nil && !job.CreationTimestamp.IsZero() {
+			metrics.DiagnosticDurationSeconds.WithLabelValues(verdict).Observe(now.Sub(job.CreationTimestamp.Time).Seconds())
+		}
+	}
+
+	// Re-check node in case Layer 1 applied a permanent unhealthy taint mid-diagnosis.
+	var freshNode corev1.Node
+	if err := r.Get(ctx, types.NamespacedName{Name: node.Name}, &freshNode); err == nil {
+		node = &freshNode
+	} else if !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+
+	if isVerify {
+		if passed {
+			orig := node.DeepCopy()
+			removedUnhealthy := RemoveTaint(node, r.unhealthyKey())
+			removedSuspected := RemoveTaint(node, r.suspectedKey())
+			clearedAnn := ClearQuarantineAnnotations(node)
+			if removedUnhealthy || removedSuspected || clearedAnn {
+				if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			metrics.RecordQuarantineAction("L3", "clear_taint", report.Spec.Reason, false)
+			metrics.DiagnosticsTotal.WithLabelValues("cleared").Inc()
+			observeDuration("cleared")
+			r.notify(notify.EventPayload{
+				Event:     notify.EventNodeRecovered,
+				Timestamp: now.UTC(),
+				Policy:    eff.PolicyName,
+				Node:      node.Name,
+				Layer:     "L3",
+				Reason:    report.Spec.Reason,
+				Report:    report.Name,
+				Metric:    metric,
+				Message:   evalMsg,
+			})
+			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "VerifiedCleared", evalMsg, now, false)
+		}
+		metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
+		observeDuration("confirmed_unhealthy")
+		r.notify(notify.EventPayload{
+			Event:     notify.EventDiagnosticFailed,
+			Timestamp: now.UTC(),
+			Policy:    eff.PolicyName,
+			Node:      node.Name,
+			Layer:     "L3",
+			Reason:    report.Spec.Reason,
+			Report:    report.Name,
+			Metric:    metric,
+			Message:   evalMsg,
+		})
+		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "ThresholdFailed", evalMsg, now, false)
+	}
+
+	if passed && !HasTaint(node, r.unhealthyKey()) {
+		orig := node.DeepCopy()
+		removed := RemoveTaint(node, r.suspectedKey())
+		clearedAnn := ClearQuarantineAnnotations(node)
+		RecordDiagnosticClear(node, now, eff.FlappingWindow, max(eff.MaxDiagnosticsPerWindow, 10))
+		if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+			return ctrl.Result{}, err
+		}
+		if removed || clearedAnn {
+			metrics.RecordQuarantineAction("L3", "clear_taint", report.Spec.Reason, false)
+		}
+		metrics.DiagnosticsTotal.WithLabelValues("cleared").Inc()
+		observeDuration("cleared")
+		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "Cleared", evalMsg, now, true)
+	}
+
+	if passed && HasTaint(node, r.unhealthyKey()) {
+		orig := node.DeepCopy()
+		if RemoveTaint(node, r.suspectedKey()) {
+			if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
+		observeDuration("confirmed_unhealthy")
+		msg := fmt.Sprintf("Diagnostic passed, but node %s holds permanent taint %s", node.Name, r.unhealthyKey())
+		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "AlreadyUnhealthy", msg, now, true)
+	}
+
+	if err := r.escalateNode(ctx, node, report.Spec.Reason, "L3/nodereport/"+report.Name, now); err != nil {
+		return ctrl.Result{}, err
+	}
+	metrics.RecordQuarantineAction("L3", "escalate_unhealthy", report.Spec.Reason, false)
+	metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
+	observeDuration("confirmed_unhealthy")
+	r.notify(notify.EventPayload{
+		Event:     notify.EventDiagnosticFailed,
+		Timestamp: now.UTC(),
+		Policy:    eff.PolicyName,
+		Node:      node.Name,
+		Layer:     "L3",
+		Reason:    report.Spec.Reason,
+		Report:    report.Name,
+		Metric:    metric,
+		Message:   evalMsg,
+	})
+	return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "ThresholdFailed", evalMsg, now, true)
+}
+
+func (r *NodeReportReconciler) evaluateDiagnosticOutput(
+	ctx context.Context,
+	namespace, jobName string,
+	prof DiagnosticProfileConfig,
+	isVerify bool,
+) (bool, *nhv1alpha1.DiagnosticMetric, []nhv1alpha1.DiagnosticMetric, string, error) {
+	needMetrics := len(prof.MetricRules) > 0 || prof.MinMetricValue > 0
+	var parsed *nhv1alpha1.DiagnosticMetric
+	var allMetrics []nhv1alpha1.DiagnosticMetric
+	if r.LogReader != nil {
+		var pods corev1.PodList
+		if err := r.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{
+			ManagedByLabel: ManagedByValue,
+			"job-name":     jobName,
+		}); err != nil {
+			if needMetrics {
+				return false, nil, nil, "", err
+			}
+		} else if len(pods.Items) > 0 {
+			podName := selectDiagnosticPod(pods.Items)
+			raw, logErr := r.LogReader(ctx, namespace, podName, diagnosticContainerName)
+			if logErr != nil {
+				if needMetrics && !apierrors.IsNotFound(logErr) {
+					return false, nil, nil, "", logErr
+				}
+			} else if raw != "" {
+				allMetrics = ParseAllDiagnosticMetrics(raw)
+				if len(allMetrics) > 0 {
+					m := allMetrics[len(allMetrics)-1]
+					parsed = &m
+				}
+			}
+		}
+	}
+	clearDesc := "suspected taint cleared"
+	if isVerify {
+		clearDesc = "unhealthy taint cleared"
+	}
+	if len(prof.MetricRules) > 0 {
+		passed, msg := evaluateMetricRules(allMetrics, prof.MetricRules, clearDesc)
+		return passed, parsed, allMetrics, msg, nil
+	}
+	if prof.MinMetricValue <= 0 {
+		return true, parsed, allMetrics, fmt.Sprintf("Diagnostic job passed; %s", clearDesc), nil
+	}
+	opSymbol := MetricOperatorSymbol(prof.MetricOperator)
+	if parsed == nil {
+		return false, nil, allMetrics, fmt.Sprintf("Diagnostic job produced no parseable metric (required %s %.2f)", opSymbol, prof.MinMetricValue), nil
+	}
+	val, ok := ParseFloat(parsed.Value)
+	if !ok || !CompareMetric(val, prof.MinMetricValue, prof.MetricOperator) {
+		return false, parsed, allMetrics, fmt.Sprintf("Diagnostic metric %s=%s %s failed threshold (%s %.2f); node quarantined",
+			parsed.Name, parsed.Value, parsed.Unit, opSymbol, prof.MinMetricValue), nil
+	}
+	return true, parsed, allMetrics, fmt.Sprintf("Diagnostic metric %s=%s %s met threshold (%s %.2f); %s",
+		parsed.Name, parsed.Value, parsed.Unit, opSymbol, prof.MinMetricValue, clearDesc), nil
+}
+
+func evaluateMetricRules(allMetrics []nhv1alpha1.DiagnosticMetric, rules []CompiledMetricRule, clearDesc string) (bool, string) {
+	observed := make(map[string]nhv1alpha1.DiagnosticMetric, len(allMetrics))
+	for _, m := range allMetrics {
+		observed[m.Name] = m
+	}
+	var failures []string
+	for _, rule := range rules {
+		sym := MetricOperatorSymbol(rule.Operator)
+		m, found := observed[rule.Name]
+		if !found {
+			if rule.Required {
+				failures = append(failures, fmt.Sprintf("%s missing (required %s %.2f)", rule.Name, sym, rule.Threshold))
+			}
+			continue
+		}
+		val, ok := ParseFloat(m.Value)
+		if !ok || !CompareMetric(val, rule.Threshold, rule.Operator) {
+			valDesc := strings.TrimSpace(fmt.Sprintf("%s=%s %s", m.Name, m.Value, m.Unit))
+			failures = append(failures, fmt.Sprintf("%s failed (%s %.2f)", valDesc, sym, rule.Threshold))
+		}
+	}
+	if len(failures) > 0 {
+		return false, fmt.Sprintf("Diagnostic metric rules failed (%s); node quarantined", strings.Join(failures, "; "))
+	}
+	return true, fmt.Sprintf("Diagnostic met all %d metric rules; %s", len(rules), clearDesc)
+}
+
+func selectDiagnosticPod(pods []corev1.Pod) string {
+	best := &pods[0]
+	for i := range pods {
+		p := &pods[i]
+		if p.Status.Phase == corev1.PodSucceeded && best.Status.Phase != corev1.PodSucceeded {
+			best = p
+			continue
+		}
+		if p.Status.Phase == best.Status.Phase && p.CreationTimestamp.After(best.CreationTimestamp.Time) {
+			best = p
+		}
+	}
+	return best.Name
+}

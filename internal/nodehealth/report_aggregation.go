@@ -1,0 +1,359 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package nodehealth
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+	"github.com/scclabs/nodehealth/internal/metrics"
+	"github.com/scclabs/nodehealth/internal/notify"
+)
+
+func (r *NodeReportReconciler) reconcileSuspectedPreflight(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	now time.Time,
+) (bool, ctrl.Result, error) {
+	// Reports already in BlockedByBudget have passed multi-task aggregation and
+	// are waiting for quarantine budget capacity; do not expire them as
+	// AggregationExpired while waiting on budget retries.
+	if report.Status.Phase != nhv1alpha1.ReportPhaseBlockedByBudget {
+		done, res, err := r.reconcileAggregation(ctx, report, beforeStatus, eff, now)
+		if done || err != nil {
+			return true, res, err
+		}
+	}
+
+	if eff.DiagnosticCooldown > 0 {
+		if lastCleared, ok := LastClearedAt(node); ok && now.Sub(lastCleared) < eff.DiagnosticCooldown {
+			msg := fmt.Sprintf("Node %s is in diagnostic cooldown (%s remaining)", node.Name, eff.DiagnosticCooldown-now.Sub(lastCleared))
+			return true, ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared,
+				"InCooldown", msg, now, false)
+		}
+	}
+
+	if eff.MaxDiagnosticsPerWindow > 0 && eff.FlappingWindow > 0 {
+		recent := RecentDiagnosticCount(node, now, eff.FlappingWindow)
+		if recent >= eff.MaxDiagnosticsPerWindow {
+			metrics.NodeFlappingTotal.Inc()
+			msg := fmt.Sprintf("Node %s reached flapping threshold (%d diagnostics within %s); skipping automatic quarantine",
+				node.Name, recent, eff.FlappingWindow)
+			r.event(report, corev1.EventTypeWarning, "NodeFlappingDetected", msg)
+			r.notify(notify.EventPayload{
+				Event:     notify.EventNodeFlappingDetected,
+				Timestamp: now.UTC(),
+				Policy:    eff.PolicyName,
+				Node:      node.Name,
+				Layer:     "L2",
+				Reason:    report.Spec.Reason,
+				Report:    report.Name,
+				Message:   msg,
+			})
+			log.FromContext(ctx).Info("Detected flapping Node diagnostics",
+				"node", node.Name, "report", report.Name, "recentDiagnostics", recent, "window", eff.FlappingWindow)
+			return true, ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared,
+				"FlappingDetected", msg, now, false)
+		}
+	}
+
+	return false, ctrl.Result{}, nil
+}
+
+func (r *NodeReportReconciler) checkBudgetAndDryRun(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	now time.Time,
+) (bool, ctrl.Result, error) {
+	ok, budgetReason, err := eff.Budget.CanQuarantine(node)
+	if err != nil {
+		return true, ctrl.Result{}, err
+	}
+	if !ok {
+		metrics.BudgetBlocksTotal.Inc()
+		report.Status.Phase = nhv1alpha1.ReportPhaseBlockedByBudget
+		report.Status.Message = budgetReason
+		r.setReadyCondition(report, metav1.ConditionFalse, "BlockedByBudget", budgetReason)
+		r.event(report, corev1.EventTypeWarning, "QuarantineBlockedByBudget", budgetReason)
+		r.notify(notify.EventPayload{
+			Event:     notify.EventQuarantineBlockedByBudget,
+			Timestamp: now.UTC(),
+			Policy:    eff.PolicyName,
+			Node:      node.Name,
+			Layer:     "L2",
+			Reason:    report.Spec.Reason,
+			Report:    report.Name,
+			Message:   budgetReason,
+		})
+		if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
+			return true, ctrl.Result{}, err
+		}
+		return true, ctrl.Result{RequeueAfter: budgetRetryRequeue}, nil
+	}
+
+	if r.DryRun || eff.DryRun {
+		eff.Budget.ReleaseReservation(node.Name)
+		metrics.RecordQuarantineAction("L2", "taint_suspected", report.Spec.Reason, true)
+		msg := fmt.Sprintf("Dry-run: would quarantine node %s (reason=%s)", node.Name, report.Spec.Reason)
+		report.Status.Phase = nhv1alpha1.ReportPhasePending
+		report.Status.Message = msg
+		r.setReadyCondition(report, metav1.ConditionFalse, "DryRun", msg)
+		r.event(report, corev1.EventTypeNormal, "DryRunNodeQuarantine", msg)
+		log.FromContext(ctx).Info("Dry-run skipping quarantine mutation on Node",
+			"node", node.Name, "report", report.Name, "reason", report.Spec.Reason, "policy", eff.PolicyName)
+		return true, ctrl.Result{}, r.updateStatusIfChanged(ctx, beforeStatus, report)
+	}
+
+	return false, ctrl.Result{}, nil
+}
+
+func (r *NodeReportReconciler) reconcileConfirmedImmediate(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	now time.Time,
+) (ctrl.Result, error) {
+	if err := r.escalateNode(ctx, node, report.Spec.Reason, "L2/nodereport/"+report.Name, now); err != nil {
+		eff.Budget.ReleaseReservation(node.Name)
+		return ctrl.Result{}, err
+	}
+	metrics.RecordQuarantineAction("L2", "escalate_unhealthy", report.Spec.Reason, false)
+	msg := fmt.Sprintf("Confirmed fault (%s); applied %s taint", report.Spec.Reason, r.unhealthyKey())
+	r.notify(notify.EventPayload{
+		Event:     notify.EventNodeQuarantined,
+		Timestamp: now.UTC(),
+		Policy:    eff.PolicyName,
+		Node:      node.Name,
+		Layer:     "L3",
+		Reason:    report.Spec.Reason,
+		Report:    report.Name,
+		Message:   msg,
+	})
+	return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "ConfirmedUnhealthy", msg, now, true)
+}
+
+func (r *NodeReportReconciler) listReportsForNode(ctx context.Context, nodeName string) ([]nhv1alpha1.NodeReport, error) {
+	var list nhv1alpha1.NodeReportList
+	if r.UseNodeIndex {
+		if err := r.List(ctx, &list, client.MatchingFields{NodeNameIndexField: nodeName}); err != nil {
+			return nil, err
+		}
+		return list.Items, nil
+	}
+	if err := r.List(ctx, &list); err != nil {
+		return nil, err
+	}
+	out := make([]nhv1alpha1.NodeReport, 0, len(list.Items))
+	for i := range list.Items {
+		if list.Items[i].Spec.NodeName == nodeName {
+			out = append(out, list.Items[i])
+		}
+	}
+	return out, nil
+}
+
+func effectiveMinDistinctTasks(eff ResolvedPolicy) int {
+	if eff.MinDistinctTasks > 0 {
+		return eff.MinDistinctTasks
+	}
+	return defaultMinDistinctTasks
+}
+
+func effectiveAggregationWindow(eff ResolvedPolicy) time.Duration {
+	if eff.AggregationWindow > 0 {
+		return eff.AggregationWindow
+	}
+	return defaultAggregationWin
+}
+
+func (r *NodeReportReconciler) reconcileAggregation(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	eff ResolvedPolicy,
+	now time.Time,
+) (bool, ctrl.Result, error) {
+	win := effectiveAggregationWindow(eff)
+	if !report.CreationTimestamp.IsZero() && now.Sub(report.CreationTimestamp.Time) > win {
+		err := r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "AggregationExpired",
+			fmt.Sprintf("Aggregation window (%s) elapsed without reaching distinct task threshold", win), now, false)
+		return true, ctrl.Result{}, err
+	}
+	distinct, err := r.countDistinctTasks(ctx, report.Spec.NodeName, win, now)
+	if err != nil {
+		return true, ctrl.Result{}, err
+	}
+	report.Status.DistinctTasks = int32(distinct)
+	minTasks := effectiveMinDistinctTasks(eff)
+	if distinct < minTasks {
+		report.Status.Phase = nhv1alpha1.ReportPhasePending
+		report.Status.Message = fmt.Sprintf("Waiting for %d distinct task reports (%d/%d within %s)",
+			minTasks, distinct, minTasks, win)
+		r.setReadyCondition(report, metav1.ConditionFalse, "AwaitingAggregation", report.Status.Message)
+		if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
+			return true, ctrl.Result{}, err
+		}
+		requeue := win
+		if !report.CreationTimestamp.IsZero() {
+			if rem := report.CreationTimestamp.Add(win).Sub(now); rem > 0 {
+				requeue = rem
+			} else {
+				requeue = time.Second
+			}
+		}
+		return true, ctrl.Result{RequeueAfter: requeue}, nil
+	}
+	return false, ctrl.Result{}, nil
+}
+
+func (r *NodeReportReconciler) finishReport(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	phase nhv1alpha1.NodeReportPhase,
+	reason, msg string,
+	now time.Time,
+	settleSiblings bool,
+) error {
+	report.Status.Phase = phase
+	report.Status.Message = msg
+	report.Status.CompletedAt = &metav1.Time{Time: now}
+	r.setReadyCondition(report, metav1.ConditionTrue, reason, msg)
+	eventType := corev1.EventTypeNormal
+	eventReason := "NodeCleared"
+	if phase == nhv1alpha1.ReportPhaseConfirmedUnhealthy {
+		eventType = corev1.EventTypeWarning
+		eventReason = "NodeConfirmedUnhealthy"
+	}
+	r.event(report, eventType, eventReason, msg)
+	if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
+		return err
+	}
+	if err := r.removeFinalizer(ctx, report); err != nil {
+		return err
+	}
+	if settleSiblings {
+		return r.settleSiblingReports(ctx, report, reason, now)
+	}
+	return nil
+}
+
+func (r *NodeReportReconciler) applySettledStatus(sib, settled *nhv1alpha1.NodeReport, reason string, now time.Time) {
+	sib.Status.Phase = settled.Status.Phase
+	sib.Status.Message = fmt.Sprintf("Settled with report %s: %s", settled.Name, settled.Status.Message)
+	sib.Status.DiagnosticJob = settled.Status.DiagnosticJob
+	sib.Status.Metric = settled.Status.Metric //nolint:staticcheck // Backward-compatible v1alpha1 mirror of Metrics[last].
+	sib.Status.Metrics = settled.Status.Metrics
+	sib.Status.CompletedAt = &metav1.Time{Time: now}
+	r.setReadyCondition(sib, metav1.ConditionTrue, reason, sib.Status.Message)
+}
+
+// settleSiblingReports resolves all non-terminal Pending/Diagnosing reports for
+// the same node so earlier reports never stay stuck or re-quarantine a cleared node.
+func (r *NodeReportReconciler) settleSiblingReports(
+	ctx context.Context,
+	settled *nhv1alpha1.NodeReport,
+	reason string,
+	now time.Time,
+) error {
+	items, err := r.listReportsForNode(ctx, settled.Spec.NodeName)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		sib := &items[i]
+		if sib.Name == settled.Name || sib.Status.Phase.IsTerminal() || !sib.DeletionTimestamp.IsZero() {
+			continue
+		}
+		r.applySettledStatus(sib, settled, reason, now)
+		if err := r.Status().Update(ctx, sib); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if apierrors.IsConflict(err) {
+				var fresh nhv1alpha1.NodeReport
+				if getErr := r.Get(ctx, types.NamespacedName{Name: sib.Name}, &fresh); getErr != nil {
+					if apierrors.IsNotFound(getErr) {
+						continue
+					}
+					return getErr
+				}
+				if fresh.Status.Phase.IsTerminal() || !fresh.DeletionTimestamp.IsZero() {
+					_ = r.removeFinalizer(ctx, &fresh)
+					continue
+				}
+				r.applySettledStatus(&fresh, settled, reason, now)
+				if retryErr := r.Status().Update(ctx, &fresh); retryErr != nil {
+					if apierrors.IsNotFound(retryErr) || apierrors.IsConflict(retryErr) {
+						continue
+					}
+					return retryErr
+				}
+				_ = r.removeFinalizer(ctx, &fresh)
+				continue
+			}
+			return err
+		}
+		_ = r.removeFinalizer(ctx, sib)
+	}
+	return nil
+}
+
+func (r *NodeReportReconciler) countDistinctTasks(ctx context.Context, nodeName string, win time.Duration, now time.Time) (int, error) {
+	items, err := r.listReportsForNode(ctx, nodeName)
+	if err != nil {
+		return 0, err
+	}
+	cutoff := now.Add(-win)
+	seen := map[string]struct{}{}
+	for i := range items {
+		item := &items[i]
+		if item.Status.Phase == nhv1alpha1.ReportPhaseCleared || !item.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if !item.CreationTimestamp.IsZero() && item.CreationTimestamp.Time.Before(cutoff) {
+			continue
+		}
+		key := strings.TrimSpace(item.Spec.TaskRef)
+		if key == "" {
+			// Collapse reports without a TaskRef into a single bucket so
+			// empty-TaskRef reports cannot bypass MinDistinctTasks >= 2.
+			key = "_unspecified"
+		}
+		seen[key] = struct{}{}
+	}
+	return len(seen), nil
+}

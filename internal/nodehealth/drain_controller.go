@@ -40,13 +40,13 @@ import (
 
 const (
 	// DrainStateAnnotation records the current drain lifecycle state on a Node.
-	DrainStateAnnotation = "nodehealth.scclabs.dev/drain-state"
+	DrainStateAnnotation = DefaultAnnotationPrefix + "drain-state"
 
 	// DrainStartedAtAnnotation records the RFC3339 timestamp when draining started.
-	DrainStartedAtAnnotation = "nodehealth.scclabs.dev/drain-started-at"
+	DrainStartedAtAnnotation = DefaultAnnotationPrefix + "drain-started-at"
 
 	// NoDrainPodAnnotation skips evicting a Pod when set to "true".
-	NoDrainPodAnnotation = "nodehealth.scclabs.dev/no-drain"
+	NoDrainPodAnnotation = DefaultAnnotationPrefix + "no-drain"
 
 	// PodNodeNameIndexField is the field index key for listing Pods by spec.nodeName.
 	PodNodeNameIndexField = "spec.nodeName"

@@ -32,6 +32,9 @@ import (
 )
 
 const (
+	// DefaultAnnotationPrefix is the common label/annotation prefix owned by nodehealth.
+	DefaultAnnotationPrefix = "nodehealth.scclabs.dev/"
+
 	// DefaultUnhealthyTaintKey is applied to confirmed unhealthy nodes.
 	DefaultUnhealthyTaintKey = "scclabs.dev/node-unhealthy"
 
@@ -39,44 +42,44 @@ const (
 	DefaultSuspectedTaintKey = "scclabs.dev/node-suspected"
 
 	// ReportLabel links a diagnostic batch Job and its Pod back to the owning NodeReport.
-	ReportLabel = "nodehealth.scclabs.dev/report"
+	ReportLabel = DefaultAnnotationPrefix + "report"
 
 	// NodeLabel identifies the target Node of a diagnostic batch Job for per-node deduplication.
-	NodeLabel = "nodehealth.scclabs.dev/node"
+	NodeLabel = DefaultAnnotationPrefix + "node"
 
 	// ManagedByLabel scopes the controller-runtime cache for diagnostic Jobs and Pods.
-	ManagedByLabel = "nodehealth.scclabs.dev/managed-by"
+	ManagedByLabel = DefaultAnnotationPrefix + "managed-by"
 
 	// ManagedByValue is the value of ManagedByLabel on controller-owned diagnostic objects.
 	ManagedByValue = "nodehealth-controller"
 
 	// ReportFinalizer ensures suspected taints are cleaned up if an active report is deleted.
-	ReportFinalizer = "nodehealth.scclabs.dev/finalizer"
+	ReportFinalizer = DefaultAnnotationPrefix + "finalizer"
 
 	// TaintValueTrue is the default value written to quarantine taints.
 	TaintValueTrue = "true"
 
 	// ExemptAnnotation exempts a node from automatic L1/L2/L3 quarantine when set to "true".
-	ExemptAnnotation = "nodehealth.scclabs.dev/exempt"
+	ExemptAnnotation = DefaultAnnotationPrefix + "exempt"
 
 	// AutoVerifyAnnotation requests an automatic post-onboarding Verify NodeReport
 	// when a node joins with the permanent unhealthy taint and --enable-auto-verify is set.
-	AutoVerifyAnnotation = "nodehealth.scclabs.dev/auto-verify"
+	AutoVerifyAnnotation = DefaultAnnotationPrefix + "auto-verify"
 
 	// QuarantineReasonAnnotation records the fault reason that triggered node quarantine.
-	QuarantineReasonAnnotation = "nodehealth.scclabs.dev/quarantine-reason"
+	QuarantineReasonAnnotation = DefaultAnnotationPrefix + "quarantine-reason"
 
 	// QuarantineSourceAnnotation records the controller layer or report that triggered quarantine.
-	QuarantineSourceAnnotation = "nodehealth.scclabs.dev/quarantine-source"
+	QuarantineSourceAnnotation = DefaultAnnotationPrefix + "quarantine-source"
 
 	// QuarantinedAtAnnotation records the RFC3339 timestamp when quarantine was applied.
-	QuarantinedAtAnnotation = "nodehealth.scclabs.dev/quarantined-at"
+	QuarantinedAtAnnotation = DefaultAnnotationPrefix + "quarantined-at"
 
 	// LastClearedAtAnnotation records the RFC3339 timestamp of the last Cleared diagnostic verdict.
-	LastClearedAtAnnotation = "nodehealth.scclabs.dev/last-cleared-at"
+	LastClearedAtAnnotation = DefaultAnnotationPrefix + "last-cleared-at"
 
 	// DiagHistoryAnnotation stores comma-separated RFC3339 timestamps of recent diagnostic clearances.
-	DiagHistoryAnnotation = "nodehealth.scclabs.dev/diag-history"
+	DiagHistoryAnnotation = DefaultAnnotationPrefix + "diag-history"
 
 	controlPlaneRoleLabel = "node-role.kubernetes.io/control-plane"
 	legacyMasterRoleLabel = "node-role.kubernetes.io/master"
