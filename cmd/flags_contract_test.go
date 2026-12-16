@@ -155,6 +155,26 @@ func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
 		t.Fatal("expected validateAndParseConfig to reject negative diagnostic-run-as-user")
 	}
 
+	// Verify boundary-safe image prefix matching rejects subdomain/repo confusion.
+	confuseCfg := cfg
+	confuseCfg.diagnosticImage = "ghcr.io/scclabs-evil/diag:v1"
+	confuseCfg.allowedDiagnosticImagePrefixes = "ghcr.io/scclabs"
+	if _, err := validateAndParseConfig(confuseCfg); err == nil {
+		t.Fatalf("expected validateAndParseConfig to reject prefix-confusion image %q", confuseCfg.diagnosticImage)
+	}
+
+	// Verify duplicate taint keys and negative durations are rejected at startup.
+	dupTaintCfg := cfg
+	dupTaintCfg.suspectedTaintKey = dupTaintCfg.unhealthyTaintKey
+	if _, err := validateAndParseConfig(dupTaintCfg); err == nil {
+		t.Fatal("expected validateAndParseConfig to reject identical unhealthy and suspected taint keys")
+	}
+	negTTLCfg := cfg
+	negTTLCfg.reportTTL = -1
+	if _, err := validateAndParseConfig(negTTLCfg); err == nil {
+		t.Fatal("expected validateAndParseConfig to reject negative report-ttl")
+	}
+
 	// Verify shard-id and shard-count validation.
 	for _, sc := range []struct {
 		id, count int
@@ -193,9 +213,12 @@ func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
 		t.Fatalf("expected shard selector parsed, got %v", parsed.shardSel)
 	}
 
-	opts := buildManagerOptions(cfg, parsed.shardSel)
+	opts := buildManagerOptions(cfg, parsed.shardSel, parsed.shard)
 	if opts.LeaderElectionID != "custom-lock.scclabs.dev-shard-2" {
 		t.Fatalf("expected LeaderElectionID=%q, got %q", "custom-lock.scclabs.dev-shard-2", opts.LeaderElectionID)
+	}
+	if opts.GracefulShutdownTimeout == nil || *opts.GracefulShutdownTimeout <= 0 {
+		t.Fatalf("expected positive GracefulShutdownTimeout, got %v", opts.GracefulShutdownTimeout)
 	}
 	if opts.Metrics.CertDir != "/etc/nodehealth/metrics-certs" {
 		t.Fatalf("expected Metrics.CertDir=/etc/nodehealth/metrics-certs, got %q", opts.Metrics.CertDir)

@@ -711,18 +711,33 @@ func TestWebhookSSRFProtection(t *testing.T) {
 			allowPrivateIPs bool
 			wantErr         bool
 		}{
-			// Cloud metadata and link-local are always blocked.
+			// Cloud metadata and link-local are always blocked (AWS, GCP, Alibaba Cloud, IPv6 IMDS).
 			{ip: "169.254.169.254", allowPrivateIPs: false, wantErr: true},
 			{ip: "169.254.169.254", allowPrivateIPs: true, wantErr: true},
+			{ip: "100.100.100.200", allowPrivateIPs: false, wantErr: true},
+			{ip: "100.100.100.200", allowPrivateIPs: true, wantErr: true},
+			{ip: "fd00:ec2::254", allowPrivateIPs: false, wantErr: true},
+			{ip: "fd00:ec2::254", allowPrivateIPs: true, wantErr: true},
 			{ip: "fe80::1", allowPrivateIPs: false, wantErr: true},
 			{ip: "fe80::1", allowPrivateIPs: true, wantErr: true},
 			{ip: "::ffff:169.254.169.254", allowPrivateIPs: true, wantErr: true},
-			// Unspecified and multicast are always blocked.
+			{ip: "::ffff:100.100.100.200", allowPrivateIPs: true, wantErr: true},
+			// NAT64, this-network, broadcast, test-net, benchmarking, and reserved are always blocked.
+			{ip: "64:ff9b::169.254.169.254", allowPrivateIPs: true, wantErr: true},
+			{ip: "64:ff9b:1::10.0.0.1", allowPrivateIPs: true, wantErr: true},
 			{ip: "0.0.0.0", allowPrivateIPs: true, wantErr: true},
+			{ip: "0.1.2.3", allowPrivateIPs: true, wantErr: true},
 			{ip: "::", allowPrivateIPs: true, wantErr: true},
 			{ip: "224.0.0.1", allowPrivateIPs: true, wantErr: true},
 			{ip: "ff02::1", allowPrivateIPs: true, wantErr: true},
-			// Loopback and private IPs blocked by default, allowed when AllowPrivateIPs=true.
+			{ip: "255.255.255.255", allowPrivateIPs: true, wantErr: true},
+			{ip: "192.0.2.1", allowPrivateIPs: true, wantErr: true},
+			{ip: "198.18.0.1", allowPrivateIPs: true, wantErr: true},
+			{ip: "240.0.0.1", allowPrivateIPs: true, wantErr: true},
+			{ip: "2001:db8::1", allowPrivateIPs: true, wantErr: true},
+			// Loopback, private, and CGNAT IPs blocked by default, allowed when AllowPrivateIPs=true.
+			{ip: "100.64.0.1", allowPrivateIPs: false, wantErr: true},
+			{ip: "100.64.0.1", allowPrivateIPs: true, wantErr: false},
 			{ip: "127.0.0.1", allowPrivateIPs: false, wantErr: true},
 			{ip: "127.0.0.1", allowPrivateIPs: true, wantErr: false},
 			{ip: "::1", allowPrivateIPs: false, wantErr: true},
@@ -1104,5 +1119,112 @@ func TestWebhookSymlinkSecretRotationSameMtimeAndSize(t *testing.T) {
 
 	if got := string(rs.current(logr.Discard(), testWebhookURL)); got != "secret-bbbb" {
 		t.Fatalf("rotated symlink secret = %q, want secret-bbbb", got)
+	}
+}
+
+func TestWebhookSecretLimitsCRLFAndLiveMetricsProviders(t *testing.T) {
+	dir := t.TempDir()
+
+	// Oversized secret file (>64KiB) must be rejected.
+	bigPath := filepath.Join(dir, "oversized")
+	if err := os.WriteFile(bigPath, make([]byte, maxSecretFileBytes+64), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewWebhookNotifier(WebhookConfig{URL: testWebhookURL, SecretFile: bigPath}); err == nil {
+		t.Fatal("expected error for oversized secret file")
+	}
+
+	// Auth header containing embedded CRLF must be rejected.
+	crlfPath := filepath.Join(dir, "crlf-auth")
+	if err := os.WriteFile(crlfPath, []byte("Bearer good\r\nX-Injected: evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewWebhookNotifier(WebhookConfig{URL: testWebhookURL, AuthHeaderFile: crlfPath}); err == nil {
+		t.Fatal("expected error for auth header file containing embedded CRLF")
+	}
+
+	// Verify WebhookQueueLength and WebhookCircuitOpen reflect live state transitions.
+	var failReq atomic.Bool
+	failReq.Store(true)
+	sentCh := make(chan string, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if failReq.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	n, err := NewWebhookNotifier(WebhookConfig{
+		URL:                     srv.URL,
+		AllowHTTP:               true,
+		AllowPrivateIPs:         true,
+		MaxAttempts:             1,
+		InitialBackoff:          time.Millisecond,
+		CircuitFailureThreshold: 2,
+		CircuitCooldown:         time.Minute,
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+		OnSent: func(_, result string) { sentCh <- result },
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	n.Notify(EventPayload{Event: EventNodeQuarantined, Node: "n-1"})
+	if got := n.WebhookQueueLength(); got != 1 {
+		t.Fatalf("WebhookQueueLength = %d before Start, want 1", got)
+	}
+	if n.WebhookCircuitOpen() {
+		t.Fatal("expected WebhookCircuitOpen=false initially")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- n.Start(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Start error: %v", err)
+		}
+	}()
+
+	n.Notify(EventPayload{Event: EventNodeQuarantined, Node: "n-2"})
+	for range 2 {
+		select {
+		case res := <-sentCh:
+			if res != ResultFailed {
+				t.Fatalf("expected failed result, got %q", res)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for failed webhook results")
+		}
+	}
+	if !n.WebhookCircuitOpen() {
+		t.Fatal("expected WebhookCircuitOpen=true after hitting CircuitFailureThreshold")
+	}
+
+	// Advance past cooldown and let probe succeed -> circuit closes.
+	failReq.Store(false)
+	mu.Lock()
+	now = now.Add(2 * time.Minute)
+	mu.Unlock()
+	n.Notify(EventPayload{Event: EventNodeQuarantined, Node: "n-3"})
+	select {
+	case res := <-sentCh:
+		if res != ResultSucceeded {
+			t.Fatalf("expected succeeded probe result, got %q", res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for recovery probe")
+	}
+	if n.WebhookCircuitOpen() {
+		t.Fatal("expected WebhookCircuitOpen=false after successful recovery probe")
 	}
 }

@@ -410,7 +410,7 @@ func TestB19AndB20MixedPoolDefaultIsolationAndOwnerPruning(t *testing.T) {
 
 	// B20: ReindexNodes prunes stale nodeOwners entries for deleted nodes.
 	store.ReindexNodes([]corev1.Node{*h1, *fb1})
-	if _, exists := store.nodeOwners.Load("cpu1"); exists {
+	if store.hasCachedOwner("cpu1") {
 		t.Fatal("expected deleted node cpu1 pruned from nodeOwners after ReindexNodes")
 	}
 
