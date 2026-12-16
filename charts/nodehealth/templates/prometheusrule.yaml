@@ -23,7 +23,7 @@ spec:
             summary: NodeHealth quarantine budget circuit breaker triggered
             description: NodeHealth blocked one or more node quarantine attempts in the last 15 minutes because the blast-radius budget limit was reached.
         - alert: NodeHealthQuarantineBudgetNearLimit
-          expr: nodehealth_budget_limit > 0 and (sum(nodehealth_quarantined_nodes) / nodehealth_budget_limit) >= 0.8
+          expr: nodehealth_budget_limit > 0 and (sum without (state) (nodehealth_quarantined_nodes) / nodehealth_budget_limit) >= 0.8
           for: 10m
           labels:
             severity: warning

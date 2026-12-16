@@ -1218,3 +1218,87 @@ func TestPolicyDiagnosticProfileRuntimeClassAndLimits(t *testing.T) {
 		})
 	}
 }
+
+func TestPolicyInformerAddAndDeleteStillTriggerReindexInReconciler(t *testing.T) {
+	s := testScheme(t)
+	defaults := ResolvedPolicy{
+		Budget: QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+	}
+	store := NewPolicyStore(defaults, nil)
+
+	n1 := &corev1.Node{Name: "gpu-1", Labels: map[string]string{testPoolKey: testPoolGPU}}
+	n2 := &corev1.Node{Name: "gpu-2", Labels: map[string]string{testPoolKey: testPoolGPU}}
+	polHigh := &nhv1alpha1.NodeHealthPolicy{
+		Name:       "pool-high",
+		Generation: 1,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			Priority:     100,
+			NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{testPoolKey: testPoolGPU}},
+		},
+	}
+	polLow := &nhv1alpha1.NodeHealthPolicy{
+		Name:       "pool-low",
+		Generation: 1,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			Priority:     50,
+			NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{testPoolKey: testPoolGPU}},
+		},
+	}
+
+	// Simulate Node informer delivering nodes before policies exist.
+	store.UpdateNode(n1)
+	store.UpdateNode(n2)
+
+	// Simulate NodeHealthPolicy informer firing OnAdd BEFORE Reconcile runs.
+	store.OnAdd(polLow, false)
+	store.OnAdd(polHigh, false)
+
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&nhv1alpha1.NodeHealthPolicy{}).
+		WithObjects(n1, n2, polHigh, polLow).
+		Build()
+
+	rec := &NodeHealthPolicyReconciler{
+		Client:   c,
+		Policies: store,
+	}
+
+	// Reconcile must still reindex cluster nodes even though OnAdd already cached Generation=1.
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{Name: polHigh.Name}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{Name: polLow.Name}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotHigh nhv1alpha1.NodeHealthPolicy
+	if err := c.Get(context.Background(), types.NamespacedName{Name: polHigh.Name}, &gotHigh); err != nil {
+		t.Fatal(err)
+	}
+	if gotHigh.Status.PoolNodes != 2 || gotHigh.Status.BudgetLimit != 1 {
+		t.Fatalf("expected pool-high PoolNodes=2 BudgetLimit=1 after informer OnAdd race, got (%d, %d)",
+			gotHigh.Status.PoolNodes, gotHigh.Status.BudgetLimit)
+	}
+	if store.NeedsReindex() {
+		t.Fatal("expected NeedsReindex=false after reindex completed")
+	}
+
+	// Simulate polHigh deletion: informer OnDelete fires BEFORE Reconcile sees NotFound.
+	if err := c.Delete(context.Background(), &gotHigh); err != nil {
+		t.Fatal(err)
+	}
+	store.OnDelete(&gotHigh)
+	if !store.NeedsReindex() {
+		t.Fatal("expected NeedsReindex=true after OnDelete with remaining policy")
+	}
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{Name: polHigh.Name}); err != nil {
+		t.Fatal(err)
+	}
+	if store.NeedsReindex() {
+		t.Fatal("expected NeedsReindex=false after NotFound reconcile reindexed remaining policies")
+	}
+	if n, _, limit := store.PolicyPoolStats(polLow.Name); n != 2 || limit != 1 {
+		t.Fatalf("expected pool-low to inherit 2 nodes (limit=1) after pool-high deleted, got (%d, %d)", n, limit)
+	}
+}
