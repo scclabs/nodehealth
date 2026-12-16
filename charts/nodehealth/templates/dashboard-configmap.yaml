@@ -1,0 +1,20 @@
+{{- if and .Values.metrics.enabled .Values.metrics.grafanaDashboard .Values.metrics.grafanaDashboard.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-nodehealth-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: nodehealth
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- with .Values.metrics.grafanaDashboard.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.metrics.grafanaDashboard.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  nodehealth-overview.json: |-
+{{ .Files.Get "dashboards/nodehealth-overview.json" | indent 4 }}
+{{- end }}

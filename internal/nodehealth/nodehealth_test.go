@@ -50,6 +50,14 @@ const (
 	testPoolCPU             = "cpu"
 	testPoolH100            = "h100"
 	testPoolA100            = "a100"
+	testPoolH100Name        = "h100-pool"
+	testPoolA100Name        = "a100-pool"
+	testPoolServing         = "serving"
+	testNodeH1001           = "h100-1"
+	testNodeInfer01         = "infer-01"
+	testAccelAMD            = "amd.com/gpu"
+	testMemLimit2Gi         = "2Gi"
+	testTmpVolName          = "tmp"
 	testXidCond             = "GPUXidError"
 	testXidTrueCond         = "GPUXidError=True"
 	testGPUHealthyFalseCond = "GPUHealthy=False"
@@ -87,6 +95,14 @@ func makeNode(name string, conds ...corev1.NodeCondition) *corev1.Node {
 	}
 }
 
+func newTestPolicyStore(defaults ResolvedPolicy, nodes ...*corev1.Node) *PolicyStore {
+	store := NewStaticPolicyStore(defaults)
+	for _, n := range nodes {
+		store.UpdateNode(n)
+	}
+	return store
+}
+
 func TestParseConditionRulesStrict(t *testing.T) {
 	rules, err := ParseConditionRules([]string{testXidCond, testGPUHealthyFalseCond, "RDMADown=True"})
 	if err != nil {
@@ -113,26 +129,35 @@ func TestDiagnosticJobNameHashesLongPrefixWithoutCollision(t *testing.T) {
 }
 
 func TestParseDiagnosticMetricJSONAndNCCL(t *testing.T) {
-	m, ok := ParseDiagnosticMetric("noise\n# Avg bus bandwidth    : 192.40 \n")
-	if !ok || m.Name != testAvgBusBandwidth || m.Value != "192.4" || m.Unit != "GB/s" {
-		t.Fatalf("unexpected NCCL parse result: %+v, ok=%v", m, ok)
+	ms := ParseAllDiagnosticMetrics("noise\n# Avg bus bandwidth    : 192.40 \n")
+	if len(ms) != 1 || ms[0].Name != testAvgBusBandwidth || ms[0].Value != "192.4" || ms[0].Unit != "GB/s" {
+		t.Fatalf("unexpected NCCL parse result: %+v", ms)
 	}
-	mj, ok := ParseDiagnosticMetric(`{"metric":{"name":"ib-bw","value":380.5,"unit":"Gb/s"}}`)
-	if !ok || mj.Name != "ib-bw" || mj.Value != "380.5" || mj.Unit != "Gb/s" {
-		t.Fatalf("unexpected JSON parse result: %+v, ok=%v", mj, ok)
+	mjs := ParseAllDiagnosticMetrics(`{"metric":{"name":"ib-bw","value":380.5,"unit":"Gb/s"}}`)
+	if len(mjs) != 1 || mjs[0].Name != "ib-bw" || mjs[0].Value != "380.5" || mjs[0].Unit != "Gb/s" {
+		t.Fatalf("unexpected JSON parse result: %+v", mjs)
 	}
 }
 
-func TestQuarantineBudgetCeilingWithZeroMinAllowed(t *testing.T) {
-	s := testScheme(t)
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(makeNode(testNode1), makeNode(testNode2), makeNode(testNode3)).Build()
-	budget := QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 0}
-	ok, reason, err := budget.CanQuarantine(context.Background(), c, makeNode(testNode1))
+func TestQuarantineBudgetCeilingWithZeroMinAllowedAndNilTrackerFailsClosed(t *testing.T) {
+	n1, n2, n3 := makeNode(testNode1), makeNode(testNode2), makeNode(testNode3)
+	tracker := NewPoolTracker(nil, DefaultUnhealthyTaintKey, DefaultSuspectedTaintKey)
+	tracker.UpdateNode(n1)
+	tracker.UpdateNode(n2)
+	tracker.UpdateNode(n3)
+	budget := QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 0, Tracker: tracker}
+	ok, reason, err := budget.CanQuarantine(n1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !ok {
 		t.Fatalf("expected 5%% ceiling on 3-node pool to allow 1 quarantine, blocked: %s", reason)
+	}
+
+	// Nil tracker must fail closed instead of scanning cluster Nodes.
+	nilBudget := QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1}
+	if allowed, _, err := nilBudget.CanQuarantine(n2); err == nil || allowed {
+		t.Fatalf("expected nil Tracker to fail closed with error, got allowed=%v err=%v", allowed, err)
 	}
 }
 
@@ -147,11 +172,14 @@ func TestNodeConditionReconcilerQuarantinesAndRequeuesOnBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &NodeConditionReconciler{
-		Client:              c,
+	store := newTestPolicyStore(ResolvedPolicy{
 		UnhealthyConditions: rules,
 		Budget:              QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
 		AutoClearHealthy:    true,
+	}, n1, n2, n3)
+	r := &NodeConditionReconciler{
+		Client:   c,
+		Policies: store,
 	}
 
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
@@ -220,14 +248,18 @@ func TestNodeReportAggregationUsesIndexAndNodeAffinity(t *testing.T) {
 		Client:              c,
 		Scheme:              s,
 		UseNodeIndex:        true,
-		MinDistinctTasks:    2,
-		AggregationWindow:   30 * time.Minute,
-		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
 		DiagnosticNamespace: defaultDiagNamespace,
-		DiagnosticImage:     testDiagImage,
-		DiagnosticCommand:   []string{"echo ok"},
-		DiagnosticGPUCount:  8,
-		MinMetricValue:      150,
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			MinDistinctTasks:  2,
+			AggregationWindow: 30 * time.Minute,
+			Budget:            QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+			DefaultProfile: DiagnosticProfileConfig{
+				Image:          testDiagImage,
+				Command:        []string{"echo ok"},
+				GPUCount:       8,
+				MinMetricValue: 150,
+			},
+		}, n1, n2),
 		LogReader: func(_ context.Context, _, _, _ string) (string, error) {
 			return `# Avg bus bandwidth    : 185.50`, nil
 		},
@@ -342,12 +374,13 @@ func TestSuspectedWithoutDiagnosticImageDoesNotQuarantine(t *testing.T) {
 		Build()
 
 	r := &NodeReportReconciler{
-		Client:           c,
-		Scheme:           s,
-		MinDistinctTasks: 1,
-		Budget:           QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
-		DiagnosticImage:  "",
-		Now:              func() time.Time { return now },
+		Client: c,
+		Scheme: s,
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			MinDistinctTasks: 1,
+			Budget:           QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		}, n1),
+		Now: func() time.Time { return now },
 	}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
 		t.Fatal(err)
@@ -380,7 +413,12 @@ func TestDeletingDiagnosingReportCleansSuspectedTaint(t *testing.T) {
 		WithObjects(n1, rep).
 		Build()
 
-	r := &NodeReportReconciler{Client: c, Scheme: s, Now: func() time.Time { return now }}
+	r := &NodeReportReconciler{
+		Client:   c,
+		Scheme:   s,
+		Policies: newTestPolicyStore(ResolvedPolicy{}, n1),
+		Now:      func() time.Time { return now },
+	}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
 		t.Fatal(err)
 	}
@@ -409,10 +447,12 @@ func TestAlreadyUnhealthyNodeNeverMarkedCleared(t *testing.T) {
 		Build()
 
 	r := &NodeReportReconciler{
-		Client:          c,
-		Scheme:          s,
-		DiagnosticImage: testDiagImage,
-		Now:             func() time.Time { return now },
+		Client: c,
+		Scheme: s,
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			DefaultProfile: DiagnosticProfileConfig{Image: testDiagImage},
+		}, n2),
+		Now: func() time.Time { return now },
 	}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep3}); err != nil {
 		t.Fatal(err)
@@ -447,11 +487,15 @@ func TestNodeReportBelowThresholdEscalates(t *testing.T) {
 	r := &NodeReportReconciler{
 		Client:              c,
 		Scheme:              s,
-		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
 		DiagnosticNamespace: defaultDiagNamespace,
-		DiagnosticImage:     testDiagImage,
-		DiagnosticCommand:   []string{"echo ok"},
-		MinMetricValue:      150,
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			Budget: QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+			DefaultProfile: DiagnosticProfileConfig{
+				Image:          testDiagImage,
+				Command:        []string{"echo ok"},
+				MinMetricValue: 150,
+			},
+		}, n2),
 		LogReader: func(_ context.Context, _, _, _ string) (string, error) {
 			return `# Avg bus bandwidth    : 42.10`, nil
 		},
@@ -514,17 +558,15 @@ func TestCollectorEmitsQuarantinedAndReportGauges(t *testing.T) {
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(&metrics.Collector{
-		NodeStats:         poolTracker,
-		ReportStats:       repTracker,
-		UnhealthyTaintKey: DefaultUnhealthyTaintKey,
-		SuspectedTaintKey: DefaultSuspectedTaintKey,
+		NodeStats:   poolTracker,
+		ReportStats: repTracker,
 	})
 	mfs, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(mfs) != 4 {
-		t.Fatalf("expected 4 metric families, got %d", len(mfs))
+	if len(mfs) != 7 {
+		t.Fatalf("expected 7 metric families (4 global + 3 per-pool), got %d", len(mfs))
 	}
 }
 
@@ -556,7 +598,12 @@ func TestDeletingReportKeepsFinalizerOnTransientNodeGetError(t *testing.T) {
 		}).
 		Build()
 
-	r := &NodeReportReconciler{Client: c, Scheme: s, Now: func() time.Time { return now }}
+	r := &NodeReportReconciler{
+		Client:   c,
+		Scheme:   s,
+		Policies: newTestPolicyStore(ResolvedPolicy{}, n1),
+		Now:      func() time.Time { return now },
+	}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err == nil {
 		t.Fatal("expected transient node Get error to be returned so finalizer is retained")
 	}
@@ -616,10 +663,14 @@ func TestDiagnosticLogReadErrorRetriesInsteadOfQuarantining(t *testing.T) {
 	r := &NodeReportReconciler{
 		Client:              c,
 		Scheme:              s,
-		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
 		DiagnosticNamespace: defaultDiagNamespace,
-		DiagnosticImage:     testDiagImage,
-		MinMetricValue:      150,
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			Budget: QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+			DefaultProfile: DiagnosticProfileConfig{
+				Image:          testDiagImage,
+				MinMetricValue: 150,
+			},
+		}, n1),
 		LogReader: func(_ context.Context, _, _, _ string) (string, error) {
 			if failLogs {
 				return "", errors.New("kubelet log stream timeout")

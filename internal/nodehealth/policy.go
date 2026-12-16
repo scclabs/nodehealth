@@ -41,17 +41,25 @@ var (
 	_ toolscache.ResourceEventHandler = (*PolicyStore)(nil)
 	_ metrics.NodeStatsProvider       = (*PolicyStore)(nil)
 	_ metrics.PoolCapacityProvider    = (*PolicyStore)(nil)
+	_ metrics.PoolBreakdownProvider   = (*PolicyStore)(nil)
 )
 
-// DefaultAcceleratorResource is the default device-plugin resource name
-// requested by diagnostic Jobs when not overridden.
-const DefaultAcceleratorResource = "nvidia.com/gpu"
+const (
+	// DefaultAcceleratorResource is the default device-plugin resource name
+	// requested by diagnostic Jobs when not overridden.
+	DefaultAcceleratorResource = "nvidia.com/gpu"
+
+	defaultPoolLabel = "default"
+	maxEnvKeyLen     = 256
+	maxEnvValueLen   = 2048
+)
 
 // PolicySecurityConfig enforces global security ceilings that NodeHealthPolicy
 // CRs may not exceed.
 type PolicySecurityConfig struct {
 	AllowHostNetwork     bool
 	AllowIPCLock         bool
+	EnableDrain          bool
 	AllowedImagePrefixes []string
 }
 
@@ -64,6 +72,14 @@ type SecurityPolicyError struct {
 // Error implements the error interface.
 func (e *SecurityPolicyError) Error() string {
 	return e.Message
+}
+
+// CompiledMetricRule holds one validated named metric threshold rule.
+type CompiledMetricRule struct {
+	Name      string
+	Operator  string
+	Threshold float64
+	Required  bool
 }
 
 // DiagnosticProfileConfig holds the compiled configuration for one diagnostic
@@ -79,12 +95,15 @@ type DiagnosticProfileConfig struct {
 	RuntimeClassName    string
 	CPULimit            string
 	MemoryLimit         string
+	TmpSizeLimit        string
 	ShmSize             string
+	Env                 map[string]string
 	ExtraResources      corev1.ResourceList
 	AllowIPCLock        bool
 	HostNetwork         bool
 	ImagePullSecrets    []string
 	TimeoutSeconds      int64
+	MetricRules         []CompiledMetricRule
 	MinMetricValue      float64
 	MetricOperator      string
 }
@@ -96,6 +115,10 @@ type ResolvedPolicy struct {
 	UnhealthyConditions     []ConditionRule
 	ConditionHoldDuration   time.Duration
 	AutoClearHealthy        bool
+	DryRun                  bool
+	DrainEnabled            bool
+	DrainTimeout            time.Duration
+	DrainSkipNamespaces     []string
 	Budget                  QuarantineBudget
 	MinDistinctTasks        int
 	AggregationWindow       time.Duration
@@ -180,6 +203,7 @@ func NewPolicyStore(defaults ResolvedPolicy, defaultTracker *PoolTracker) *Polic
 		security: PolicySecurityConfig{
 			AllowHostNetwork: defaults.DefaultProfile.HostNetwork,
 			AllowIPCLock:     defaults.DefaultProfile.AllowIPCLock,
+			EnableDrain:      defaults.DrainEnabled,
 		},
 		byName: make(map[string]*compiledPolicy),
 	}
@@ -237,8 +261,8 @@ func (s *PolicyStore) StatsVersion() uint64 {
 	return s.statsVersion.Load()
 }
 
-// NeedsReindex reports whether policy membership/priority has changed since the
-// last ReindexNodes call (including changes ingested via informer callbacks).
+// NeedsReindex reports whether policy membership or priority has changed since
+// the last ReindexNodes call (including changes ingested via informer callbacks).
 func (s *PolicyStore) NeedsReindex() bool {
 	return s.indexedPolicyVersion.Load() < s.policyVersion.Load()
 }
@@ -574,6 +598,36 @@ func (s *PolicyStore) PoolCapacity() (totalNodes, budgetLimit int) {
 	return totalNodes, budgetLimit
 }
 
+// PoolSnapshots implements metrics.PoolBreakdownProvider in lock-free O(P),
+// exposing per-pool size, quarantined node counts, and budget limits.
+func (s *PolicyStore) PoolSnapshots() []metrics.PoolSnapshot {
+	snap := s.loadSnap()
+	if len(snap.policies) == 0 {
+		total, limit := s.defaultTracker.PoolCapacity()
+		unhealthy, suspected := s.defaultTracker.QuarantinedNodeCounts()
+		return []metrics.PoolSnapshot{{
+			Pool:        defaultPoolLabel,
+			TotalNodes:  total,
+			BudgetLimit: limit,
+			Unhealthy:   unhealthy,
+			Suspected:   suspected,
+		}}
+	}
+	out := make([]metrics.PoolSnapshot, 0, len(snap.policies))
+	for _, cp := range snap.policies {
+		total, limit := cp.tracker.PoolCapacity()
+		unhealthy, suspected := cp.tracker.QuarantinedNodeCounts()
+		out = append(out, metrics.PoolSnapshot{
+			Pool:        cp.name,
+			TotalNodes:  total,
+			BudgetLimit: limit,
+			Unhealthy:   unhealthy,
+			Suspected:   suspected,
+		})
+	}
+	return out
+}
+
 func matchPolicy(policies []*compiledPolicy, node *corev1.Node) *compiledPolicy {
 	lbls := labels.Set(node.Labels)
 	for _, cp := range policies {
@@ -620,71 +674,14 @@ func (s *PolicyStore) compilePolicyLocked(pol *nhv1alpha1.NodeHealthPolicy, exis
 	resolved := s.defaults
 	resolved.PolicyName = pol.Name
 
-	if len(pol.Spec.UnhealthyConditions) > 0 {
-		rules, err := ParseConditionRules(pol.Spec.UnhealthyConditions)
-		if err != nil {
-			return nil, false, fmt.Errorf("invalid unhealthyConditions in policy %q: %w", pol.Name, err)
-		}
-		resolved.UnhealthyConditions = rules
-	}
-	if pol.Spec.ConditionHoldDuration != nil {
-		resolved.ConditionHoldDuration = pol.Spec.ConditionHoldDuration.Duration
-	}
-	if pol.Spec.AutoClearHealthy != nil {
-		resolved.AutoClearHealthy = *pol.Spec.AutoClearHealthy
+	if err := applyPolicyGeneralSpecs(pol, &resolved, s.security); err != nil {
+		return nil, false, err
 	}
 
-	budget := s.defaults.Budget
-	budget.PoolSelector = selector
-	if pol.Spec.Budget != nil {
-		if pol.Spec.Budget.MaxUnhealthyPercent != nil {
-			budget.MaxUnhealthyPercent = int(*pol.Spec.Budget.MaxUnhealthyPercent)
-		}
-		if pol.Spec.Budget.MinAllowed != nil {
-			budget.MinAllowed = int(*pol.Spec.Budget.MinAllowed)
-		}
-	}
+	budget := resolvePolicyBudget(pol, s.defaults.Budget, selector)
 
-	if pol.Spec.Aggregation != nil {
-		if pol.Spec.Aggregation.MinDistinctTasks != nil {
-			resolved.MinDistinctTasks = int(*pol.Spec.Aggregation.MinDistinctTasks)
-		}
-		if pol.Spec.Aggregation.Window != nil {
-			resolved.AggregationWindow = pol.Spec.Aggregation.Window.Duration
-		}
-	}
-
-	if pol.Spec.Cooldown != nil {
-		if pol.Spec.Cooldown.DiagnosticCooldown != nil {
-			resolved.DiagnosticCooldown = pol.Spec.Cooldown.DiagnosticCooldown.Duration
-		}
-		if pol.Spec.Cooldown.FlappingWindow != nil {
-			resolved.FlappingWindow = pol.Spec.Cooldown.FlappingWindow.Duration
-		}
-		if pol.Spec.Cooldown.MaxDiagnosticsPerWindow != nil {
-			resolved.MaxDiagnosticsPerWindow = int(*pol.Spec.Cooldown.MaxDiagnosticsPerWindow)
-		}
-	}
-
-	if pol.Spec.Diagnostics != nil {
-		profiles := make([]DiagnosticProfileConfig, 0, len(pol.Spec.Diagnostics.Profiles))
-		for _, prof := range pol.Spec.Diagnostics.Profiles {
-			cfg, err := compileDiagnosticProfile(prof, s.defaults.DefaultProfile, s.security)
-			if err != nil {
-				return nil, false, fmt.Errorf("invalid diagnostic profile %q in policy %q: %w", prof.Name, pol.Name, err)
-			}
-			profiles = append(profiles, cfg)
-		}
-		resolved.Profiles = profiles
-		if pol.Spec.Diagnostics.DefaultProfile != "" {
-			resolved.DefaultProfile.Name = pol.Spec.Diagnostics.DefaultProfile
-			for _, cfg := range profiles {
-				if cfg.Name == pol.Spec.Diagnostics.DefaultProfile {
-					resolved.DefaultProfile = cfg
-					break
-				}
-			}
-		}
+	if err := compilePolicyDiagnostics(pol, &resolved, s.defaults.DefaultProfile, s.security); err != nil {
+		return nil, false, err
 	}
 
 	var tracker *PoolTracker
@@ -712,14 +709,219 @@ func (s *PolicyStore) compilePolicyLocked(pol *nhv1alpha1.NodeHealthPolicy, exis
 	}, needsReindex, nil
 }
 
+func applyPolicyGeneralSpecs(pol *nhv1alpha1.NodeHealthPolicy, resolved *ResolvedPolicy, sec PolicySecurityConfig) error {
+	if len(pol.Spec.UnhealthyConditions) > 0 {
+		rules, err := ParseConditionRules(pol.Spec.UnhealthyConditions)
+		if err != nil {
+			return fmt.Errorf("invalid unhealthyConditions in policy %q: %w", pol.Name, err)
+		}
+		resolved.UnhealthyConditions = rules
+	}
+	if pol.Spec.ConditionHoldDuration != nil {
+		resolved.ConditionHoldDuration = pol.Spec.ConditionHoldDuration.Duration
+	}
+	if pol.Spec.AutoClearHealthy != nil {
+		resolved.AutoClearHealthy = *pol.Spec.AutoClearHealthy
+	}
+	if pol.Spec.DryRun != nil {
+		resolved.DryRun = *pol.Spec.DryRun
+	}
+	if pol.Spec.Drain != nil {
+		if err := applyPolicyDrainSpec(pol.Name, pol.Spec.Drain, resolved, sec); err != nil {
+			return err
+		}
+	}
+	if pol.Spec.Aggregation != nil {
+		if pol.Spec.Aggregation.MinDistinctTasks != nil {
+			resolved.MinDistinctTasks = int(*pol.Spec.Aggregation.MinDistinctTasks)
+		}
+		if pol.Spec.Aggregation.Window != nil {
+			resolved.AggregationWindow = pol.Spec.Aggregation.Window.Duration
+		}
+	}
+	if pol.Spec.Cooldown != nil {
+		if pol.Spec.Cooldown.DiagnosticCooldown != nil {
+			resolved.DiagnosticCooldown = pol.Spec.Cooldown.DiagnosticCooldown.Duration
+		}
+		if pol.Spec.Cooldown.FlappingWindow != nil {
+			resolved.FlappingWindow = pol.Spec.Cooldown.FlappingWindow.Duration
+		}
+		if pol.Spec.Cooldown.MaxDiagnosticsPerWindow != nil {
+			resolved.MaxDiagnosticsPerWindow = int(*pol.Spec.Cooldown.MaxDiagnosticsPerWindow)
+		}
+	}
+	return nil
+}
+
+func applyPolicyDrainSpec(policyName string, drain *nhv1alpha1.DrainSpec, resolved *ResolvedPolicy, sec PolicySecurityConfig) error {
+	if drain.Enabled != nil {
+		if *drain.Enabled && !sec.EnableDrain {
+			return &SecurityPolicyError{
+				Message: fmt.Sprintf("policy %q requests drain.enabled=true, which is disabled by controller security policy", policyName),
+			}
+		}
+		resolved.DrainEnabled = *drain.Enabled
+	}
+	if drain.Timeout != nil {
+		if drain.Timeout.Duration <= 0 {
+			return fmt.Errorf("invalid drain.timeout in policy %q: must be > 0", policyName)
+		}
+		resolved.DrainTimeout = drain.Timeout.Duration
+	}
+	if len(drain.SkipNamespaces) > 0 {
+		resolved.DrainSkipNamespaces = slices.Clone(drain.SkipNamespaces)
+	}
+	return nil
+}
+
+func resolvePolicyBudget(pol *nhv1alpha1.NodeHealthPolicy, base QuarantineBudget, selector labels.Selector) QuarantineBudget {
+	budget := base
+	budget.PoolSelector = selector
+	if pol.Spec.Budget != nil {
+		if pol.Spec.Budget.MaxUnhealthyPercent != nil {
+			budget.MaxUnhealthyPercent = int(*pol.Spec.Budget.MaxUnhealthyPercent)
+		}
+		if pol.Spec.Budget.MinAllowed != nil {
+			budget.MinAllowed = int(*pol.Spec.Budget.MinAllowed)
+		}
+	}
+	return budget
+}
+
+func compilePolicyDiagnostics(
+	pol *nhv1alpha1.NodeHealthPolicy,
+	resolved *ResolvedPolicy,
+	fallback DiagnosticProfileConfig,
+	sec PolicySecurityConfig,
+) error {
+	if pol.Spec.Diagnostics == nil {
+		return nil
+	}
+	profiles := make([]DiagnosticProfileConfig, 0, len(pol.Spec.Diagnostics.Profiles))
+	seenNames := make(map[string]struct{}, len(pol.Spec.Diagnostics.Profiles))
+	for _, prof := range pol.Spec.Diagnostics.Profiles {
+		if _, dup := seenNames[prof.Name]; dup {
+			return fmt.Errorf("duplicate diagnostic profile name %q in policy %q", prof.Name, pol.Name)
+		}
+		seenNames[prof.Name] = struct{}{}
+		cfg, err := compileDiagnosticProfile(prof, fallback, sec)
+		if err != nil {
+			return fmt.Errorf("invalid diagnostic profile %q in policy %q: %w", prof.Name, pol.Name, err)
+		}
+		profiles = append(profiles, cfg)
+	}
+	resolved.Profiles = profiles
+	if pol.Spec.Diagnostics.DefaultProfile == "" {
+		return nil
+	}
+	for _, cfg := range profiles {
+		if cfg.Name == pol.Spec.Diagnostics.DefaultProfile {
+			resolved.DefaultProfile = cfg
+			return nil
+		}
+	}
+	return fmt.Errorf("diagnostics.defaultProfile %q not found in profiles of policy %q",
+		pol.Spec.Diagnostics.DefaultProfile, pol.Name)
+}
+
 func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback DiagnosticProfileConfig, sec PolicySecurityConfig) (DiagnosticProfileConfig, error) {
+	if err := validateProfileSecurity(prof, sec); err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+
+	extraResources, err := parseProfileExtraResources(prof.ExtraResources)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+
+	cpuLimit, err := resolveProfileQuantity("cpuLimit", prof.CPULimit, fallback.CPULimit)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+	memoryLimit, err := resolveProfileQuantity("memoryLimit", prof.MemoryLimit, fallback.MemoryLimit)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+	tmpSizeLimit, err := resolveProfileQuantity("tmpSizeLimit", prof.TmpSizeLimit, fallback.TmpSizeLimit)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+	if strings.TrimSpace(prof.ShmSize) != "" {
+		if _, err := resolveProfileQuantity("shmSize", prof.ShmSize, ""); err != nil {
+			return DiagnosticProfileConfig{}, err
+		}
+	}
+
+	envMap, err := compileProfileEnv(prof.Env)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+	metricRules, err := compileMetricRules(prof.MetricRules)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+	minVal, op, err := parseLegacyProfileThreshold(prof, fallback)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+
+	timeout := prof.TimeoutSeconds
+	if timeout <= 0 {
+		timeout = fallback.TimeoutSeconds
+	}
+
+	accelRes := strings.TrimSpace(prof.AcceleratorResource)
+	if accelRes == "" {
+		accelRes = strings.TrimSpace(fallback.AcceleratorResource)
+	}
+	if accelRes == "" {
+		accelRes = DefaultAcceleratorResource
+	}
+
+	runtimeClassName := strings.TrimSpace(prof.RuntimeClassName)
+	if runtimeClassName == "" {
+		runtimeClassName = strings.TrimSpace(fallback.RuntimeClassName)
+	}
+	if runtimeClassName != "" {
+		if errs := validation.IsDNS1123Subdomain(runtimeClassName); len(errs) > 0 {
+			return DiagnosticProfileConfig{}, fmt.Errorf("invalid runtimeClassName %q: %s",
+				runtimeClassName, strings.Join(errs, "; "))
+		}
+	}
+
+	return DiagnosticProfileConfig{
+		Name:                prof.Name,
+		MatchReasons:        slices.Clone(prof.MatchReasons),
+		Image:               prof.Image,
+		Command:             slices.Clone(prof.Command),
+		Args:                slices.Clone(prof.Args),
+		GPUCount:            prof.GPUCount,
+		AcceleratorResource: accelRes,
+		RuntimeClassName:    runtimeClassName,
+		CPULimit:            cpuLimit,
+		MemoryLimit:         memoryLimit,
+		TmpSizeLimit:        tmpSizeLimit,
+		ShmSize:             strings.TrimSpace(prof.ShmSize),
+		Env:                 envMap,
+		ExtraResources:      extraResources,
+		AllowIPCLock:        prof.AllowIPCLock,
+		HostNetwork:         prof.HostNetwork,
+		ImagePullSecrets:    slices.Clone(prof.ImagePullSecrets),
+		TimeoutSeconds:      timeout,
+		MetricRules:         metricRules,
+		MinMetricValue:      minVal,
+		MetricOperator:      op,
+	}, nil
+}
+
+func validateProfileSecurity(prof nhv1alpha1.DiagnosticProfile, sec PolicySecurityConfig) error {
 	if prof.HostNetwork && !sec.AllowHostNetwork {
-		return DiagnosticProfileConfig{}, &SecurityPolicyError{
+		return &SecurityPolicyError{
 			Message: fmt.Sprintf("diagnostic profile %q requests hostNetwork=true, which is disabled by controller security policy", prof.Name),
 		}
 	}
 	if prof.AllowIPCLock && !sec.AllowIPCLock {
-		return DiagnosticProfileConfig{}, &SecurityPolicyError{
+		return &SecurityPolicyError{
 			Message: fmt.Sprintf("diagnostic profile %q requests allowIPCLock=true, which is disabled by controller security policy", prof.Name),
 		}
 	}
@@ -732,37 +934,44 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 			}
 		}
 		if !allowed {
-			return DiagnosticProfileConfig{}, &SecurityPolicyError{
+			return &SecurityPolicyError{
 				Message: fmt.Sprintf("diagnostic profile %q image %q does not match any allowed image prefix", prof.Name, prof.Image),
 			}
 		}
 	}
+	return nil
+}
 
-	var extraResources corev1.ResourceList
-	if len(prof.ExtraResources) > 0 {
-		extraResources = make(corev1.ResourceList, len(prof.ExtraResources))
-		for k, v := range prof.ExtraResources {
-			key := strings.TrimSpace(k)
-			val := strings.TrimSpace(v)
-			if key == "" || val == "" {
-				return DiagnosticProfileConfig{}, fmt.Errorf("empty extraResource key or value")
-			}
-			qty, err := resource.ParseQuantity(val)
-			if err != nil {
-				return DiagnosticProfileConfig{}, fmt.Errorf("invalid extraResource quantity for %q: %w", key, err)
-			}
-			if qty.Sign() < 0 {
-				return DiagnosticProfileConfig{}, fmt.Errorf("invalid extraResource quantity for %q: must be non-negative", key)
-			}
-			extraResources[corev1.ResourceName(key)] = qty
-		}
+func parseProfileExtraResources(raw map[string]string) (corev1.ResourceList, error) {
+	if len(raw) == 0 {
+		return nil, nil
 	}
+	extraResources := make(corev1.ResourceList, len(raw))
+	for k, v := range raw {
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		if key == "" || val == "" {
+			return nil, fmt.Errorf("empty extraResource key or value")
+		}
+		qty, err := resource.ParseQuantity(val)
+		if err != nil {
+			return nil, fmt.Errorf("invalid extraResource quantity for %q: %w", key, err)
+		}
+		if qty.Sign() < 0 {
+			return nil, fmt.Errorf("invalid extraResource quantity for %q: must be non-negative", key)
+		}
+		extraResources[corev1.ResourceName(key)] = qty
+	}
+	return extraResources, nil
+}
 
+//nolint:staticcheck // Backward-compatible v1alpha1 MinMetricValue/MetricOperator fields consolidated in v1beta1.
+func parseLegacyProfileThreshold(prof nhv1alpha1.DiagnosticProfile, fallback DiagnosticProfileConfig) (float64, string, error) {
 	var minVal float64
 	if raw := strings.TrimSpace(prof.MinMetricValue); raw != "" {
 		v, ok := ParseFloat(raw)
 		if !ok {
-			return DiagnosticProfileConfig{}, fmt.Errorf("invalid minMetricValue %q", prof.MinMetricValue)
+			return 0, "", fmt.Errorf("invalid minMetricValue %q", prof.MinMetricValue)
 		}
 		minVal = v
 	}
@@ -776,81 +985,84 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		}
 	case MetricOperatorGTE, MetricOperatorLTE:
 	default:
-		return DiagnosticProfileConfig{}, fmt.Errorf("invalid metricOperator %q: must be %q or %q", prof.MetricOperator, MetricOperatorGTE, MetricOperatorLTE)
+		return 0, "", fmt.Errorf("invalid metricOperator %q: must be %q or %q", prof.MetricOperator, MetricOperatorGTE, MetricOperatorLTE)
 	}
-
-	timeout := prof.TimeoutSeconds
-	if timeout <= 0 {
-		timeout = fallback.TimeoutSeconds
-	}
-
-	accelRes := strings.TrimSpace(fallback.AcceleratorResource)
-	if accelRes == "" {
-		accelRes = DefaultAcceleratorResource
-	}
-
-	runtimeClass, err := resolveRuntimeClassName(prof.RuntimeClassName, fallback.RuntimeClassName)
-	if err != nil {
-		return DiagnosticProfileConfig{}, err
-	}
-	cpuLimit, err := resolveProfileResourceLimit("cpuLimit", prof.CPULimit, fallback.CPULimit)
-	if err != nil {
-		return DiagnosticProfileConfig{}, err
-	}
-	memLimit, err := resolveProfileResourceLimit("memoryLimit", prof.MemoryLimit, fallback.MemoryLimit)
-	if err != nil {
-		return DiagnosticProfileConfig{}, err
-	}
-
-	return DiagnosticProfileConfig{
-		Name:                prof.Name,
-		MatchReasons:        slices.Clone(prof.MatchReasons),
-		Image:               prof.Image,
-		Command:             slices.Clone(prof.Command),
-		Args:                slices.Clone(prof.Args),
-		GPUCount:            prof.GPUCount,
-		AcceleratorResource: accelRes,
-		RuntimeClassName:    runtimeClass,
-		CPULimit:            cpuLimit,
-		MemoryLimit:         memLimit,
-		ShmSize:             prof.ShmSize,
-		ExtraResources:      extraResources,
-		AllowIPCLock:        prof.AllowIPCLock,
-		HostNetwork:         prof.HostNetwork,
-		ImagePullSecrets:    slices.Clone(prof.ImagePullSecrets),
-		TimeoutSeconds:      timeout,
-		MinMetricValue:      minVal,
-		MetricOperator:      op,
-	}, nil
+	return minVal, op, nil
 }
 
-func resolveRuntimeClassName(raw, fallback string) (string, error) {
-	rc := strings.TrimSpace(raw)
-	if rc == "" {
-		rc = strings.TrimSpace(fallback)
-	}
-	if rc != "" {
-		if errs := validation.IsDNS1123Subdomain(rc); len(errs) > 0 {
-			return "", fmt.Errorf("invalid runtimeClassName %q: %s", rc, strings.Join(errs, "; "))
-		}
-	}
-	return rc, nil
-}
-
-func resolveProfileResourceLimit(fieldName, raw, fallback string) (string, error) {
-	limit := strings.TrimSpace(raw)
-	if limit == "" {
+func resolveProfileQuantity(field, raw, fallback string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
 		return fallback, nil
 	}
-	if limit == "0" {
-		return limit, nil
+	if v == "0" {
+		return "0", nil
 	}
-	qty, err := resource.ParseQuantity(limit)
+	qty, err := resource.ParseQuantity(v)
 	if err != nil {
-		return "", fmt.Errorf("invalid %s %q: %w", fieldName, raw, err)
+		return "", fmt.Errorf("invalid %s %q: %w", field, raw, err)
 	}
 	if qty.Sign() < 0 {
-		return "", fmt.Errorf("invalid %s %q: must be non-negative", fieldName, raw)
+		return "", fmt.Errorf("invalid %s %q: must be non-negative", field, raw)
 	}
-	return limit, nil
+	return v, nil
+}
+
+func compileProfileEnv(raw map[string]string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		key := strings.TrimSpace(k)
+		if key == "" || len(key) > maxEnvKeyLen || strings.ContainsRune(key, '=') {
+			return nil, fmt.Errorf("invalid env key %q", k)
+		}
+		for i := range len(key) {
+			if key[i] < 0x20 || key[i] >= 0x7f {
+				return nil, fmt.Errorf("invalid env key %q: contains control character", k)
+			}
+		}
+		if len(v) > maxEnvValueLen {
+			return nil, fmt.Errorf("env %q value exceeds max length %d", key, maxEnvValueLen)
+		}
+		out[key] = v
+	}
+	return out, nil
+}
+
+func compileMetricRules(rules []nhv1alpha1.MetricRule) ([]CompiledMetricRule, error) {
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	out := make([]CompiledMetricRule, 0, len(rules))
+	for _, r := range rules {
+		name := SanitizeMetricField(r.Name, maxMetricNameLen)
+		if name == "" {
+			return nil, fmt.Errorf("metricRule name must not be empty")
+		}
+		op := strings.ToLower(strings.TrimSpace(r.Operator))
+		switch op {
+		case "":
+			op = MetricOperatorGTE
+		case MetricOperatorGTE, MetricOperatorLTE, MetricOperatorEQ:
+		default:
+			return nil, fmt.Errorf("invalid metricRule %q operator %q: must be gte, lte, or eq", name, r.Operator)
+		}
+		threshold, ok := ParseFloat(r.Threshold)
+		if !ok {
+			return nil, fmt.Errorf("invalid metricRule %q threshold %q", name, r.Threshold)
+		}
+		required := true
+		if r.Required != nil {
+			required = *r.Required
+		}
+		out = append(out, CompiledMetricRule{
+			Name:      name,
+			Operator:  op,
+			Threshold: threshold,
+			Required:  required,
+		})
+	}
+	return out, nil
 }

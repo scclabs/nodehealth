@@ -1,0 +1,14 @@
+NodeHealth has been deployed to namespace {{ .Release.Namespace }}.
+
+Check controller status:
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+{{- if and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.serviceMonitor .Values.metrics.serviceMonitor.enabled (not .Values.metrics.serviceMonitor.tlsConfig) }}
+
+WARNING: metrics.serviceMonitor.enabled=true with metrics.secure=true and empty metrics.serviceMonitor.tlsConfig
+falls back to insecureSkipVerify=true for self-signed certificates. For production clusters, configure
+metrics.serviceMonitor.tlsConfig (caFile and serverName) to enforce full TLS certificate verification.
+{{- end }}
+{{- if and .Values.controller.drain .Values.controller.drain.enabled }}
+
+NOTE: Safe Drain is enabled (strictly scoped to confirmed unhealthy nodes carrying {{ .Values.controller.unhealthyTaintKey }}).
+{{- end }}

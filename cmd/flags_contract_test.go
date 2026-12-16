@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
 	"github.com/scclabs/nodehealth/internal/metrics"
@@ -133,19 +134,36 @@ func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
 	cfg.enableDrain = true
 	cfg.leaderElectionID = "custom-lock.scclabs.dev"
 	cfg.diagnosticNamespace = "custom-diag-ns"
+	cfg.shardSelectorStr = "topology.kubernetes.io/zone=az-a"
 
-	opts := buildManagerOptions(cfg)
+	parsed, err := validateAndParseConfig(cfg)
+	if err != nil {
+		t.Fatalf("validateAndParseConfig: %v", err)
+	}
+	if parsed.shardSel == nil || !parsed.shardSel.Matches(labels.Set{"topology.kubernetes.io/zone": "az-a"}) {
+		t.Fatalf("expected shard selector parsed, got %v", parsed.shardSel)
+	}
+
+	opts := buildManagerOptions(cfg, parsed.shardSel)
 	if opts.LeaderElectionID != "custom-lock.scclabs.dev" {
 		t.Fatalf("expected LeaderElectionID=%q, got %q", "custom-lock.scclabs.dev", opts.LeaderElectionID)
 	}
 
+	var nodeCfg *cache.ByObject
 	var podCfg *cache.ByObject
 	for obj, byObj := range opts.Cache.ByObject {
-		if _, ok := obj.(*corev1.Pod); ok {
+		switch obj.(type) {
+		case *corev1.Node:
+			c := byObj
+			nodeCfg = &c
+		case *corev1.Pod:
 			c := byObj
 			podCfg = &c
-			break
 		}
+	}
+	if nodeCfg == nil || nodeCfg.Label == nil ||
+		!nodeCfg.Label.Matches(labels.Set{"topology.kubernetes.io/zone": "az-a"}) {
+		t.Fatalf("expected Node cache to apply shard selector label filter, got %+v", nodeCfg)
 	}
 	if podCfg == nil {
 		t.Fatalf("expected Pod cache configuration in Cache.ByObject")

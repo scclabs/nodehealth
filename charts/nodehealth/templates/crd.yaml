@@ -151,6 +151,12 @@ spec:
                         DiagnosticProfile defines one diagnostic benchmark configuration and the fault
                         reasons it handles.
                       properties:
+                        acceleratorResource:
+                          description: |-
+                            AcceleratorResource overrides the device-plugin resource name requested by
+                            this profile (e.g. "nvidia.com/gpu", "amd.com/gpu", "huawei.com/Ascend910").
+                          maxLength: 128
+                          type: string
                         allowIPCLock:
                           description: |-
                             AllowIPCLock adds the IPC_LOCK capability to the diagnostic container when
@@ -178,6 +184,14 @@ spec:
                             (e.g. "4", or "0" to disable). Empty inherits the controller default.
                           maxLength: 32
                           type: string
+                        env:
+                          additionalProperties:
+                            type: string
+                          description: |-
+                            Env specifies literal key-value environment variables injected into the
+                            diagnostic container (e.g. NCCL_IB_HCA, NCCL_DEBUG, UCX_NET_DEVICES).
+                          maxProperties: 32
+                          type: object
                         extraResources:
                           additionalProperties:
                             type: string
@@ -187,7 +201,7 @@ spec:
                           maxProperties: 16
                           type: object
                         gpuCount:
-                          description: GPUCount is the number of nvidia.com/gpu devices
+                          description: GPUCount is the number of accelerator devices
                             requested by the Job.
                           format: int32
                           minimum: 0
@@ -225,16 +239,64 @@ spec:
                           type: string
                         metricOperator:
                           description: |-
-                            MetricOperator controls how the parsed metric is compared against
+                            MetricOperator controls how the last parsed metric is compared against
                             MinMetricValue ("gte" for throughput/bandwidth, "lte" for latency/errors).
+
+                            Deprecated: prefer MetricRules for structured named threshold checks;
+                            scheduled for consolidation in v1beta1.
                           enum:
                           - gte
                           - lte
                           type: string
+                        metricRules:
+                          description: |-
+                            MetricRules specifies named multi-metric threshold checks evaluated against
+                            all metrics parsed from the diagnostic Job logs. When non-empty, MetricRules
+                            takes precedence over MinMetricValue/MetricOperator.
+                          items:
+                            description: MetricRule defines one named threshold check
+                              evaluated against parsed diagnostic metrics.
+                            properties:
+                              name:
+                                description: Name matches DiagnosticMetric.Name (exact
+                                  match).
+                                maxLength: 64
+                                minLength: 1
+                                type: string
+                              operator:
+                                default: gte
+                                description: Operator compares the observed metric
+                                  against Threshold ("gte", "lte", or "eq").
+                                enum:
+                                - gte
+                                - lte
+                                - eq
+                                type: string
+                              required:
+                                default: true
+                                description: |-
+                                  Required fails verification when the named metric is absent from diagnostic logs.
+                                  Defaults to true when omitted.
+                                type: boolean
+                              threshold:
+                                description: Threshold is the finite decimal threshold
+                                  value serialized as a string.
+                                maxLength: 32
+                                minLength: 1
+                                type: string
+                            required:
+                            - name
+                            - threshold
+                            type: object
+                          maxItems: 16
+                          type: array
                         minMetricValue:
                           description: |-
                             MinMetricValue is the decimal threshold value (serialized as a string) used
-                            to evaluate the diagnostic metric.
+                            to evaluate the last parsed diagnostic metric when MetricRules is empty.
+
+                            Deprecated: prefer MetricRules for structured named threshold checks;
+                            scheduled for consolidation in v1beta1.
                           type: string
                         name:
                           description: Name uniquely identifies this diagnostic profile
@@ -260,13 +322,49 @@ spec:
                           maximum: 86400
                           minimum: 0
                           type: integer
+                        tmpSizeLimit:
+                          description: |-
+                            TmpSizeLimit configures the size limit of the writable /tmp EmptyDir volume
+                            mounted under readOnlyRootFilesystem (defaults to "256Mi"; "0" disables).
+                          maxLength: 32
+                          type: string
                       required:
                       - image
                       - name
                       type: object
                     maxItems: 32
                     type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
                 type: object
+              drain:
+                description: |-
+                  Drain configures optional per-pool safe drain overrides for confirmed
+                  unhealthy nodes. Enabling drain requires global --enable-drain=true.
+                properties:
+                  enabled:
+                    description: Enabled controls whether confirmed unhealthy nodes
+                      in this pool are drained.
+                    type: boolean
+                  skipNamespaces:
+                    description: SkipNamespaces overrides the list of namespaces skipped
+                      during safe drain.
+                    items:
+                      type: string
+                    maxItems: 32
+                    type: array
+                  timeout:
+                    description: Timeout overrides the per-node safe drain timeout
+                      before marking DrainTimeout.
+                    type: string
+                type: object
+              dryRun:
+                description: |-
+                  DryRun enables shadow mode for nodes governed by this policy without
+                  mutating Node taints or launching diagnostic Jobs. Global --dry-run=true
+                  always takes precedence and cannot be overridden to false by a policy.
+                type: boolean
               nodeSelector:
                 description: NodeSelector selects the Kubernetes Nodes governed by
                   this policy.
@@ -548,6 +646,11 @@ spec:
               rule: self == oldSelf
             - message: skipDiagnostic cannot be true when action is Verify
               rule: self.action != 'Verify' || !self.skipDiagnostic
+            - message: taskRef cannot be set when action is Verify
+              rule: self.action != 'Verify' || (!has(self.taskRef) || size(self.taskRef)
+                == 0)
+            - message: severity cannot be Confirmed when action is Verify
+              rule: self.action != 'Verify' || self.severity != 'Confirmed'
           status:
             description: NodeReportStatus records aggregation progress, diagnostic
               execution, and final verdict.
@@ -628,8 +731,11 @@ spec:
                 description: Message explains the current phase or verdict.
                 type: string
               metric:
-                description: Metric holds the benchmark metric parsed from the diagnostic
-                  Job.
+                description: |-
+                  Metric holds the benchmark metric parsed from the diagnostic Job.
+
+                  Deprecated: use Metrics instead; Metric mirrors the final element of Metrics
+                  and is scheduled for removal in v1beta1.
                 properties:
                   name:
                     type: string

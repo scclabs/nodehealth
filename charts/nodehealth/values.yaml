@@ -3,9 +3,15 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
+imagePullSecrets: []
+
 replicaCount: 1
 leaderElection: true
 leaderElectionID: "nodehealth.scclabs.dev"
+priorityClassName: ""
+
+podAnnotations: {}
+podLabels: {}
 
 serviceAccount:
   create: true
@@ -26,6 +32,8 @@ metrics:
     enabled: false
     interval: "30s"
     scrapeTimeout: "10s"
+    scheme: ""
+    bearerTokenFile: ""
     additionalLabels: {}
     # Optional TLS verification settings for Prometheus scraping when metrics.secure is true
     # (recommended for production: set caFile and serverName instead of insecureSkipVerify).
@@ -33,6 +41,11 @@ metrics:
   prometheusRule:
     enabled: false
     additionalLabels: {}
+  grafanaDashboard:
+    enabled: false
+    labels:
+      grafana_dashboard: "1"
+    annotations: {}
 
 podDisruptionBudget:
   enabled: false
@@ -48,6 +61,7 @@ networkPolicy:
   webhookCIDRs: []
 
 controller:
+  shardSelector: ""
   unhealthyConditions: "GPUXidError=True,RDMALinkDown=True,GPUHealthy=False"
   unhealthyTaintKey: "scclabs.dev/node-unhealthy"
   suspectedTaintKey: "scclabs.dev/node-suspected"
@@ -55,6 +69,7 @@ controller:
   maxUnhealthyPercent: 5
   maxUnhealthyMin: 1
   autoClearHealthy: false
+  enableAutoVerify: false
   allowControlPlane: false
   dryRun: false
   reportTTL: "72h"
@@ -96,6 +111,8 @@ controller:
     allowPrivateIPs: false
     secretName: ""
     secretKey: "secret"
+    authHeaderSecretName: ""
+    authHeaderSecretKey: "authorization"
     events: ""
     timeout: "5s"
 
@@ -108,6 +125,8 @@ resources:
     memory: 64Mi
 
 nodeSelector: {}
+affinity: {}
+topologySpreadConstraints: []
 
 affinity: {}
 

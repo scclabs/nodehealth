@@ -26,7 +26,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/labels"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -36,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/recorder"
 
 	"github.com/scclabs/nodehealth/internal/metrics"
+	"github.com/scclabs/nodehealth/internal/notify"
 )
 
 const (
@@ -87,16 +87,12 @@ type NodeDrainReconciler struct {
 	// informer cache. When nil, falls back to Client.
 	PodReader client.Reader
 
-	// Policies resolves per-node pool membership from NodeHealthPolicy CRs
-	// and CLI defaults. When nil, PoolSelector is used directly.
+	// Policies resolves per-node pool membership and drain settings from
+	// NodeHealthPolicy CRs and CLI defaults.
 	Policies *PolicyStore
 
 	// UnhealthyTaintKey defaults to DefaultUnhealthyTaintKey.
 	UnhealthyTaintKey string
-
-	// PoolSelector optionally restricts draining to matching Nodes when
-	// Policies is nil.
-	PoolSelector labels.Selector
 
 	// AllowControlPlane allows draining control-plane/master Nodes when true.
 	AllowControlPlane bool
@@ -115,6 +111,10 @@ type NodeDrainReconciler struct {
 	// MaxConcurrentReconciles controls worker concurrency (default 2).
 	MaxConcurrentReconciles int
 
+	// Notifier optionally dispatches asynchronous webhook notifications for
+	// NodeDrained and NodeDrainTimeout outcomes.
+	Notifier notify.Notifier
+
 	// OnDrained is an optional callback invoked when a Node reaches Drained or Timeout.
 	OnDrained func(node, result, msg string)
 
@@ -127,6 +127,9 @@ type NodeDrainReconciler struct {
 
 // Reconcile safely evicts eligible Pods from a confirmed unhealthy Node.
 func (r *NodeDrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.Policies == nil {
+		return ctrl.Result{}, fmt.Errorf("NodeDrainReconciler Policies store must not be nil")
+	}
 	logger := log.FromContext(ctx)
 
 	var node corev1.Node
@@ -147,7 +150,8 @@ func (r *NodeDrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, nil
 	}
 
-	if !r.isEligibleNode(&node) {
+	eff, eligible := r.resolveDrainPolicy(&node)
+	if !eligible {
 		r.releaseSlot(node.Name)
 		return ctrl.Result{}, nil
 	}
@@ -170,8 +174,9 @@ func (r *NodeDrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
-	if now.Sub(startedAt) >= r.drainTimeout() {
-		return r.handleTimeout(ctx, &node)
+	drainTimeout := r.effectiveDrainTimeout(eff)
+	if now.Sub(startedAt) >= drainTimeout {
+		return r.handleTimeout(ctx, &node, eff, drainTimeout)
 	}
 
 	pods, err := r.listNodePods(ctx, node.Name)
@@ -179,10 +184,10 @@ func (r *NodeDrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
-	evictedAny, deletingEvictable, pdbBlocked, evictionFailed := r.evictEligiblePods(ctx, &node, pods)
+	evictedAny, deletingEvictable, pdbBlocked, evictionFailed := r.evictEligiblePods(ctx, &node, pods, r.effectiveSkipNamespaces(eff))
 
 	if !evictedAny && !deletingEvictable && !pdbBlocked && !evictionFailed {
-		return r.handleDrained(ctx, &node)
+		return r.handleDrained(ctx, &node, eff)
 	}
 
 	if pdbBlocked {
@@ -211,18 +216,24 @@ func (r *NodeDrainReconciler) maxConcurrentDrains() int {
 	return r.MaxConcurrentDrains
 }
 
-func (r *NodeDrainReconciler) drainTimeout() time.Duration {
-	if r.DrainTimeout <= 0 {
-		return defaultDrainTimeout
+func (r *NodeDrainReconciler) effectiveDrainTimeout(eff ResolvedPolicy) time.Duration {
+	if eff.DrainTimeout > 0 {
+		return eff.DrainTimeout
 	}
-	return r.DrainTimeout
+	if r.DrainTimeout > 0 {
+		return r.DrainTimeout
+	}
+	return defaultDrainTimeout
 }
 
-func (r *NodeDrainReconciler) skipNamespaces() []string {
-	if len(r.SkipNamespaces) == 0 {
-		return defaultSkipDrainNamespaces
+func (r *NodeDrainReconciler) effectiveSkipNamespaces(eff ResolvedPolicy) []string {
+	if len(eff.DrainSkipNamespaces) > 0 {
+		return eff.DrainSkipNamespaces
 	}
-	return r.SkipNamespaces
+	if len(r.SkipNamespaces) > 0 {
+		return r.SkipNamespaces
+	}
+	return defaultSkipDrainNamespaces
 }
 
 func (r *NodeDrainReconciler) podReader() client.Reader {
@@ -232,24 +243,26 @@ func (r *NodeDrainReconciler) podReader() client.Reader {
 	return r.Client
 }
 
-func (r *NodeDrainReconciler) isEligibleNode(node *corev1.Node) bool {
-	if node == nil {
-		return false
+func (r *NodeDrainReconciler) resolveDrainPolicy(node *corev1.Node) (ResolvedPolicy, bool) {
+	if node == nil || r.Policies == nil {
+		return ResolvedPolicy{}, false
 	}
 	if !r.AllowControlPlane && IsControlPlaneNode(node) {
-		return false
-	}
-	if r.Policies != nil {
-		if _, matched := r.Policies.ResolveForNode(node); !matched {
-			return false
-		}
-	} else if r.PoolSelector != nil && !r.PoolSelector.Matches(labels.Set(node.Labels)) {
-		return false
+		return ResolvedPolicy{}, false
 	}
 	if node.Annotations[ExemptAnnotation] == annotationValueTrue {
-		return false
+		return ResolvedPolicy{}, false
 	}
-	return true
+	eff, matched := r.Policies.ResolveForNode(node)
+	if !matched || !eff.DrainEnabled {
+		return ResolvedPolicy{}, false
+	}
+	return eff, true
+}
+
+func (r *NodeDrainReconciler) isEligibleNode(node *corev1.Node) bool {
+	_, eligible := r.resolveDrainPolicy(node)
+	return eligible
 }
 
 func (r *NodeDrainReconciler) acquireSlot(nodeName string) bool {
@@ -325,7 +338,7 @@ func (r *NodeDrainReconciler) ensureDrainingAnnotations(ctx context.Context, nod
 	return startedAt, nil
 }
 
-func (r *NodeDrainReconciler) handleTimeout(ctx context.Context, node *corev1.Node) (ctrl.Result, error) {
+func (r *NodeDrainReconciler) handleTimeout(ctx context.Context, node *corev1.Node, eff ResolvedPolicy, timeout time.Duration) (ctrl.Result, error) {
 	orig := node.DeepCopy()
 	if node.Annotations == nil {
 		node.Annotations = make(map[string]string)
@@ -335,16 +348,24 @@ func (r *NodeDrainReconciler) handleTimeout(ctx context.Context, node *corev1.No
 		return ctrl.Result{}, err
 	}
 	r.releaseSlot(node.Name)
-	msg := fmt.Sprintf("node drain timed out after %s; remaining pods were not force-deleted", r.drainTimeout())
+	msg := fmt.Sprintf("node drain timed out after %s; remaining pods were not force-deleted", timeout)
 	r.event(node, corev1.EventTypeWarning, "NodeDrainTimeout", msg)
 	metrics.DrainsTotal.WithLabelValues(drainResultTimeout).Inc()
 	log.FromContext(ctx).Info("Timed out draining Node without force-deleting Pods",
-		"node", node.Name, "timeout", r.drainTimeout().String())
+		"node", node.Name, "timeout", timeout.String())
+	r.notify(notify.EventPayload{
+		Event:   notify.EventNodeDrainTimeout,
+		Policy:  eff.PolicyName,
+		Node:    node.Name,
+		Layer:   "L3",
+		Reason:  "NodeDrainTimeout",
+		Message: msg,
+	})
 	r.notifyDrained(node.Name, drainResultTimeout, msg)
 	return ctrl.Result{}, nil
 }
 
-func (r *NodeDrainReconciler) handleDrained(ctx context.Context, node *corev1.Node) (ctrl.Result, error) {
+func (r *NodeDrainReconciler) handleDrained(ctx context.Context, node *corev1.Node, eff ResolvedPolicy) (ctrl.Result, error) {
 	orig := node.DeepCopy()
 	if node.Annotations == nil {
 		node.Annotations = make(map[string]string)
@@ -358,6 +379,14 @@ func (r *NodeDrainReconciler) handleDrained(ctx context.Context, node *corev1.No
 	r.event(node, corev1.EventTypeNormal, "NodeDrained", msg)
 	metrics.DrainsTotal.WithLabelValues(drainResultSucceeded).Inc()
 	log.FromContext(ctx).Info("Completed draining unhealthy Node", "node", node.Name)
+	r.notify(notify.EventPayload{
+		Event:   notify.EventNodeDrained,
+		Policy:  eff.PolicyName,
+		Node:    node.Name,
+		Layer:   "L3",
+		Reason:  "NodeDrained",
+		Message: msg,
+	})
 	r.notifyDrained(node.Name, drainResultSucceeded, msg)
 	return ctrl.Result{}, nil
 }
@@ -389,9 +418,8 @@ func (r *NodeDrainReconciler) listNodePods(ctx context.Context, nodeName string)
 	return pods, nil
 }
 
-func (r *NodeDrainReconciler) evictEligiblePods(ctx context.Context, node *corev1.Node, pods []corev1.Pod) (evictedAny, deletingEvictable, pdbBlocked, evictionFailed bool) {
+func (r *NodeDrainReconciler) evictEligiblePods(ctx context.Context, node *corev1.Node, pods []corev1.Pod, skipNS []string) (evictedAny, deletingEvictable, pdbBlocked, evictionFailed bool) {
 	logger := log.FromContext(ctx)
-	skipNS := r.skipNamespaces()
 
 	for i := range pods {
 		pod := &pods[i]
@@ -439,6 +467,9 @@ func shouldSkipPodForDrain(pod *corev1.Pod, skipNamespaces []string) bool {
 	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 		return true
 	}
+	if pod.Labels[ManagedByLabel] == ManagedByValue {
+		return true
+	}
 	if isDaemonSetPod(pod) || isMirrorPod(pod) {
 		return true
 	}
@@ -467,6 +498,16 @@ func (r *NodeDrainReconciler) event(node *corev1.Node, eventType, reason, msg st
 		return
 	}
 	r.Recorder.Eventf(node, nil, eventType, reason, reason, "%s", msg)
+}
+
+func (r *NodeDrainReconciler) notify(payload notify.EventPayload) {
+	if r.Notifier == nil {
+		return
+	}
+	if payload.Timestamp.IsZero() {
+		payload.Timestamp = r.now().UTC()
+	}
+	r.Notifier.Notify(payload)
 }
 
 func (r *NodeDrainReconciler) notifyDrained(node, result, msg string) {
@@ -533,6 +574,9 @@ func (r *NodeDrainReconciler) EventPredicate() predicate.Funcs {
 
 // SetupWithManager registers the NodeDrainReconciler watching only Nodes.
 func (r *NodeDrainReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Policies == nil {
+		return fmt.Errorf("NodeDrainReconciler Policies store must not be nil")
+	}
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("nodehealth-drain")
 	}

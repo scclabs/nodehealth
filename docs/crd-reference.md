@@ -21,7 +21,7 @@ NodeHealth 在 API Group `nodehealth.scclabs.dev/v1alpha1` 下提供两个集群
 | `source` | `string` | 否 | `""` | 上报来源标签（≤128 字符，如 `user`、`trainjob`、`npd`、`dcgm`） |
 | `evidence` | `string` | 否 | `""` | 可选诊断证据（≤2048 字符，如报错日志片段或 Xid 信息） |
 | `action` | `string` | 否 | `Report` | 枚举 `Report` / `Verify`：`Report` 提交故障；`Verify` 对已带 `scclabs.dev/node-unhealthy` 污点的维修节点执行复检压测 |
-| `skipDiagnostic` | `bool` | 否 | `false` | `severity: Confirmed` 时跳过主动诊断并直接施加永久污点；CRD CEL 强制禁止 `action: Verify` 与 `skipDiagnostic: true` 组合绕过压测 |
+| `skipDiagnostic` | `bool` | 否 | `false` | `severity: Confirmed` 时跳过主动诊断并直接施加永久污点；CRD CEL 强制禁止 `action: Verify` 与 `skipDiagnostic: true`、`taskRef` 非空或 `severity: Confirmed` 组合 |
 
 ### `status` 字段与生命周期
 
@@ -31,7 +31,7 @@ NodeHealth 在 API Group `nodehealth.scclabs.dev/v1alpha1` 下提供两个集群
 | `message` | 当前阶段或最终判决的可读说明 |
 | `distinctTasks` | 聚合时间窗内上报同一节点的不同 `taskRef` 计数 |
 | `diagnosticJob` | 关联的诊断 `batch/v1 Job` 引用（`namespace/name`） |
-| `metric` | 诊断 `Job` 输出的主指标（`metrics` 的最后一项），包含 `name`、`value`、`unit` |
+| `metric` | **Deprecated（`v1beta1` 计划移除）**：诊断 `Job` 输出的主指标（`metrics` 的最后一项），包含 `name`、`value`、`unit` |
 | `metrics` | 诊断 `Job` 按时间顺序解析出的全部指标列表 |
 | `completedAt` | 进入终态（`Cleared` / `ConfirmedUnhealthy`）的时间戳 |
 | `observedGeneration` | 控制器最近一次协调处理的 `metadata.generation` |
@@ -102,32 +102,38 @@ spec:
 | `unhealthyConditions` | 覆盖 L1 确定性异常 `NodeCondition` 列表（最多 32 项，如 `GPUXidError=True`） |
 | `conditionHoldDuration` | L1 异常条件持续保持时长，避免瞬时抖动误隔离 |
 | `autoClearHealthy` | L1 条件全部恢复后是否自动清除永久污点 |
+| `dryRun` | 单池灰度演练开关（为 `true` 时该池仅记录事件/指标不打污点也不建诊断 `Job`；全局 `--dry-run=true` 始终优先不可被覆盖为 `false`） |
+| `drain` | 单池安全驱逐覆盖：`enabled`（开启需受全局 `--enable-drain=true` 安全上限保护）、`timeout`、`skipNamespaces` |
 | `budget` | 独立 `QuarantineBudget`：`maxUnhealthyPercent`（`0`-`100`）与 `minAllowed`（`>=0`） |
 | `aggregation` | L2 聚合参数：`minDistinctTasks`（`>=1`）与 `window` |
 | `cooldown` | 防震荡参数：`diagnosticCooldown`、`flappingWindow`、`maxDiagnosticsPerWindow`（`>=0`） |
-| `diagnostics` | 诊断套件配置：`defaultProfile` 与 `profiles`（最多 32 个 `DiagnosticProfile`） |
+| `diagnostics` | 诊断套件配置：`defaultProfile`（编译期校验必须存在于 `profiles` 中）与 `profiles`（最多 32 个 `DiagnosticProfile`，`name` 全局唯一） |
 
 ### `DiagnosticProfile` 字段
 
 | 字段 | 说明 |
 | --- | --- |
-| `name` | 诊断套件名称（必填，≤63 字符） |
+| `name` | 诊断套件名称（必填，≤63 字符，同策略内唯一） |
 | `matchReasons` | 匹配 `NodeReport.spec.reason` 的列表（最多 32 项）；未命中时回退至 `defaultProfile` |
 | `image` | 诊断容器镜像（必填，受全局 `--allowed-diagnostic-image-prefixes` 白名单约束） |
 | `command` | 覆盖容器入口命令（最多 16 项） |
 | `args` | 无 Shell 直连执行参数（最多 32 项）；设置 `args` 或多元素 `command` 时直接执行，不经过 `/bin/sh -c` |
-| `gpuCount` | 请求的加速器设备数量（使用全局 `--diagnostic-accelerator-resource` 指定的资源名） |
+| `gpuCount` | 请求的加速器设备数量 |
+| `acceleratorResource` | 覆盖该套件请求的加速器设备插件资源名（如 `nvidia.com/gpu`、`amd.com/gpu`、`huawei.com/Ascend910`） |
 | `runtimeClassName` | 覆盖诊断 Pod 的 `runtimeClassName`（如 `nvidia`）；留空继承全局 `--diagnostic-runtime-class-name` |
-| `cpuLimit` | 覆盖诊断容器 CPU 上限（如 `4`，`"0"` 关闭）；留空继承全局 `--diagnostic-cpu-limit` |
-| `memoryLimit` | 覆盖诊断容器内存上限（如 `8Gi`，`"0"` 关闭）；留空继承全局 `--diagnostic-memory-limit` |
+| `cpuLimit` | 覆盖诊断容器 CPU 上限（如 `"4"`，`"0"` 关闭）；留空继承全局 `--diagnostic-cpu-limit` |
+| `memoryLimit` | 覆盖诊断容器内存上限（如 `"16Gi"`，`"0"` 关闭）；留空继承全局 `--diagnostic-memory-limit` |
+| `tmpSizeLimit` | 可写 `/tmp` `EmptyDir` 卷容量上限（默认 `"256Mi"`，`"0"` 关闭） |
 | `shmSize` | `/dev/shm` 内存盘上限（如 `4Gi`） |
+| `env` | 注入诊断容器的纯字面量环境变量映射（最多 32 项，如 `NCCL_IB_HCA`、`NCCL_DEBUG`） |
 | `extraResources` | 附加扩展资源映射（最多 16 项，如 `rdma/rdma_shared_device_a: "1"`） |
-| `allowIPCLock` | 是否授予 `IPC_LOCK` 能力（RDMA/InfiniBand 压测按需开启） |
-| `hostNetwork` | 是否启用 `hostNetwork`（RDMA/InfiniBand 压测按需开启） |
+| `allowIPCLock` | 是否授予 `IPC_LOCK` 能力（RDMA/InfiniBand 压测按需开启，受全局上限约束） |
+| `hostNetwork` | 是否启用 `hostNetwork`（RDMA/InfiniBand 压测按需开启，受全局上限约束） |
 | `imagePullSecrets` | 私有镜像拉取 Secret 名称列表（最多 16 项） |
 | `timeoutSeconds` | 诊断 `Job` `activeDeadlineSeconds`（`0` ~ `86400` 秒） |
-| `minMetricValue` | 指标阈值（字符串形式的十进制数） |
-| `metricOperator` | 阈值比较方向：`gte`（`>=`，适用于带宽/吞吐）或 `lte`（`<=`，适用于延迟/错误数） |
+| `metricRules` | 结构化多指标联合阈值规则列表（最多 16 条，每条含 `name`、`operator: gte\|lte\|eq`、`threshold`、`required`）；非空时优先生效 |
+| `minMetricValue` | **Deprecated（`v1beta1` 计划收口至 `metricRules`）**：单指标阈值（字符串形式的十进制数） |
+| `metricOperator` | **Deprecated（`v1beta1` 计划收口至 `metricRules`）**：单指标阈值比较方向 `gte` 或 `lte` |
 
 ### `status` 字段
 

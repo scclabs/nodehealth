@@ -884,3 +884,85 @@ func TestSanitizeURLForLog(t *testing.T) {
 		})
 	}
 }
+
+func TestWebhookAuthHeaderHotReloadAndPolicyPayload(t *testing.T) {
+	dir := t.TempDir()
+	authPath := filepath.Join(dir, "authorization")
+	if err := os.WriteFile(authPath, []byte("Bearer token-v1\n"), 0o600); err != nil {
+		t.Fatalf("write initial auth header: %v", err)
+	}
+
+	type received struct {
+		auth    string
+		payload EventPayload
+	}
+	gotCh := make(chan received, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p EventPayload
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			t.Errorf("decode payload: %v", err)
+		}
+		gotCh <- received{auth: r.Header.Get("Authorization"), payload: p}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	notifier, err := NewWebhookNotifier(WebhookConfig{
+		URL:             srv.URL,
+		AllowHTTP:       true,
+		AllowPrivateIPs: true,
+		AuthHeaderFile:  authPath,
+		ClusterName:     "prod-cluster",
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- notifier.Start(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	const testPolicyH100 = "h100"
+
+	// DefaultEvents must admit NodeDrainTimeout, NodeRecovered, NodeFlappingDetected and drop opt-in NodeSuspected.
+	notifier.Notify(EventPayload{Event: EventNodeSuspected, Node: "ignored-node", Policy: testPolicyH100})
+	notifier.Notify(EventPayload{Event: EventNodeDrainTimeout, Node: "gpu-01", Policy: testPolicyH100})
+
+	var first received
+	select {
+	case first = <-gotCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for NodeDrainTimeout webhook")
+	}
+	if first.auth != "Bearer token-v1" {
+		t.Fatalf("auth header = %q, want %q", first.auth, "Bearer token-v1")
+	}
+	if first.payload.Event != EventNodeDrainTimeout || first.payload.Policy != testPolicyH100 || first.payload.Cluster != "prod-cluster" {
+		t.Fatalf("unexpected payload: %+v", first.payload)
+	}
+
+	// Rotate auth header file and verify hot-reload on NodeRecovered.
+	if err := os.WriteFile(authPath, []byte("Bearer token-v2\n"), 0o600); err != nil {
+		t.Fatalf("write rotated auth header: %v", err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(authPath, future, future); err != nil {
+		t.Fatalf("chtimes auth header: %v", err)
+	}
+	notifier.Notify(EventPayload{Event: EventNodeRecovered, Node: "gpu-01", Policy: testPolicyH100})
+
+	var second received
+	select {
+	case second = <-gotCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for NodeRecovered webhook")
+	}
+	if second.auth != "Bearer token-v2" || second.payload.Event != EventNodeRecovered {
+		t.Fatalf("unexpected rotated delivery: %+v", second)
+	}
+}

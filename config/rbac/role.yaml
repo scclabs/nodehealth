@@ -43,6 +43,7 @@ rules:
   resources:
   - nodereports
   verbs:
+  - create
   - delete
   - get
   - list

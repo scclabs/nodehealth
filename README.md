@@ -28,8 +28,9 @@ helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
 | [CRD 接口参考](docs/crd-reference.md) | `NodeReport` 与 `NodeHealthPolicy` 字段定义、CEL 校验、复检流程与 TTL 自动回收 |
 | [配置与运维指南](docs/configuration.md) | Dry-Run、运维逃生舱、防抖震荡、诊断压测、安全驱逐（Safe Drain）、Webhook 通知与规模调优 |
 | [安全与隔离架构](docs/security.md) | 最小权限 RBAC、爆炸半径熔断、控制面保护、诊断沙箱、Webhook SSRF 防护与 NetworkPolicy |
-| [监控指标与可观测性](docs/observability.md) | HTTPS 指标端点、`ServiceMonitor`、`PrometheusRule`、`PodDisruptionBudget` 与全量指标清单 |
+| [监控指标与可观测性](docs/observability.md) | HTTPS 指标端点、Per-Pool 指标、`ServiceMonitor`、`PrometheusRule`、Grafana Dashboard 与全量指标清单 |
 | [NPD 规则集成示例](docs/integrations/npd-rules-example.yaml) | 独立 `node-problem-detector` 的 GPU Xid / RDMA 断链内核监控规则示例 |
+| [周期复检 CronJob 示例](docs/integrations/scheduled-verify-cronjob-example.yaml) | 通过标准 Kubernetes `CronJob` 定期触发节点复检压测的解耦集成示例 |
 
 ## 许可
 

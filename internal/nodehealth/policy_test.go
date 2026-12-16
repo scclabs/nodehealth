@@ -130,7 +130,7 @@ func TestPolicyIndependentQuarantineBudgets(t *testing.T) {
 	store := NewPolicyStore(defaults, nil)
 
 	poolAPol := &nhv1alpha1.NodeHealthPolicy{
-		Name: "h100-pool",
+		Name: testPoolH100Name,
 		Spec: nhv1alpha1.NodeHealthPolicySpec{
 			Priority: 100,
 			NodeSelector: &metav1.LabelSelector{
@@ -143,7 +143,7 @@ func TestPolicyIndependentQuarantineBudgets(t *testing.T) {
 		},
 	}
 	poolBPol := &nhv1alpha1.NodeHealthPolicy{
-		Name: "a100-pool",
+		Name: testPoolA100Name,
 		Spec: nhv1alpha1.NodeHealthPolicySpec{
 			Priority: 100,
 			NodeSelector: &metav1.LabelSelector{
@@ -162,7 +162,7 @@ func TestPolicyIndependentQuarantineBudgets(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h1 := &corev1.Node{Name: "h100-1", Labels: map[string]string{testPoolKey: testPoolH100}}
+	h1 := &corev1.Node{Name: testNodeH1001, Labels: map[string]string{testPoolKey: testPoolH100}}
 	h2 := &corev1.Node{Name: "h100-2", Labels: map[string]string{testPoolKey: testPoolH100}}
 	a1 := &corev1.Node{Name: "a100-1", Labels: map[string]string{testPoolKey: testPoolA100}}
 	a2 := &corev1.Node{Name: "a100-2", Labels: map[string]string{testPoolKey: testPoolA100}}
@@ -171,26 +171,26 @@ func TestPolicyIndependentQuarantineBudgets(t *testing.T) {
 	}
 
 	polA, ok := store.ResolveForNode(h1)
-	if !ok || polA.PolicyName != "h100-pool" {
+	if !ok || polA.PolicyName != testPoolH100Name {
 		t.Fatalf("unexpected resolution for h1: %+v, %v", polA.PolicyName, ok)
 	}
 	polB, ok := store.ResolveForNode(a1)
-	if !ok || polB.PolicyName != "a100-pool" {
+	if !ok || polB.PolicyName != testPoolA100Name {
 		t.Fatalf("unexpected resolution for a1: %+v, %v", polB.PolicyName, ok)
 	}
 
 	// Exhaust pool A budget (1 of 2 nodes, limit=1).
-	allowed, reason, err := polA.Budget.CanQuarantine(context.Background(), nil, h1)
+	allowed, reason, err := polA.Budget.CanQuarantine(h1)
 	if err != nil || !allowed {
 		t.Fatalf("expected h1 allowed, got allowed=%v reason=%q err=%v", allowed, reason, err)
 	}
-	allowed, _, err = polA.Budget.CanQuarantine(context.Background(), nil, h2)
+	allowed, _, err = polA.Budget.CanQuarantine(h2)
 	if err != nil || allowed {
 		t.Fatalf("expected h2 blocked after pool A budget exhausted, got allowed=%v err=%v", allowed, err)
 	}
 
 	// Pool B must remain completely unaffected and allow quarantining a1.
-	allowed, reason, err = polB.Budget.CanQuarantine(context.Background(), nil, a1)
+	allowed, reason, err = polB.Budget.CanQuarantine(a1)
 	if err != nil || !allowed {
 		t.Fatalf("expected a1 allowed despite pool A exhaustion, got allowed=%v reason=%q err=%v", allowed, reason, err)
 	}
@@ -199,7 +199,7 @@ func TestPolicyIndependentQuarantineBudgets(t *testing.T) {
 	EnsureTaint(h1, DefaultUnhealthyTaintKey, TaintValueTrue)
 	store.UpdateNode(h1)
 
-	poolNodes, quarantined, limit := store.PolicyPoolStats("h100-pool")
+	poolNodes, quarantined, limit := store.PolicyPoolStats(testPoolH100Name)
 	if poolNodes != 2 || quarantined != 1 || limit != 1 {
 		t.Fatalf("unexpected h100-pool stats: nodes=%d quarantined=%d limit=%d", poolNodes, quarantined, limit)
 	}
@@ -343,16 +343,14 @@ not a json line
 		t.Fatalf("unexpected third metric: %+v", all[2])
 	}
 
-	last, ok := ParseDiagnosticMetric(output)
-	if !ok || last.Name != testAvgBusBandwidth {
-		t.Fatalf("expected ParseDiagnosticMetric to return last metric, got %+v ok=%v", last, ok)
-	}
-
 	if !CompareMetric(200, 150, MetricOperatorGTE) || !CompareMetric(150, 150, "") || CompareMetric(149.9, 150, MetricOperatorGTE) {
 		t.Fatal("unexpected CompareMetric results for gte/default")
 	}
 	if !CompareMetric(10, 15, MetricOperatorLTE) || !CompareMetric(15, 15, "LTE") || CompareMetric(15.1, 15, MetricOperatorLTE) {
 		t.Fatal("unexpected CompareMetric results for lte")
+	}
+	if !CompareMetric(0, 0, MetricOperatorEQ) || CompareMetric(1, 0, MetricOperatorEQ) {
+		t.Fatal("unexpected CompareMetric results for eq")
 	}
 
 	res, err := ParseResourceMap([]string{"rdma/rdma_shared_device_a=1", " hugepages-2Mi = 1Gi ", ""})
@@ -548,7 +546,7 @@ func TestPolicyGenerationIdempotencyAndPreserveReservations(t *testing.T) {
 	if !ok {
 		t.Fatal("expected n1 to match gen-idempotent-pool")
 	}
-	allowed, _, err := resolved.Budget.CanQuarantine(context.Background(), nil, n1)
+	allowed, _, err := resolved.Budget.CanQuarantine(n1)
 	if err != nil || !allowed {
 		t.Fatalf("expected n1 reservation allowed, got allowed=%v err=%v", allowed, err)
 	}
@@ -559,7 +557,7 @@ func TestPolicyGenerationIdempotencyAndPreserveReservations(t *testing.T) {
 		t.Fatalf("expected same-generation upsert to be no-op, got needsReindex=%v err=%v", needsReindex, err)
 	}
 	resolved, _ = store.ResolveForNode(n2)
-	allowed, _, err = resolved.Budget.CanQuarantine(context.Background(), nil, n2)
+	allowed, _, err = resolved.Budget.CanQuarantine(n2)
 	if err != nil || allowed {
 		t.Fatalf("expected n2 blocked because n1 reservation was preserved, got allowed=%v err=%v", allowed, err)
 	}
@@ -576,7 +574,7 @@ func TestPolicyGenerationIdempotencyAndPreserveReservations(t *testing.T) {
 	if resolved.MinDistinctTasks != 3 {
 		t.Fatalf("expected updated MinDistinctTasks=3, got %d", resolved.MinDistinctTasks)
 	}
-	allowed, _, err = resolved.Budget.CanQuarantine(context.Background(), nil, n2)
+	allowed, _, err = resolved.Budget.CanQuarantine(n2)
 	if err != nil || allowed {
 		t.Fatalf("expected n2 still blocked after non-selector update, got allowed=%v err=%v", allowed, err)
 	}
@@ -806,7 +804,7 @@ func TestPolicyDiagnosticProfileArgsAndAcceleratorResource(t *testing.T) {
 	storeAMD := NewPolicyStore(ResolvedPolicy{
 		Budget: QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
 		DefaultProfile: DiagnosticProfileConfig{
-			AcceleratorResource: "amd.com/gpu",
+			AcceleratorResource: testAccelAMD,
 		},
 	}, nil)
 	if err := storeAMD.UpsertPolicy(pol); err != nil {
@@ -816,8 +814,8 @@ func TestPolicyDiagnosticProfileArgsAndAcceleratorResource(t *testing.T) {
 	if !ok {
 		t.Fatal("expected AMD policy match")
 	}
-	if got := resolvedAMD.SelectDiagnosticProfile("").AcceleratorResource; got != "amd.com/gpu" {
-		t.Fatalf("expected AcceleratorResource=amd.com/gpu, got %q", got)
+	if got := resolvedAMD.SelectDiagnosticProfile("").AcceleratorResource; got != testAccelAMD {
+		t.Fatalf("expected AcceleratorResource=%s, got %q", testAccelAMD, got)
 	}
 
 	// CPULimit and MemoryLimit inherited from defaults.DefaultProfile.
@@ -825,7 +823,7 @@ func TestPolicyDiagnosticProfileArgsAndAcceleratorResource(t *testing.T) {
 		Budget: QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
 		DefaultProfile: DiagnosticProfileConfig{
 			CPULimit:    "2",
-			MemoryLimit: "2Gi",
+			MemoryLimit: testMemLimit2Gi,
 		},
 	})
 	if err := storeLimits.UpsertPolicy(pol); err != nil {
@@ -836,8 +834,8 @@ func TestPolicyDiagnosticProfileArgsAndAcceleratorResource(t *testing.T) {
 		t.Fatal("expected limits policy match")
 	}
 	profLimits := resolvedLimits.SelectDiagnosticProfile("")
-	if profLimits.CPULimit != "2" || profLimits.MemoryLimit != "2Gi" {
-		t.Fatalf("expected CPULimit=2 MemoryLimit=2Gi, got cpu=%q mem=%q", profLimits.CPULimit, profLimits.MemoryLimit)
+	if profLimits.CPULimit != "2" || profLimits.MemoryLimit != testMemLimit2Gi {
+		t.Fatalf("expected CPULimit=2 MemoryLimit=%s, got cpu=%q mem=%q", testMemLimit2Gi, profLimits.CPULimit, profLimits.MemoryLimit)
 	}
 }
 
@@ -982,13 +980,15 @@ func TestReportTrackerLockFreePhaseCounts(t *testing.T) {
 	r1.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
 	tr.UpdateReport(r1)
 	if tr.ReportPhaseCount(nhv1alpha1.ReportPhasePending) != 0 || tr.ReportPhaseCount(nhv1alpha1.ReportPhaseDiagnosing) != 2 {
-		t.Fatalf("unexpected counts after Pending->Diagnosing: %+v", tr.ReportPhaseCounts())
+		t.Fatalf("unexpected counts after Pending->Diagnosing: pending=%d diagnosing=%d",
+			tr.ReportPhaseCount(nhv1alpha1.ReportPhasePending), tr.ReportPhaseCount(nhv1alpha1.ReportPhaseDiagnosing))
 	}
 
 	r1.Status.Phase = nhv1alpha1.ReportPhaseConfirmedUnhealthy
 	tr.UpdateReport(r1)
 	if tr.ReportPhaseCount(nhv1alpha1.ReportPhaseDiagnosing) != 1 || tr.ReportPhaseCount(nhv1alpha1.ReportPhaseConfirmedUnhealthy) != 1 {
-		t.Fatalf("unexpected counts after Diagnosing->ConfirmedUnhealthy: %+v", tr.ReportPhaseCounts())
+		t.Fatalf("unexpected counts after Diagnosing->ConfirmedUnhealthy: diagnosing=%d confirmed=%d",
+			tr.ReportPhaseCount(nhv1alpha1.ReportPhaseDiagnosing), tr.ReportPhaseCount(nhv1alpha1.ReportPhaseConfirmedUnhealthy))
 	}
 
 	// Delete reports and verify zero counts.
@@ -996,9 +996,16 @@ func TestReportTrackerLockFreePhaseCounts(t *testing.T) {
 	tr.DeleteReport("r1") // idempotent delete
 	tr.DeleteReport("r2")
 	tr.DeleteReport("r3")
-	counts := tr.ReportPhaseCounts()
-	if len(counts) != 0 {
-		t.Fatalf("expected empty phase counts after deleting all reports, got %+v", counts)
+	for _, p := range []nhv1alpha1.NodeReportPhase{
+		nhv1alpha1.ReportPhasePending,
+		nhv1alpha1.ReportPhaseBlockedByBudget,
+		nhv1alpha1.ReportPhaseDiagnosing,
+		nhv1alpha1.ReportPhaseCleared,
+		nhv1alpha1.ReportPhaseConfirmedUnhealthy,
+	} {
+		if got := tr.ReportPhaseCount(p); got != 0 {
+			t.Fatalf("expected zero count for %s after deleting all reports, got %d", p, got)
+		}
 	}
 
 	// Concurrent reads and writes under -race.
@@ -1017,7 +1024,6 @@ func TestReportTrackerLockFreePhaseCounts(t *testing.T) {
 		for range 200 {
 			_ = tr.ReportPhaseCount(nhv1alpha1.ReportPhasePending)
 			_ = tr.ReportPhaseCount(nhv1alpha1.ReportPhaseCleared)
-			_ = tr.ReportPhaseCounts()
 		}
 	}()
 	wg.Wait()

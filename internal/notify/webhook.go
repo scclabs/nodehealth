@@ -81,6 +81,10 @@ const (
 	EventQuarantineBlockedByBudget = "QuarantineBlockedByBudget"
 	EventDiagnosticFailed          = "DiagnosticFailed"
 	EventNodeDrained               = "NodeDrained"
+	EventNodeDrainTimeout          = "NodeDrainTimeout"
+	EventNodeRecovered             = "NodeRecovered"
+	EventNodeFlappingDetected      = "NodeFlappingDetected"
+	EventNodeSuspected             = "NodeSuspected"
 
 	// Delivery result labels passed to OnSent.
 	ResultSucceeded   = "succeeded"
@@ -99,6 +103,9 @@ func DefaultEvents() []string {
 		EventQuarantineBlockedByBudget,
 		EventDiagnosticFailed,
 		EventNodeDrained,
+		EventNodeDrainTimeout,
+		EventNodeRecovered,
+		EventNodeFlappingDetected,
 	}
 }
 
@@ -108,6 +115,7 @@ type EventPayload struct {
 	Event     string                       `json:"event"`
 	Timestamp time.Time                    `json:"timestamp"`
 	Cluster   string                       `json:"cluster,omitempty"`
+	Policy    string                       `json:"policy,omitempty"`
 	Node      string                       `json:"node"`
 	Layer     string                       `json:"layer,omitempty"`
 	Reason    string                       `json:"reason,omitempty"`
@@ -141,6 +149,10 @@ type WebhookConfig struct {
 
 	// SecretFile is an optional path to a file containing the HMAC-SHA256 signing secret.
 	SecretFile string
+
+	// AuthHeaderFile is an optional path to a file containing the Authorization
+	// HTTP header value (e.g. "Bearer <token>"), hot-reloaded on file updates.
+	AuthHeaderFile string
 
 	// Events filters which payload.Event values are delivered. Empty defaults to DefaultEvents().
 	Events []string
@@ -183,14 +195,80 @@ type WebhookConfig struct {
 	Logger logr.Logger
 }
 
+type reloadingSecret struct {
+	path    string
+	kind    string
+	mu      sync.RWMutex
+	value   []byte
+	modTime time.Time
+}
+
+func newReloadingSecret(path, kind string) (*reloadingSecret, error) {
+	if path == "" {
+		return nil, nil
+	}
+	val, modTime, err := loadSecretFile(path, kind)
+	if err != nil {
+		return nil, err
+	}
+	return &reloadingSecret{
+		path:    path,
+		kind:    kind,
+		value:   val,
+		modTime: modTime,
+	}, nil
+}
+
+func (r *reloadingSecret) current(logger logr.Logger, endpoint string) []byte {
+	if r == nil {
+		return nil
+	}
+	info, err := os.Stat(r.path)
+	if err != nil {
+		logger.Error(err, "Failed to stat webhook credential file, keeping previous value",
+			"kind", r.kind,
+			"endpoint", SanitizeURLForLog(endpoint),
+		)
+		r.mu.RLock()
+		val := r.value
+		r.mu.RUnlock()
+		return val
+	}
+
+	r.mu.RLock()
+	unchanged := info.ModTime().Equal(r.modTime)
+	val := r.value
+	r.mu.RUnlock()
+	if unchanged {
+		return val
+	}
+
+	newVal, modTime, err := loadSecretFile(r.path, r.kind)
+	if err != nil {
+		logger.Error(err, "Failed to reload webhook credential file, keeping previous value",
+			"kind", r.kind,
+			"endpoint", SanitizeURLForLog(endpoint),
+		)
+		return val
+	}
+
+	r.mu.Lock()
+	r.value = newVal
+	r.modTime = modTime
+	r.mu.Unlock()
+	logger.Info("Reloaded webhook credential file",
+		"kind", r.kind,
+		"endpoint", SanitizeURLForLog(endpoint),
+	)
+	return newVal
+}
+
 // WebhookNotifier delivers nodehealth events to an HTTP(S) webhook asynchronously
 // via a bounded queue, exponential backoff retries, and a consecutive-failure circuit breaker.
 type WebhookNotifier struct {
 	endpoint                string
-	secretFile              string
-	secretMu                sync.RWMutex
-	secret                  []byte
-	secretModTime           time.Time
+	signingSecret           *reloadingSecret
+	authHeader              *reloadingSecret
 	events                  map[string]struct{}
 	clusterName             string
 	client                  *http.Client
@@ -220,16 +298,13 @@ func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
 		return nil, err
 	}
 
-	var (
-		secret        []byte
-		secretModTime time.Time
-	)
-	if cfg.SecretFile != "" {
-		var err error
-		secret, secretModTime, err = loadSecretFile(cfg.SecretFile)
-		if err != nil {
-			return nil, err
-		}
+	signingSecret, err := newReloadingSecret(cfg.SecretFile, "signing-secret")
+	if err != nil {
+		return nil, err
+	}
+	authHeader, err := newReloadingSecret(cfg.AuthHeaderFile, "auth-header")
+	if err != nil {
+		return nil, err
 	}
 
 	timeout := cfg.Timeout
@@ -276,9 +351,8 @@ func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
 
 	return &WebhookNotifier{
 		endpoint:                cfg.URL,
-		secretFile:              cfg.SecretFile,
-		secret:                  secret,
-		secretModTime:           secretModTime,
+		signingSecret:           signingSecret,
+		authHeader:              authHeader,
 		events:                  buildEventSet(cfg.Events),
 		clusterName:             cfg.ClusterName,
 		client:                  httpClient,
@@ -465,8 +539,11 @@ func (w *WebhookNotifier) sendOnce(ctx context.Context, event string, body []byt
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "nodehealth-controller/"+DefaultPayloadVersion)
 	req.Header.Set(EventHeader, event)
-	if secret := w.currentSecret(); len(secret) > 0 {
+	if secret := w.signingSecret.current(w.logger, w.endpoint); len(secret) > 0 {
 		req.Header.Set(SignatureHeader, ComputeSignature(body, secret))
+	}
+	if auth := w.authHeader.current(w.logger, w.endpoint); len(auth) > 0 {
+		req.Header.Set("Authorization", string(auth))
 	}
 
 	resp, err := w.client.Do(req)
@@ -549,66 +626,24 @@ func SanitizeURLForLog(rawURL string) string {
 	return parsed.String()
 }
 
-func (w *WebhookNotifier) currentSecret() []byte {
-	if w.secretFile == "" {
-		return nil
-	}
-
-	info, err := os.Stat(w.secretFile)
-	if err != nil {
-		w.logger.Error(err, "Failed to stat webhook secret file, keeping previous secret",
-			"endpoint", SanitizeURLForLog(w.endpoint),
-		)
-		w.secretMu.RLock()
-		sec := w.secret
-		w.secretMu.RUnlock()
-		return sec
-	}
-
-	w.secretMu.RLock()
-	unchanged := info.ModTime().Equal(w.secretModTime)
-	sec := w.secret
-	w.secretMu.RUnlock()
-	if unchanged {
-		return sec
-	}
-
-	newSecret, modTime, err := loadSecretFile(w.secretFile)
-	if err != nil {
-		w.logger.Error(err, "Failed to reload webhook secret file, keeping previous secret",
-			"endpoint", SanitizeURLForLog(w.endpoint),
-		)
-		return sec
-	}
-
-	w.secretMu.Lock()
-	w.secret = newSecret
-	w.secretModTime = modTime
-	w.secretMu.Unlock()
-	w.logger.Info("Reloaded webhook signing secret",
-		"endpoint", SanitizeURLForLog(w.endpoint),
-	)
-	return newSecret
-}
-
-func loadSecretFile(path string) ([]byte, time.Time, error) {
+func loadSecretFile(path, kind string) ([]byte, time.Time, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("read webhook secret file: %w", err)
+		return nil, time.Time{}, fmt.Errorf("read webhook %s file: %w", kind, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("stat webhook secret file: %w", err)
+		return nil, time.Time{}, fmt.Errorf("stat webhook %s file: %w", kind, err)
 	}
 	raw, err := io.ReadAll(f)
 	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("read webhook secret file: %w", err)
+		return nil, time.Time{}, fmt.Errorf("read webhook %s file: %w", kind, err)
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return nil, time.Time{}, fmt.Errorf("webhook secret file %q is empty", path)
+		return nil, time.Time{}, fmt.Errorf("webhook %s file %q is empty", kind, path)
 	}
 	return trimmed, info.ModTime(), nil
 }

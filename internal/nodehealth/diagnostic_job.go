@@ -42,7 +42,6 @@ const (
 	diagCacheSyncRequeue = 2 * time.Second
 	minDiagCPUReqMilli   = int64(100)
 	minDiagMemReqBytes   = int64(128 * 1024 * 1024)
-	diagTmpSizeLimit     = int64(1024 * 1024 * 1024)
 )
 
 // activeJobEntry records an in-flight diagnostic Job reference ("ns/name") and
@@ -166,6 +165,7 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 		r.notify(notify.EventPayload{
 			Event:     notify.EventDiagnosticFailed,
 			Timestamp: now.UTC(),
+			Policy:    eff.PolicyName,
 			Node:      node.Name,
 			Layer:     "L3",
 			Reason:    report.Spec.Reason,
@@ -356,6 +356,18 @@ func (r *NodeReportReconciler) findOrAttachDiagnosticJob(
 			return j, false, nil
 		}
 	}
+	// If a sibling report already ran and finished a diagnostic Job for this node
+	// on or after this report's creation time, attach to that Job so an unbound
+	// Pending sibling racing with settlement never launches a duplicate Job.
+	if report.Spec.Action != nhv1alpha1.ActionVerify && !report.CreationTimestamp.IsZero() {
+		for i := range jobs.Items {
+			j := &jobs.Items[i]
+			if j.DeletionTimestamp.IsZero() && jobTargetsNode(j, nodeName) &&
+				!j.CreationTimestamp.IsZero() && !j.CreationTimestamp.Time.Before(report.CreationTimestamp.Time) {
+				return j, false, nil
+			}
+		}
+	}
 	return nil, false, nil
 }
 
@@ -395,7 +407,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	if evalErr != nil {
 		return ctrl.Result{}, evalErr
 	}
-	report.Status.Metric = metric
+	report.Status.Metric = metric //nolint:staticcheck // Backward-compatible v1alpha1 mirror of Metrics[last].
 	report.Status.Metrics = allMetrics
 
 	observeDuration := func(verdict string) {
@@ -426,6 +438,17 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 			metrics.RecordQuarantineAction("L3", "clear_taint", report.Spec.Reason, false)
 			metrics.DiagnosticsTotal.WithLabelValues("cleared").Inc()
 			observeDuration("cleared")
+			r.notify(notify.EventPayload{
+				Event:     notify.EventNodeRecovered,
+				Timestamp: now.UTC(),
+				Policy:    eff.PolicyName,
+				Node:      node.Name,
+				Layer:     "L3",
+				Reason:    report.Spec.Reason,
+				Report:    report.Name,
+				Metric:    metric,
+				Message:   evalMsg,
+			})
 			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "VerifiedCleared", evalMsg, now, false)
 		}
 		metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
@@ -433,11 +456,12 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 		r.notify(notify.EventPayload{
 			Event:     notify.EventDiagnosticFailed,
 			Timestamp: now.UTC(),
+			Policy:    eff.PolicyName,
 			Node:      node.Name,
 			Layer:     "L3",
 			Reason:    report.Spec.Reason,
 			Report:    report.Name,
-			Metric:    report.Status.Metric,
+			Metric:    metric,
 			Message:   evalMsg,
 		})
 		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "ThresholdFailed", evalMsg, now, false)
@@ -481,11 +505,12 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	r.notify(notify.EventPayload{
 		Event:     notify.EventDiagnosticFailed,
 		Timestamp: now.UTC(),
+		Policy:    eff.PolicyName,
 		Node:      node.Name,
 		Layer:     "L3",
 		Reason:    report.Spec.Reason,
 		Report:    report.Name,
-		Metric:    report.Status.Metric,
+		Metric:    metric,
 		Message:   evalMsg,
 	})
 	return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "ThresholdFailed", evalMsg, now, true)
@@ -522,11 +547,7 @@ func applyDiagnosticResourceLimits(resources *corev1.ResourceRequirements, prof 
 // buildDiagnosticJob renders a Job pinned to the target Node via required
 // NodeAffinity (rather than PodSpec.NodeName) so kube-scheduler queues the Pod
 // cleanly until existing workloads finish releasing GPUs.
-func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport, namespace, name string, profiles ...DiagnosticProfileConfig) *batchv1.Job {
-	prof := r.defaultProfileConfig()
-	if len(profiles) > 0 {
-		prof = profiles[0]
-	}
+func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport, namespace, name string, prof DiagnosticProfileConfig) *batchv1.Job {
 	var containerCmd, containerArgs []string
 	if len(prof.Args) > 0 || len(prof.Command) > 1 {
 		containerCmd = prof.Command
@@ -572,22 +593,28 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 	}
 	applyDiagnosticResourceLimits(&resources, prof)
 
-	// Always mount a bounded writable /tmp EmptyDir so OpenMPI/CUDA/NCCL
-	// benchmarks can create runtime session files while keeping the container's
-	// root filesystem read-only.
-	tmpSize := *resource.NewQuantity(diagTmpSizeLimit, resource.BinarySI)
-	volumes := []corev1.Volume{{
-		Name: "tmp",
-		EmptyDir: &corev1.EmptyDirVolumeSource{
-			SizeLimit: &tmpSize,
-		},
-	}}
-	volumeMounts := []corev1.VolumeMount{{
-		Name:      "tmp",
-		MountPath: "/tmp",
-	}}
+	var volumes []corev1.Volume
+	var volumeMounts []corev1.VolumeMount
+	tmpSize := strings.TrimSpace(prof.TmpSizeLimit)
+	if tmpSize == "" {
+		tmpSize = DefaultTmpSizeLimit
+	}
+	if tmpSize != "0" {
+		if tmpQty, err := resource.ParseQuantity(tmpSize); err == nil && tmpQty.Sign() > 0 {
+			volumes = append(volumes, corev1.Volume{
+				Name: "tmp",
+				EmptyDir: &corev1.EmptyDirVolumeSource{
+					SizeLimit: &tmpQty,
+				},
+			})
+			volumeMounts = append(volumeMounts, corev1.VolumeMount{
+				Name:      "tmp",
+				MountPath: "/tmp",
+			})
+		}
+	}
 	if prof.ShmSize != "" {
-		if shmQty, err := resource.ParseQuantity(prof.ShmSize); err == nil {
+		if shmQty, err := resource.ParseQuantity(prof.ShmSize); err == nil && shmQty.Sign() > 0 {
 			volumes = append(volumes, corev1.Volume{
 				Name: "dshm",
 				EmptyDir: &corev1.EmptyDirVolumeSource{
@@ -599,6 +626,19 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 				Name:      "dshm",
 				MountPath: "/dev/shm",
 			})
+		}
+	}
+
+	var envVars []corev1.EnvVar
+	if len(prof.Env) > 0 {
+		keys := make([]string, 0, len(prof.Env))
+		for k := range prof.Env {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		envVars = make([]corev1.EnvVar, 0, len(keys))
+		for _, k := range keys {
+			envVars = append(envVars, corev1.EnvVar{Name: k, Value: prof.Env[k]})
 		}
 	}
 
@@ -676,6 +716,7 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 						Image:        prof.Image,
 						Command:      containerCmd,
 						Args:         containerArgs,
+						Env:          envVars,
 						Resources:    resources,
 						VolumeMounts: volumeMounts,
 						SecurityContext: &corev1.SecurityContext{
@@ -696,6 +737,7 @@ func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 	prof DiagnosticProfileConfig,
 	isVerify bool,
 ) (bool, *nhv1alpha1.DiagnosticMetric, []nhv1alpha1.DiagnosticMetric, string, error) {
+	needMetrics := len(prof.MetricRules) > 0 || prof.MinMetricValue > 0
 	var parsed *nhv1alpha1.DiagnosticMetric
 	var allMetrics []nhv1alpha1.DiagnosticMetric
 	if r.LogReader != nil {
@@ -704,14 +746,14 @@ func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 			ManagedByLabel: ManagedByValue,
 			"job-name":     jobName,
 		}); err != nil {
-			if prof.MinMetricValue > 0 {
+			if needMetrics {
 				return false, nil, nil, "", err
 			}
 		} else if len(pods.Items) > 0 {
 			podName := selectDiagnosticPod(pods.Items)
 			raw, logErr := r.LogReader(ctx, namespace, podName, diagnosticContainerName)
 			if logErr != nil {
-				if prof.MinMetricValue > 0 && !apierrors.IsNotFound(logErr) {
+				if needMetrics && !apierrors.IsNotFound(logErr) {
 					return false, nil, nil, "", logErr
 				}
 			} else if raw != "" {
@@ -727,13 +769,14 @@ func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 	if isVerify {
 		clearDesc = "unhealthy taint cleared"
 	}
+	if len(prof.MetricRules) > 0 {
+		passed, msg := evaluateMetricRules(allMetrics, prof.MetricRules, clearDesc)
+		return passed, parsed, allMetrics, msg, nil
+	}
 	if prof.MinMetricValue <= 0 {
 		return true, parsed, allMetrics, fmt.Sprintf("Diagnostic job passed; %s", clearDesc), nil
 	}
-	opSymbol := ">="
-	if strings.EqualFold(strings.TrimSpace(prof.MetricOperator), MetricOperatorLTE) {
-		opSymbol = "<="
-	}
+	opSymbol := MetricOperatorSymbol(prof.MetricOperator)
 	if parsed == nil {
 		return false, nil, allMetrics, fmt.Sprintf("Diagnostic job produced no parseable metric (required %s %.2f)", opSymbol, prof.MinMetricValue), nil
 	}
@@ -744,6 +787,33 @@ func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 	}
 	return true, parsed, allMetrics, fmt.Sprintf("Diagnostic metric %s=%s %s met threshold (%s %.2f); %s",
 		parsed.Name, parsed.Value, parsed.Unit, opSymbol, prof.MinMetricValue, clearDesc), nil
+}
+
+func evaluateMetricRules(allMetrics []nhv1alpha1.DiagnosticMetric, rules []CompiledMetricRule, clearDesc string) (bool, string) {
+	observed := make(map[string]nhv1alpha1.DiagnosticMetric, len(allMetrics))
+	for _, m := range allMetrics {
+		observed[m.Name] = m
+	}
+	var failures []string
+	for _, rule := range rules {
+		sym := MetricOperatorSymbol(rule.Operator)
+		m, found := observed[rule.Name]
+		if !found {
+			if rule.Required {
+				failures = append(failures, fmt.Sprintf("%s missing (required %s %.2f)", rule.Name, sym, rule.Threshold))
+			}
+			continue
+		}
+		val, ok := ParseFloat(m.Value)
+		if !ok || !CompareMetric(val, rule.Threshold, rule.Operator) {
+			valDesc := strings.TrimSpace(fmt.Sprintf("%s=%s %s", m.Name, m.Value, m.Unit))
+			failures = append(failures, fmt.Sprintf("%s failed (%s %.2f)", valDesc, sym, rule.Threshold))
+		}
+	}
+	if len(failures) > 0 {
+		return false, fmt.Sprintf("Diagnostic metric rules failed (%s); node quarantined", strings.Join(failures, "; "))
+	}
+	return true, fmt.Sprintf("Diagnostic met all %d metric rules; %s", len(rules), clearDesc)
 }
 
 func selectDiagnosticPod(pods []corev1.Pod) string {

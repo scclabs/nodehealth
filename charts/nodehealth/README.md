@@ -37,9 +37,13 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `image.repository` | `ghcr.io/scclabs/nodehealth` | 控制器镜像仓库 |
 | `image.tag` | `""` | 镜像标签（留空时使用 Chart 的 `appVersion`） |
 | `image.pullPolicy` | `IfNotPresent` | 镜像拉取策略 |
+| `imagePullSecrets` | `[]` | 拉取私有控制器镜像所需的 `ImagePullSecrets` |
 | `replicaCount` | `1` | 控制器副本数 |
 | `leaderElection` | `true` | 是否启用选主（多副本高可用必需） |
 | `leaderElectionID` | `"nodehealth.scclabs.dev"` | 选主 `Lease` 锁名称 |
+| `priorityClassName` | `""` | 控制器 Pod 优先级类名 |
+| `podAnnotations` | `{}` | 附加到控制器 Pod 的注解 |
+| `podLabels` | `{}` | 附加到控制器 Pod 的标签 |
 | `serviceAccount.create` | `true` | 是否创建 `ServiceAccount` |
 | `serviceAccount.name` | `nodehealth` | `ServiceAccount` 名称 |
 | `rbac.create` | `true` | 是否创建最小权限 RBAC 资源 |
@@ -61,10 +65,15 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `metrics.serviceMonitor.enabled` | `false` | 是否创建 Prometheus Operator `ServiceMonitor` |
 | `metrics.serviceMonitor.interval` | `"30s"` | 抓取间隔 |
 | `metrics.serviceMonitor.scrapeTimeout` | `"10s"` | 抓取超时 |
+| `metrics.serviceMonitor.scheme` | `""` | 覆盖抓取协议（留空时随 `metrics.secure` 自动选择 `https`/`http`） |
+| `metrics.serviceMonitor.bearerTokenFile` | `""` | 覆盖抓取 Bearer Token 文件路径 |
 | `metrics.serviceMonitor.additionalLabels` | `{}` | 附加到 `ServiceMonitor` 的标签 |
 | `metrics.serviceMonitor.tlsConfig` | `{}` | 生产环境自定义 TLS 校验（建议设置 `caFile` 与 `serverName`） |
 | `metrics.prometheusRule.enabled` | `false` | 是否创建内置告警规则 `PrometheusRule` |
 | `metrics.prometheusRule.additionalLabels` | `{}` | 附加到 `PrometheusRule` 的标签 |
+| `metrics.grafanaDashboard.enabled` | `false` | 是否渲染 Grafana Dashboard `ConfigMap` |
+| `metrics.grafanaDashboard.labels` | `{grafana_dashboard: "1"}` | Dashboard `ConfigMap` 标签 |
+| `metrics.grafanaDashboard.annotations` | `{}` | Dashboard `ConfigMap` 注解 |
 | `podDisruptionBudget.enabled` | `false` | 是否创建 `PodDisruptionBudget` |
 | `podDisruptionBudget.minAvailable` | `1` | 最小可用副本数（也可在自定义 values 中改设 `maxUnavailable`） |
 | `networkPolicy.enabled` | `false` | 是否创建 `NetworkPolicy` 收敛入站/出站流量 |
@@ -76,6 +85,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
+| `controller.shardSelector` | `""` | 可选 Node 标签分片选择器（在 Informer 源头实现水平分片） |
 | `controller.unhealthyConditions` | `"GPUXidError=True,RDMALinkDown=True,GPUHealthy=False"` | 触发 L1 确定性隔离的 `NodeCondition` 规则 |
 | `controller.unhealthyTaintKey` | `"scclabs.dev/node-unhealthy"` | 确诊故障节点污点键（`NoSchedule`） |
 | `controller.suspectedTaintKey` | `"scclabs.dev/node-suspected"` | 疑似故障节点临时污点键（`NoSchedule`） |
@@ -83,6 +93,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.maxUnhealthyPercent` | `5` | 池内同时隔离节点比例上限（`0`-`100`） |
 | `controller.maxUnhealthyMin` | `1` | 小节点池隔离保底台数 |
 | `controller.autoClearHealthy` | `false` | L1 故障条件全部恢复后是否自动移除永久污点 |
+| `controller.enableAutoVerify` | `false` | 是否为带永久污点且标注 `nodehealth.scclabs.dev/auto-verify=true` 的节点自动发起上线验收 `Verify` 报告 |
 | `controller.allowControlPlane` | `false` | 是否允许隔离控制面节点（默认禁用） |
 | `controller.dryRun` | `false` | 演练模式：仅评估与记录，不修改节点污点或创建诊断 `Job` |
 | `controller.reportTTL` | `"72h"` | 终态 `NodeReport` 自动 GC TTL（`"0"` 关闭） |
@@ -132,7 +143,9 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.webhook.allowPrivateIPs` | `false` | 是否放行私网/回环 IP（链路本地与云元数据 IP 始终阻断） |
 | `controller.webhook.secretName` | `""` | HMAC-SHA256 签名密钥 Secret 名称（只读挂载，支持热轮换） |
 | `controller.webhook.secretKey` | `"secret"` | Secret 中保存签名密钥的键名 |
-| `controller.webhook.events` | `""` | 订阅事件列表（默认 `NodeQuarantined,QuarantineBlockedByBudget,DiagnosticFailed,NodeDrained`） |
+| `controller.webhook.authHeaderSecretName` | `""` | 可选 `Authorization` 请求头 Secret 名称（只读挂载，支持热轮换） |
+| `controller.webhook.authHeaderSecretKey` | `"authorization"` | Secret 中保存 `Authorization` 值的键名 |
+| `controller.webhook.events` | `""` | 订阅事件列表（默认含隔离/熔断/诊断失败/驱逐/驱逐超时/恢复/震荡事件） |
 | `controller.webhook.timeout` | `"5s"` | 单次 Webhook 请求超时 |
 
 ## 相关文档

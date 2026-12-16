@@ -39,11 +39,18 @@ const (
 	// MetricOperatorLTE requires the measured metric to be <= threshold (e.g. latency, error count).
 	MetricOperatorLTE = "lte"
 
+	// MetricOperatorEQ requires the measured metric to equal threshold (within floating-point epsilon).
+	MetricOperatorEQ = "eq"
+
+	// DefaultTmpSizeLimit is the default /tmp EmptyDir size limit mounted in diagnostic Jobs.
+	DefaultTmpSizeLimit = "256Mi"
+
 	ncclSummaryLabel = "Avg bus bandwidth"
 	defaultNCCLUnit  = "GB/s"
 	maxK8sNameLen    = 63
 	maxMetricNameLen = 64
 	maxMetricUnitLen = 32
+	floatEqEpsilon   = 1e-9
 )
 
 // SanitizeMetricField strips non-printable ASCII and control characters
@@ -134,38 +141,6 @@ func truncateWithHash(candidate, hashInput, fallbackHead string, allowExact bool
 		head = fallbackHead
 	}
 	return head + "-" + hash
-}
-
-// ParseDiagnosticMetric extracts the last reported diagnostic measurement (JSON
-// metric marker or nccl-tests summary line) from container output without
-// allocating a slice of all log lines.
-func ParseDiagnosticMetric(output string) (*nhv1alpha1.DiagnosticMetric, bool) {
-	rem := output
-	for rem != "" {
-		idx := strings.LastIndexByte(rem, '\n')
-		var raw string
-		if idx >= 0 {
-			raw = rem[idx+1:]
-			rem = rem[:idx]
-		} else {
-			raw = rem
-			rem = ""
-		}
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "{") {
-			if m, ok := parseJSONMarker(line); ok {
-				return m, true
-			}
-			continue
-		}
-		if m, ok := parseNCCLSummary(line); ok {
-			return m, true
-		}
-	}
-	return nil, false
 }
 
 func parseJSONMarker(line string) (*nhv1alpha1.DiagnosticMetric, bool) {
@@ -264,12 +239,28 @@ func ParseAllDiagnosticMetrics(output string) []nhv1alpha1.DiagnosticMetric {
 }
 
 // CompareMetric evaluates val against threshold using operator ("lte" for <=,
-// "" or "gte" for >=).
+// "eq" for ==, and "" or "gte" for >=).
 func CompareMetric(val, threshold float64, operator string) bool {
-	if strings.EqualFold(strings.TrimSpace(operator), MetricOperatorLTE) {
+	switch strings.ToLower(strings.TrimSpace(operator)) {
+	case MetricOperatorLTE:
 		return val <= threshold
+	case MetricOperatorEQ:
+		return math.Abs(val-threshold) <= floatEqEpsilon
+	default:
+		return val >= threshold
 	}
-	return val >= threshold
+}
+
+// MetricOperatorSymbol returns a human-readable comparison symbol for operator.
+func MetricOperatorSymbol(operator string) string {
+	switch strings.ToLower(strings.TrimSpace(operator)) {
+	case MetricOperatorLTE:
+		return "<="
+	case MetricOperatorEQ:
+		return "=="
+	default:
+		return ">="
+	}
 }
 
 // ParseResourceMap parses k=v resource strings (e.g. "rdma/rdma_shared_device_a=1")

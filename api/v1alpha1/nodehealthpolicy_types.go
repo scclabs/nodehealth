@@ -69,6 +69,48 @@ type CooldownSpec struct {
 	MaxDiagnosticsPerWindow *int32 `json:"maxDiagnosticsPerWindow,omitempty"`
 }
 
+// MetricRule defines one named threshold check evaluated against parsed diagnostic metrics.
+type MetricRule struct {
+	// Name matches DiagnosticMetric.Name (exact match).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	Name string `json:"name"`
+
+	// Operator compares the observed metric against Threshold ("gte", "lte", or "eq").
+	// +kubebuilder:validation:Enum=gte;lte;eq
+	// +kubebuilder:default=gte
+	// +optional
+	Operator string `json:"operator,omitempty"`
+
+	// Threshold is the finite decimal threshold value serialized as a string.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	Threshold string `json:"threshold"`
+
+	// Required fails verification when the named metric is absent from diagnostic logs.
+	// Defaults to true when omitted.
+	// +kubebuilder:default=true
+	// +optional
+	Required *bool `json:"required,omitempty"`
+}
+
+// DrainSpec configures per-pool safe drain overrides for confirmed unhealthy nodes.
+// Enabling drain in a policy requires global --enable-drain=true (RBAC security ceiling).
+type DrainSpec struct {
+	// Enabled controls whether confirmed unhealthy nodes in this pool are drained.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// Timeout overrides the per-node safe drain timeout before marking DrainTimeout.
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+
+	// SkipNamespaces overrides the list of namespaces skipped during safe drain.
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	SkipNamespaces []string `json:"skipNamespaces,omitempty"`
+}
+
 // DiagnosticProfile defines one diagnostic benchmark configuration and the fault
 // reasons it handles.
 type DiagnosticProfile struct {
@@ -99,10 +141,16 @@ type DiagnosticProfile struct {
 	// +optional
 	Args []string `json:"args,omitempty"`
 
-	// GPUCount is the number of nvidia.com/gpu devices requested by the Job.
+	// GPUCount is the number of accelerator devices requested by the Job.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	GPUCount int32 `json:"gpuCount,omitempty"`
+
+	// AcceleratorResource overrides the device-plugin resource name requested by
+	// this profile (e.g. "nvidia.com/gpu", "amd.com/gpu", "huawei.com/Ascend910").
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	AcceleratorResource string `json:"acceleratorResource,omitempty"`
 
 	// RuntimeClassName specifies the Kubernetes RuntimeClass for the diagnostic
 	// Pod (e.g. "nvidia" when the GPU runtime is not the node default).
@@ -122,10 +170,22 @@ type DiagnosticProfile struct {
 	// +optional
 	MemoryLimit string `json:"memoryLimit,omitempty"`
 
+	// TmpSizeLimit configures the size limit of the writable /tmp EmptyDir volume
+	// mounted under readOnlyRootFilesystem (defaults to "256Mi"; "0" disables).
+	// +kubebuilder:validation:MaxLength=32
+	// +optional
+	TmpSizeLimit string `json:"tmpSizeLimit,omitempty"`
+
 	// ShmSize configures an in-memory /dev/shm volume size limit (e.g. "4Gi").
 	// +kubebuilder:validation:MaxLength=32
 	// +optional
 	ShmSize string `json:"shmSize,omitempty"`
+
+	// Env specifies literal key-value environment variables injected into the
+	// diagnostic container (e.g. NCCL_IB_HCA, NCCL_DEBUG, UCX_NET_DEVICES).
+	// +kubebuilder:validation:MaxProperties=32
+	// +optional
+	Env map[string]string `json:"env,omitempty"`
 
 	// ExtraResources specifies additional extended resources (e.g. RDMA devices)
 	// requested by the diagnostic container.
@@ -154,13 +214,26 @@ type DiagnosticProfile struct {
 	// +optional
 	TimeoutSeconds int64 `json:"timeoutSeconds,omitempty"`
 
+	// MetricRules specifies named multi-metric threshold checks evaluated against
+	// all metrics parsed from the diagnostic Job logs. When non-empty, MetricRules
+	// takes precedence over MinMetricValue/MetricOperator.
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	MetricRules []MetricRule `json:"metricRules,omitempty"`
+
 	// MinMetricValue is the decimal threshold value (serialized as a string) used
-	// to evaluate the diagnostic metric.
+	// to evaluate the last parsed diagnostic metric when MetricRules is empty.
+	//
+	// Deprecated: prefer MetricRules for structured named threshold checks;
+	// scheduled for consolidation in v1beta1.
 	// +optional
 	MinMetricValue string `json:"minMetricValue,omitempty"`
 
-	// MetricOperator controls how the parsed metric is compared against
+	// MetricOperator controls how the last parsed metric is compared against
 	// MinMetricValue ("gte" for throughput/bandwidth, "lte" for latency/errors).
+	//
+	// Deprecated: prefer MetricRules for structured named threshold checks;
+	// scheduled for consolidation in v1beta1.
 	// +kubebuilder:validation:Enum=gte;lte
 	// +optional
 	MetricOperator string `json:"metricOperator,omitempty"`
@@ -175,6 +248,8 @@ type DiagnosticsSpec struct {
 
 	// Profiles lists the available diagnostic benchmark profiles for this pool.
 	// +kubebuilder:validation:MaxItems=32
+	// +listType=map
+	// +listMapKey=name
 	// +optional
 	Profiles []DiagnosticProfile `json:"profiles,omitempty"`
 }
@@ -209,6 +284,17 @@ type NodeHealthPolicySpec struct {
 	// unhealthy taint when all unhealthy NodeConditions recover.
 	// +optional
 	AutoClearHealthy *bool `json:"autoClearHealthy,omitempty"`
+
+	// DryRun enables shadow mode for nodes governed by this policy without
+	// mutating Node taints or launching diagnostic Jobs. Global --dry-run=true
+	// always takes precedence and cannot be overridden to false by a policy.
+	// +optional
+	DryRun *bool `json:"dryRun,omitempty"`
+
+	// Drain configures optional per-pool safe drain overrides for confirmed
+	// unhealthy nodes. Enabling drain requires global --enable-drain=true.
+	// +optional
+	Drain *DrainSpec `json:"drain,omitempty"`
 
 	// Budget configures the quarantine blast-radius circuit breaker for this pool.
 	// +optional

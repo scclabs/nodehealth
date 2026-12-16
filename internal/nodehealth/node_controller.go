@@ -20,11 +20,13 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strconv"
 	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/labels"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -33,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/recorder"
 
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 	"github.com/scclabs/nodehealth/internal/metrics"
 	"github.com/scclabs/nodehealth/internal/notify"
 )
@@ -48,21 +51,11 @@ type NodeConditionReconciler struct {
 	client.Client
 	Recorder recorder.EventRecorder
 
-	// UnhealthyConditions are deterministic hardware fault conditions (e.g. GPUXidError, GPUHealthy=False).
-	UnhealthyConditions []ConditionRule
+	// Policies resolves per-pool NodeHealthPolicy overrides and CLI defaults.
+	Policies *PolicyStore
 
 	// UnhealthyTaintKey defaults to DefaultUnhealthyTaintKey.
 	UnhealthyTaintKey string
-
-	// PoolSelector optionally limits reconciliation to matching nodes.
-	PoolSelector labels.Selector
-
-	// Budget enforces the maxUnhealthyPercent circuit breaker.
-	Budget QuarantineBudget
-
-	// AutoClearHealthy removes UnhealthyTaintKey automatically when all configured
-	// unhealthy conditions clear. Defaults to false (require manual or diagnostic clearance).
-	AutoClearHealthy bool
 
 	// AllowControlPlane allows tainting control-plane/master nodes when true.
 	// Defaults to false to protect cluster control-plane availability.
@@ -71,15 +64,14 @@ type NodeConditionReconciler struct {
 	// MaxConcurrentReconciles controls worker concurrency (defaults to 4 when <= 0).
 	MaxConcurrentReconciles int
 
-	// ConditionHoldDuration requires an unhealthy NodeCondition to persist for at
-	// least this duration before L1 quarantine is applied.
-	ConditionHoldDuration time.Duration
-
-	// DryRun evaluates quarantine and recovery decisions without patching Nodes.
+	// DryRun globally enforces shadow mode without patching Nodes (cannot be
+	// overridden to false by individual NodeHealthPolicies).
 	DryRun bool
 
-	// Policies optionally resolves per-pool NodeHealthPolicy overrides.
-	Policies *PolicyStore
+	// EnableAutoVerify automatically creates an action=Verify NodeReport when a
+	// node carries UnhealthyTaintKey, AutoVerifyAnnotation=true, and no active
+	// L1 unhealthy NodeConditions.
+	EnableAutoVerify bool
 
 	// Notifier optionally dispatches asynchronous webhook notifications.
 	Notifier notify.Notifier
@@ -94,8 +86,8 @@ type NodeConditionReconciler struct {
 
 // Reconcile inspects one Node's deterministic hardware conditions.
 func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	if r.Policies == nil && len(r.UnhealthyConditions) == 0 {
-		return ctrl.Result{}, nil
+	if r.Policies == nil {
+		return ctrl.Result{}, fmt.Errorf("NodeConditionReconciler Policies store must not be nil")
 	}
 	logger := log.FromContext(ctx)
 
@@ -107,8 +99,8 @@ func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	eff, matched := r.resolvePolicy(&node)
-	if !matched || len(eff.UnhealthyConditions) == 0 {
+	eff, matched := r.Policies.ResolveForNode(&node)
+	if !matched {
 		return ctrl.Result{}, nil
 	}
 	if !r.AllowControlPlane && IsControlPlaneNode(&node) {
@@ -116,127 +108,225 @@ func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	taintKey := r.unhealthyKey()
-	rule, cond, unhealthy := MatchesUnhealthyConditionWithDetail(&node, eff.UnhealthyConditions)
-	if unhealthy {
-		if IsExemptNode(&node) {
-			if _, already := r.exemptNotified.LoadOrStore(node.Name, struct{}{}); !already {
-				logger.Info("Skipping Node quarantine due to exemption annotation",
-					"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
-				r.event(&node, corev1.EventTypeNormal, "NodeQuarantineExempted",
-					fmt.Sprintf("skipped quarantine on condition %s=%s because annotation %s=true is set",
-						rule.Type, rule.UnhealthyStatus, ExemptAnnotation))
-			}
-			return ctrl.Result{}, nil
-		}
-		r.exemptNotified.Delete(node.Name)
-		if HasTaint(&node, taintKey) {
-			return ctrl.Result{}, nil
-		}
+	dryRun := r.DryRun || eff.DryRun
 
-		now := r.now()
-		if eff.ConditionHoldDuration > 0 && !cond.LastTransitionTime.IsZero() {
-			elapsed := now.Sub(cond.LastTransitionTime.Time)
-			if elapsed < eff.ConditionHoldDuration {
-				remaining := eff.ConditionHoldDuration - elapsed
-				logger.Info("Delaying Node quarantine until condition hold duration elapses",
-					"node", node.Name, "condition", rule.Type, "remaining", remaining)
-				return ctrl.Result{RequeueAfter: remaining}, nil
-			}
+	if len(eff.UnhealthyConditions) > 0 {
+		if rule, cond, unhealthy := MatchesUnhealthyConditionWithDetail(&node, eff.UnhealthyConditions); unhealthy {
+			return r.reconcileUnhealthy(ctx, &node, eff, rule, cond, taintKey, dryRun)
 		}
-
-		ok, reason, err := eff.Budget.CanQuarantine(ctx, r.Client, &node)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if !ok {
-			metrics.BudgetBlocksTotal.Inc()
-			logger.Info("Skipping Node quarantine due to budget", "node", node.Name, "reason", reason)
-			r.event(&node, corev1.EventTypeWarning, "QuarantineBlockedByBudget", reason)
-			r.notify(notify.EventPayload{
-				Event:   notify.EventQuarantineBlockedByBudget,
-				Node:    node.Name,
-				Layer:   "L1",
-				Reason:  string(rule.Type),
-				Message: reason,
-			})
-			return ctrl.Result{RequeueAfter: budgetRetryRequeue}, nil
-		}
-
-		if r.DryRun {
-			eff.Budget.ReleaseReservation(node.Name)
-			metrics.RecordQuarantineAction("L1", "taint_unhealthy", string(rule.Type), true)
-			logger.Info("Dry-run: would quarantine Node on unhealthy condition",
-				"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
-			r.event(&node, corev1.EventTypeWarning, "DryRunNodeQuarantine",
-				fmt.Sprintf("dry-run: would apply taint %s because condition %s=%s", taintKey, rule.Type, rule.UnhealthyStatus))
-			return ctrl.Result{}, nil
-		}
-
-		orig := node.DeepCopy()
-		taintChanged := EnsureTaint(&node, taintKey, TaintValueTrue)
-		annChanged := SetQuarantineAnnotations(&node, fmt.Sprintf("%s=%s", rule.Type, rule.UnhealthyStatus), "L1/condition", now)
-		if taintChanged || annChanged {
-			if err := r.Patch(ctx, &node, client.MergeFrom(orig)); err != nil {
-				eff.Budget.ReleaseReservation(node.Name)
-				return ctrl.Result{}, err
-			}
-			metrics.RecordQuarantineAction("L1", "taint_unhealthy", string(rule.Type), false)
-			msg := fmt.Sprintf("applied taint %s because condition %s=%s", taintKey, rule.Type, rule.UnhealthyStatus)
-			logger.Info("Quarantined Node on unhealthy condition",
-				"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
-			r.event(&node, corev1.EventTypeWarning, "NodeQuarantined", msg)
-			r.notify(notify.EventPayload{
-				Event:   notify.EventNodeQuarantined,
-				Node:    node.Name,
-				Layer:   "L1",
-				Reason:  string(rule.Type),
-				Message: msg,
-			})
-		} else {
-			eff.Budget.ReleaseReservation(node.Name)
-		}
-		return ctrl.Result{}, nil
 	}
 
 	r.exemptNotified.Delete(node.Name)
 
-	if eff.AutoClearHealthy && HasTaint(&node, taintKey) {
-		if r.DryRun {
-			metrics.RecordQuarantineAction("L1", "clear_taint", "recovered", true)
-			logger.Info("Dry-run: would clear unhealthy taint on Node after conditions recovered", "node", node.Name)
-			r.event(&node, corev1.EventTypeNormal, "DryRunNodeRecovered",
-				fmt.Sprintf("dry-run: would remove taint %s after unhealthy conditions cleared", taintKey))
-			return ctrl.Result{}, nil
+	if eff.AutoClearHealthy && HasTaint(&node, taintKey) && !IsAutoVerifyNode(&node) {
+		if err := r.reconcileAutoClear(ctx, &node, eff, taintKey, dryRun); err != nil {
+			return ctrl.Result{}, err
 		}
-		orig := node.DeepCopy()
-		taintChanged := RemoveTaint(&node, taintKey)
-		annChanged := ClearQuarantineAnnotations(&node)
-		if taintChanged || annChanged {
-			if err := r.Patch(ctx, &node, client.MergeFrom(orig)); err != nil {
-				return ctrl.Result{}, err
-			}
-			metrics.RecordQuarantineAction("L1", "clear_taint", "recovered", false)
-			logger.Info("Cleared unhealthy taint on Node after conditions recovered", "node", node.Name)
-			r.event(&node, corev1.EventTypeNormal, "NodeRecovered",
-				fmt.Sprintf("removed taint %s after unhealthy conditions cleared", taintKey))
+		return ctrl.Result{}, nil
+	}
+
+	if r.EnableAutoVerify && HasTaint(&node, taintKey) && IsAutoVerifyNode(&node) && !IsExemptNode(&node) {
+		if err := r.reconcileAutoVerify(ctx, &node, eff, dryRun); err != nil {
+			logger.Error(err, "Failed to trigger onboarding verification for Node", "node", node.Name)
+			return ctrl.Result{}, err
 		}
 	}
 	return ctrl.Result{}, nil
 }
 
-func (r *NodeConditionReconciler) resolvePolicy(node *corev1.Node) (ResolvedPolicy, bool) {
-	if r.Policies != nil {
-		return r.Policies.ResolveForNode(node)
+func (r *NodeConditionReconciler) reconcileUnhealthy(
+	ctx context.Context,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	rule ConditionRule,
+	cond corev1.NodeCondition,
+	taintKey string,
+	dryRun bool,
+) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	if IsExemptNode(node) {
+		if _, already := r.exemptNotified.LoadOrStore(node.Name, struct{}{}); !already {
+			logger.Info("Skipping Node quarantine due to exemption annotation",
+				"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
+			r.event(node, corev1.EventTypeNormal, "NodeQuarantineExempted",
+				fmt.Sprintf("skipped quarantine on condition %s=%s because annotation %s=true is set",
+					rule.Type, rule.UnhealthyStatus, ExemptAnnotation))
+		}
+		return ctrl.Result{}, nil
 	}
-	if r.PoolSelector != nil && !r.PoolSelector.Matches(labels.Set(node.Labels)) {
-		return ResolvedPolicy{}, false
+	r.exemptNotified.Delete(node.Name)
+	if HasTaint(node, taintKey) {
+		return ctrl.Result{}, nil
 	}
-	return ResolvedPolicy{
-		UnhealthyConditions:   r.UnhealthyConditions,
-		ConditionHoldDuration: r.ConditionHoldDuration,
-		AutoClearHealthy:      r.AutoClearHealthy,
-		Budget:                r.Budget,
-	}, true
+
+	now := r.now()
+	if eff.ConditionHoldDuration > 0 && !cond.LastTransitionTime.IsZero() {
+		elapsed := now.Sub(cond.LastTransitionTime.Time)
+		if elapsed < eff.ConditionHoldDuration {
+			remaining := eff.ConditionHoldDuration - elapsed
+			logger.Info("Delaying Node quarantine until condition hold duration elapses",
+				"node", node.Name, "condition", rule.Type, "remaining", remaining)
+			return ctrl.Result{RequeueAfter: remaining}, nil
+		}
+	}
+
+	ok, reason, err := eff.Budget.CanQuarantine(node)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !ok {
+		metrics.BudgetBlocksTotal.Inc()
+		logger.Info("Skipping Node quarantine due to budget", "node", node.Name, "reason", reason)
+		r.event(node, corev1.EventTypeWarning, "QuarantineBlockedByBudget", reason)
+		r.notify(notify.EventPayload{
+			Event:   notify.EventQuarantineBlockedByBudget,
+			Policy:  eff.PolicyName,
+			Node:    node.Name,
+			Layer:   "L1",
+			Reason:  string(rule.Type),
+			Message: reason,
+		})
+		return ctrl.Result{RequeueAfter: budgetRetryRequeue}, nil
+	}
+
+	if dryRun {
+		eff.Budget.ReleaseReservation(node.Name)
+		metrics.RecordQuarantineAction("L1", "taint_unhealthy", string(rule.Type), true)
+		logger.Info("Dry-run: would quarantine Node on unhealthy condition",
+			"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
+		r.event(node, corev1.EventTypeWarning, "DryRunNodeQuarantine",
+			fmt.Sprintf("dry-run: would apply taint %s because condition %s=%s", taintKey, rule.Type, rule.UnhealthyStatus))
+		return ctrl.Result{}, nil
+	}
+
+	orig := node.DeepCopy()
+	taintChanged := EnsureTaint(node, taintKey, TaintValueTrue)
+	annChanged := SetQuarantineAnnotations(node, fmt.Sprintf("%s=%s", rule.Type, rule.UnhealthyStatus), "L1/condition", now)
+	if taintChanged || annChanged {
+		if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+			eff.Budget.ReleaseReservation(node.Name)
+			return ctrl.Result{}, err
+		}
+		metrics.RecordQuarantineAction("L1", "taint_unhealthy", string(rule.Type), false)
+		msg := fmt.Sprintf("applied taint %s because condition %s=%s", taintKey, rule.Type, rule.UnhealthyStatus)
+		logger.Info("Quarantined Node on unhealthy condition",
+			"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
+		r.event(node, corev1.EventTypeWarning, "NodeQuarantined", msg)
+		r.notify(notify.EventPayload{
+			Event:   notify.EventNodeQuarantined,
+			Policy:  eff.PolicyName,
+			Node:    node.Name,
+			Layer:   "L1",
+			Reason:  string(rule.Type),
+			Message: msg,
+		})
+	} else {
+		eff.Budget.ReleaseReservation(node.Name)
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *NodeConditionReconciler) reconcileAutoClear(
+	ctx context.Context,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	taintKey string,
+	dryRun bool,
+) error {
+	logger := log.FromContext(ctx)
+	if dryRun {
+		metrics.RecordQuarantineAction("L1", "clear_taint", "recovered", true)
+		logger.Info("Dry-run: would clear unhealthy taint on Node after conditions recovered", "node", node.Name)
+		r.event(node, corev1.EventTypeNormal, "DryRunNodeRecovered",
+			fmt.Sprintf("dry-run: would remove taint %s after unhealthy conditions cleared", taintKey))
+		return nil
+	}
+	orig := node.DeepCopy()
+	taintChanged := RemoveTaint(node, taintKey)
+	annChanged := ClearQuarantineAnnotations(node)
+	if taintChanged || annChanged {
+		if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+			return err
+		}
+		metrics.RecordQuarantineAction("L1", "clear_taint", "recovered", false)
+		msg := fmt.Sprintf("removed taint %s after unhealthy conditions cleared", taintKey)
+		logger.Info("Cleared unhealthy taint on Node after conditions recovered", "node", node.Name)
+		r.event(node, corev1.EventTypeNormal, "NodeRecovered", msg)
+		r.notify(notify.EventPayload{
+			Event:   notify.EventNodeRecovered,
+			Policy:  eff.PolicyName,
+			Node:    node.Name,
+			Layer:   "L1",
+			Reason:  "recovered",
+			Message: msg,
+		})
+	}
+	return nil
+}
+
+// AutoVerifyReportName returns a deterministic <=63 char NodeReport name for
+// onboarding auto-verification of nodeName.
+func AutoVerifyReportName(nodeName string) string {
+	return truncateWithHash("verify-onboard-"+nodeName, "onboard/"+nodeName, "verify-onboard", true)
+}
+
+func (r *NodeConditionReconciler) reconcileAutoVerify(
+	ctx context.Context,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	dryRun bool,
+) error {
+	logger := log.FromContext(ctx)
+	if dryRun {
+		logger.Info("Dry-run: would trigger onboarding verification NodeReport for Node", "node", node.Name)
+		r.event(node, corev1.EventTypeNormal, "DryRunAutoVerify",
+			fmt.Sprintf("dry-run: would create onboarding Verify NodeReport for node %s", node.Name))
+		return nil
+	}
+
+	reportName := AutoVerifyReportName(node.Name)
+	var existing nhv1alpha1.NodeReport
+	err := r.Get(ctx, types.NamespacedName{Name: reportName}, &existing)
+	if err == nil {
+		if existing.Status.Phase.IsTerminal() {
+			ts := strconv.FormatInt(r.now().Unix(), 36)
+			reportName = truncateWithHash("verify-onboard-"+node.Name+"-"+ts, "onboard/"+node.Name+"/"+ts, "verify-onboard", true)
+		} else {
+			return r.clearAutoVerifyAnnotation(ctx, node)
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	rep := &nhv1alpha1.NodeReport{
+		Name: reportName,
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: node.Name,
+			Action:   nhv1alpha1.ActionVerify,
+			Reason:   "OnboardingVerify",
+			Source:   "nodehealth-onboarding",
+		},
+	}
+	if err := r.Create(ctx, rep); err != nil && !apierrors.IsAlreadyExists(err) {
+		return err
+	}
+	if err := r.clearAutoVerifyAnnotation(ctx, node); err != nil {
+		return err
+	}
+	msg := fmt.Sprintf("created onboarding Verify NodeReport %s for node %s", reportName, node.Name)
+	logger.Info("Triggered onboarding verification NodeReport for Node",
+		"node", node.Name, "report", reportName, "policy", eff.PolicyName)
+	r.event(node, corev1.EventTypeNormal, "AutoVerifyTriggered", msg)
+	return nil
+}
+
+func (r *NodeConditionReconciler) clearAutoVerifyAnnotation(ctx context.Context, node *corev1.Node) error {
+	if !IsAutoVerifyNode(node) {
+		return nil
+	}
+	orig := node.DeepCopy()
+	delete(node.Annotations, AutoVerifyAnnotation)
+	return r.Patch(ctx, node, client.MergeFrom(orig))
 }
 
 func (r *NodeConditionReconciler) now() time.Time {
@@ -268,26 +358,14 @@ func (r *NodeConditionReconciler) event(node *corev1.Node, eventType, reason, ms
 }
 
 func (r *NodeConditionReconciler) matchesPoolAndScope(node *corev1.Node) bool {
-	if node == nil {
+	if node == nil || r.Policies == nil {
 		return false
 	}
 	if !r.AllowControlPlane && IsControlPlaneNode(node) {
 		return false
 	}
-	if r.Policies != nil {
-		_, matched := r.Policies.ResolveForNode(node)
-		return matched
-	}
-	return r.PoolSelector == nil || r.PoolSelector.Matches(labels.Set(node.Labels))
-}
-
-func conditionStatusForType(node *corev1.Node, condType corev1.NodeConditionType) (corev1.ConditionStatus, bool) {
-	for _, c := range node.Status.Conditions {
-		if c.Type == condType {
-			return c.Status, true
-		}
-	}
-	return "", false
+	_, matched := r.Policies.ResolveForNode(node)
+	return matched
 }
 
 func conditionsStatusEqual(oldConds, newConds []corev1.NodeCondition) bool {
@@ -322,22 +400,8 @@ func anyConditionStatusChanged(oldNode, newNode *corev1.Node) bool {
 	return !conditionsStatusEqual(oldNode.Status.Conditions, newNode.Status.Conditions)
 }
 
-func (r *NodeConditionReconciler) relevantConditionChanged(oldNode, newNode *corev1.Node) bool {
-	if r.Policies != nil {
-		return anyConditionStatusChanged(oldNode, newNode)
-	}
-	for _, rule := range r.UnhealthyConditions {
-		oldSt, oldOK := conditionStatusForType(oldNode, rule.Type)
-		newSt, newOK := conditionStatusForType(newNode, rule.Type)
-		if oldOK != newOK || oldSt != newSt {
-			return true
-		}
-	}
-	return false
-}
-
 // EventPredicate filters out steady-state Node heartbeats, irrelevant condition
-// updates, deletions, and out-of-pool nodes to avoid reconcile storms at 10k scale.
+// updates, deletions, and out-of-pool nodes to avoid reconcile storms at 100k scale.
 func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 	taintKey := r.unhealthyKey()
 	return predicate.Funcs{
@@ -346,12 +410,15 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 			if !ok || !r.matchesPoolAndScope(node) {
 				return false
 			}
-			eff, matched := r.resolvePolicy(node)
+			eff, matched := r.Policies.ResolveForNode(node)
 			if !matched {
 				return false
 			}
 			_, unhealthy := MatchesUnhealthyCondition(node, eff.UnhealthyConditions)
-			return unhealthy || (eff.AutoClearHealthy && HasTaint(node, taintKey))
+			if unhealthy || (eff.AutoClearHealthy && HasTaint(node, taintKey)) {
+				return true
+			}
+			return r.EnableAutoVerify && HasTaint(node, taintKey) && IsAutoVerifyNode(node)
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldNode, ok1 := e.ObjectOld.(*corev1.Node)
@@ -362,6 +429,7 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 			if conditionsStatusEqual(oldNode.Status.Conditions, newNode.Status.Conditions) &&
 				HasTaint(oldNode, taintKey) == HasTaint(newNode, taintKey) &&
 				IsExemptNode(oldNode) == IsExemptNode(newNode) &&
+				IsAutoVerifyNode(oldNode) == IsAutoVerifyNode(newNode) &&
 				maps.Equal(oldNode.Labels, newNode.Labels) {
 				return false
 			}
@@ -371,10 +439,13 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 			if !r.matchesPoolAndScope(oldNode) {
 				return true
 			}
-			if r.relevantConditionChanged(oldNode, newNode) {
+			if anyConditionStatusChanged(oldNode, newNode) {
 				return true
 			}
 			if IsExemptNode(oldNode) != IsExemptNode(newNode) {
+				return true
+			}
+			if r.EnableAutoVerify && IsAutoVerifyNode(oldNode) != IsAutoVerifyNode(newNode) {
 				return true
 			}
 			return HasTaint(oldNode, taintKey) != HasTaint(newNode, taintKey)
@@ -391,6 +462,9 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 
 // SetupWithManager registers the NodeConditionReconciler.
 func (r *NodeConditionReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Policies == nil {
+		return fmt.Errorf("NodeConditionReconciler Policies store must not be nil")
+	}
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("nodehealth-conditions")
 	}

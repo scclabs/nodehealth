@@ -31,8 +31,10 @@ import (
 )
 
 var (
-	_ metrics.NodeStatsProvider    = (*PoolTracker)(nil)
-	_ metrics.PoolCapacityProvider = (*PoolTracker)(nil)
+	_ metrics.NodeStatsProvider     = (*PoolTracker)(nil)
+	_ metrics.PoolCapacityProvider  = (*PoolTracker)(nil)
+	_ metrics.PoolBreakdownProvider = (*PoolTracker)(nil)
+	_ metrics.ReportStatsProvider   = (*ReportTracker)(nil)
 )
 
 const defaultReservationTTL = 15 * time.Second
@@ -248,6 +250,19 @@ func (t *PoolTracker) PoolCapacity() (totalNodes, budgetLimit int) {
 	return total, allowed
 }
 
+// PoolSnapshots implements metrics.PoolBreakdownProvider in lock-free O(1).
+func (t *PoolTracker) PoolSnapshots() []metrics.PoolSnapshot {
+	total, limit := t.PoolCapacity()
+	unhealthy, suspected := t.QuarantinedNodeCounts()
+	return []metrics.PoolSnapshot{{
+		Pool:        "default",
+		TotalNodes:  total,
+		BudgetLimit: limit,
+		Unhealthy:   unhealthy,
+		Suspected:   suspected,
+	}}
+}
+
 // Reserve checks the blast-radius budget in O(1) and atomically records an
 // optimistic reservation for targetNode if allowed.
 func (t *PoolTracker) Reserve(targetNode *corev1.Node, maxUnhealthyPercent, minAllowed int) (bool, string) {
@@ -326,14 +341,6 @@ func (t *PoolTracker) now() time.Time {
 		return t.nowFn()
 	}
 	return time.Now()
-}
-
-var knownReportPhases = [5]nhv1alpha1.NodeReportPhase{
-	nhv1alpha1.ReportPhasePending,
-	nhv1alpha1.ReportPhaseBlockedByBudget,
-	nhv1alpha1.ReportPhaseDiagnosing,
-	nhv1alpha1.ReportPhaseCleared,
-	nhv1alpha1.ReportPhaseConfirmedUnhealthy,
 }
 
 func phaseIndex(p nhv1alpha1.NodeReportPhase) int {
@@ -430,8 +437,8 @@ func (t *ReportTracker) DeleteReport(name string) {
 	}
 }
 
-// ReportPhaseCount returns the current number of NodeReports in phase p in
-// lock-free O(1) with zero allocations.
+// ReportPhaseCount implements metrics.ReportStatsProvider in lock-free O(1)
+// with zero heap allocations.
 func (t *ReportTracker) ReportPhaseCount(p nhv1alpha1.NodeReportPhase) int {
 	idx := phaseIndex(p)
 	if idx < 0 {
@@ -442,15 +449,4 @@ func (t *ReportTracker) ReportPhaseCount(p nhv1alpha1.NodeReportPhase) int {
 		return 0
 	}
 	return int(v)
-}
-
-// ReportPhaseCounts implements metrics.ReportStatsProvider in lock-free O(1).
-func (t *ReportTracker) ReportPhaseCounts() map[nhv1alpha1.NodeReportPhase]int {
-	out := make(map[nhv1alpha1.NodeReportPhase]int, len(knownReportPhases))
-	for i, p := range knownReportPhases {
-		if v := t.phaseCounts[i].Load(); v > 0 {
-			out[p] = int(v)
-		}
-	}
-	return out
 }

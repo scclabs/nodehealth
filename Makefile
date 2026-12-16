@@ -2,7 +2,11 @@ IMG ?= controller:latest
 CHART_DIR ?= charts/nodehealth
 VERSION ?= $(shell awk '/^appVersion:/ {gsub(/"/,"",$$2); print $$2}' $(CHART_DIR)/Chart.yaml)
 CHART_VERSION ?= $(shell awk '/^version:/ {print $$2}' $(CHART_DIR)/Chart.yaml)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 YEAR ?= $(shell date +%Y)
+VERSION_PKG := github.com/scclabs/nodehealth/internal/version
+LDFLAGS ?= -s -w -X $(VERSION_PKG).Version=$(VERSION) -X $(VERSION_PKG).Commit=$(COMMIT) -X $(VERSION_PKG).BuildDate=$(BUILD_DATE)
 
 ifeq (,$(shell go env GOBIN))
 GOBIN=$(shell go env GOPATH)/bin
@@ -41,12 +45,21 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 	helm lint $(CHART_DIR)
 	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system >/dev/null
 	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
+		--set leaderElection=false \
+		--set controller.diagnosticCPULimit="" \
+		--set controller.diagnosticMemoryLimit="" \
 		--set controller.drain.enabled=true \
 		--set controller.diagnosticRuntimeClassName=nvidia \
+		--set controller.enableAutoVerify=true \
+		--set controller.shardSelector="topology.kubernetes.io/zone=az-a" \
+		--set controller.webhook.url="https://hooks.example.com/nodehealth" \
+		--set controller.webhook.secretName="webhook-secret" \
+		--set controller.webhook.authHeaderSecretName="webhook-auth" \
 		--set networkPolicy.enabled=true \
 		--set podDisruptionBudget.enabled=true \
 		--set metrics.serviceMonitor.enabled=true \
-		--set metrics.prometheusRule.enabled=true >/dev/null
+		--set metrics.prometheusRule.enabled=true \
+		--set metrics.grafanaDashboard.enabled=true >/dev/null
 
 .PHONY: helm-package
 helm-package: helm-lint ## Package the nodehealth chart into dist/.
@@ -58,13 +71,13 @@ helm-push: helm-package ## Push the packaged nodehealth chart to GHCR.
 	helm push dist/nodehealth-$(CHART_VERSION).tgz oci://ghcr.io/scclabs/charts
 
 .PHONY: test
-test: manifests generate fmt vet ## Run unit tests.
-	go test ./... -coverprofile cover.out
+test: manifests generate fmt vet ## Run unit tests with race detector.
+	go test ./... -race -count=1 -coverprofile cover.out
 
 .PHONY: test-contract
-test-contract: manifests setup-envtest ## Run envtest contract tests against a real apiserver.
+test-contract: manifests setup-envtest ## Run envtest contract and integration tests against a real apiserver.
 	KUBEBUILDER_ASSETS="$$("$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" \
-		go test -tags=contract ./test/contract/... -count=1 -v
+		go test -tags=contract -race ./test/contract/... -count=1 -v
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter.
@@ -76,18 +89,27 @@ lint-config: golangci-lint ## Verify golangci-lint configuration.
 
 .PHONY: build
 build: manifests generate fmt vet ## Build nodehealth manager binary.
-	go build -o bin/nodehealth cmd/main.go
+	go build -trimpath -ldflags="$(LDFLAGS)" -o bin/nodehealth ./cmd
+
+.PHONY: build-cli
+build-cli: fmt vet ## Build kubectl-nodehealth CLI plugin binary.
+	go build -trimpath -ldflags="$(LDFLAGS)" -o bin/kubectl-nodehealth ./cmd/kubectl-nodehealth
 
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager.
-	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) -t ${IMG} .
+	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) \
+		--build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_DATE=$(BUILD_DATE) \
+		-t ${IMG} .
 
 PLATFORMS ?= linux/arm64,linux/amd64
 .PHONY: docker-buildx
 docker-buildx: ## Build and push multi-arch docker image for nodehealth.
 	- $(CONTAINER_TOOL) buildx create --name nodehealth-builder
 	$(CONTAINER_TOOL) buildx use nodehealth-builder
-	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} .
+	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) \
+		$(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) \
+		--build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_DATE=$(BUILD_DATE) \
+		--tag ${IMG} .
 	- $(CONTAINER_TOOL) buildx rm nodehealth-builder
 
 LOCALBIN ?= $(shell pwd)/bin

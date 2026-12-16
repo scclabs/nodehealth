@@ -132,6 +132,13 @@ func (e *evictionRecorder) deletedPods() []types.NamespacedName {
 	return out
 }
 
+func newDrainPolicyStore(sel labels.Selector) *PolicyStore {
+	return NewStaticPolicyStore(ResolvedPolicy{
+		DrainEnabled: true,
+		Budget:       QuarantineBudget{PoolSelector: sel},
+	})
+}
+
 func TestDrainNeverDrainsSuspectedOnlyNode(t *testing.T) {
 	s := testScheme(t)
 	node := makeTaintedNode(testNode1, DefaultSuspectedTaintKey)
@@ -144,7 +151,7 @@ func TestDrainNeverDrainsSuspectedOnlyNode(t *testing.T) {
 		WithInterceptorFuncs(rec.funcs()).
 		Build()
 
-	r := &NodeDrainReconciler{Client: c}
+	r := &NodeDrainReconciler{Client: c, Policies: newDrainPolicyStore(nil)}
 	pred := r.EventPredicate()
 	if pred.Create(event.CreateEvent{Object: node}) {
 		t.Fatal("expected EventPredicate to ignore suspected-only node on Create")
@@ -193,8 +200,8 @@ func TestDrainSkipsControlPlaneAndExemptNodes(t *testing.T) {
 		Build()
 
 	r := &NodeDrainReconciler{
-		Client:       c,
-		PoolSelector: labels.SelectorFromSet(labels.Set{testPoolKey: testPoolGPU}),
+		Client:   c,
+		Policies: newDrainPolicyStore(labels.SelectorFromSet(labels.Set{testPoolKey: testPoolGPU})),
 	}
 
 	for _, name := range []string{"cp-1", "exempt-1", testCPUNode1} {
@@ -253,7 +260,8 @@ func TestDrainSkipsProtectedPodsAndTransitionsToDrained(t *testing.T) {
 
 	var callbackNode, callbackResult string
 	r := &NodeDrainReconciler{
-		Client: c,
+		Client:   c,
+		Policies: newDrainPolicyStore(nil),
 		OnDrained: func(n, result, _ string) {
 			callbackNode = n
 			callbackResult = result
@@ -300,8 +308,9 @@ func TestDrainEvictsWorkloadPodsAndCompletes(t *testing.T) {
 	now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
 	var callbackResult string
 	r := &NodeDrainReconciler{
-		Client: c,
-		Now:    func() time.Time { return now },
+		Client:   c,
+		Policies: newDrainPolicyStore(nil),
+		Now:      func() time.Time { return now },
 		OnDrained: func(_, result, _ string) {
 			callbackResult = result
 		},
@@ -354,11 +363,11 @@ func TestDrainEvictsWorkloadPodsAndCompletes(t *testing.T) {
 func TestDrainPDBBlockAndTimeoutWithoutForceDelete(t *testing.T) {
 	s := testScheme(t)
 	node := makeTaintedNode(testNode1, DefaultUnhealthyTaintKey)
-	pod := makePodOnNode("serving", "api-0", testNode1)
+	pod := makePodOnNode(testPoolServing, "api-0", testNode1)
 
 	rec := &evictionRecorder{
 		blockPDB: map[types.NamespacedName]bool{
-			{Namespace: "serving", Name: "api-0"}: true,
+			{Namespace: testPoolServing, Name: "api-0"}: true,
 		},
 	}
 	c := fake.NewClientBuilder().
@@ -372,6 +381,7 @@ func TestDrainPDBBlockAndTimeoutWithoutForceDelete(t *testing.T) {
 	var callbackResult string
 	r := &NodeDrainReconciler{
 		Client:       c,
+		Policies:     newDrainPolicyStore(nil),
 		DrainTimeout: 10 * time.Minute,
 		Now:          func() time.Time { return now },
 		OnDrained: func(_, result, _ string) {
@@ -414,7 +424,7 @@ func TestDrainPDBBlockAndTimeoutWithoutForceDelete(t *testing.T) {
 
 	// Verify the pod still exists.
 	var stillThere corev1.Pod
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "serving", Name: "api-0"}, &stillThere); err != nil {
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testPoolServing, Name: "api-0"}, &stillThere); err != nil {
 		t.Fatalf("expected pod to remain after drain timeout: %v", err)
 	}
 }
@@ -429,7 +439,7 @@ func TestDrainClearingUnhealthyTaintClearsAnnotations(t *testing.T) {
 	}
 
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(node).Build()
-	r := &NodeDrainReconciler{Client: c}
+	r := &NodeDrainReconciler{Client: c, Policies: newDrainPolicyStore(nil)}
 
 	res, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1})
 	if err != nil {
@@ -471,6 +481,7 @@ func TestDrainMaxConcurrentDrainsLimitsActiveNodes(t *testing.T) {
 
 	r := &NodeDrainReconciler{
 		Client:              c,
+		Policies:            newDrainPolicyStore(nil),
 		MaxConcurrentDrains: 2,
 	}
 
@@ -541,7 +552,7 @@ func TestDrainWaitsForTerminatingEvictablePod(t *testing.T) {
 		WithInterceptorFuncs(rec.funcs()).
 		Build()
 
-	r := &NodeDrainReconciler{Client: c}
+	r := &NodeDrainReconciler{Client: c, Policies: newDrainPolicyStore(nil)}
 	res, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -563,7 +574,7 @@ func TestDrainWaitsForTerminatingEvictablePod(t *testing.T) {
 }
 
 func TestDrainEventPredicateBlocksSelfUpdateAndHealthyHeartbeats(t *testing.T) {
-	r := &NodeDrainReconciler{}
+	r := &NodeDrainReconciler{Policies: newDrainPolicyStore(nil)}
 	pred := r.EventPredicate()
 
 	// Healthy node heartbeat without drain state must be filtered out.
@@ -632,7 +643,8 @@ func TestDrainOnDrainedEmittedAtMostOnce(t *testing.T) {
 
 	callbackCount := 0
 	r := &NodeDrainReconciler{
-		Client: c,
+		Client:   c,
+		Policies: newDrainPolicyStore(nil),
 		OnDrained: func(_, _, _ string) {
 			callbackCount++
 		},
@@ -670,6 +682,7 @@ func TestDrainRespectsPolicyStore(t *testing.T) {
 	s := testScheme(t)
 
 	defaults := ResolvedPolicy{
+		DrainEnabled: true,
 		Budget: QuarantineBudget{
 			PoolSelector: labels.SelectorFromSet(labels.Set{testPoolKey: "gpu-default"}),
 		},
@@ -793,6 +806,7 @@ func TestDrainUsesPodReaderWithPagination(t *testing.T) {
 	r := &NodeDrainReconciler{
 		Client:    c,
 		PodReader: reader,
+		Policies:  newDrainPolicyStore(nil),
 	}
 
 	res, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1})

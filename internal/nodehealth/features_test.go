@@ -143,6 +143,7 @@ func TestFeatureF1ReportTTLGC(t *testing.T) {
 		r := &NodeReportReconciler{
 			Client:    c,
 			Scheme:    s,
+			Policies:  NewStaticPolicyStore(ResolvedPolicy{}),
 			ReportTTL: ttl,
 			Now:       func() time.Time { return baseTime },
 		}
@@ -176,6 +177,7 @@ func TestFeatureF1ReportTTLGC(t *testing.T) {
 		r := &NodeReportReconciler{
 			Client:    c,
 			Scheme:    s,
+			Policies:  NewStaticPolicyStore(ResolvedPolicy{}),
 			ReportTTL: ttl,
 			Now:       func() time.Time { return baseTime },
 		}
@@ -208,6 +210,7 @@ func TestFeatureF1ReportTTLGC(t *testing.T) {
 		r := &NodeReportReconciler{
 			Client:    c,
 			Scheme:    s,
+			Policies:  NewStaticPolicyStore(ResolvedPolicy{}),
 			ReportTTL: 0,
 			Now:       func() time.Time { return baseTime },
 		}
@@ -242,11 +245,14 @@ func TestFeatureF2DryRun(t *testing.T) {
 			t.Fatal(err)
 		}
 		budget := QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1, Tracker: tracker}
-		r := &NodeConditionReconciler{
-			Client:              c,
+		store := NewPolicyStore(ResolvedPolicy{
 			UnhealthyConditions: rules,
 			Budget:              budget,
-			DryRun:              true,
+		}, tracker)
+		r := &NodeConditionReconciler{
+			Client:   c,
+			Policies: store,
+			DryRun:   true,
 		}
 
 		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
@@ -289,12 +295,15 @@ func TestFeatureF2DryRun(t *testing.T) {
 		tracker.UpdateNode(n1)
 		tracker.UpdateNode(n2)
 
+		store := NewPolicyStore(ResolvedPolicy{
+			Budget:         QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1, Tracker: tracker},
+			DefaultProfile: DiagnosticProfileConfig{Image: testDiagImage},
+		}, tracker)
 		r := &NodeReportReconciler{
 			Client:              c,
 			Scheme:              s,
 			DiagnosticNamespace: featTestNS,
-			DiagnosticImage:     testDiagImage,
-			Budget:              QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1, Tracker: tracker},
+			Policies:            store,
 			DryRun:              true,
 		}
 
@@ -478,10 +487,14 @@ func TestFeatureF3MultiMetricAndLTE(t *testing.T) {
 					Client:              c,
 					Scheme:              s,
 					DiagnosticNamespace: featTestNS,
-					DiagnosticImage:     featRDMAImage,
-					MinMetricValue:      5.0,
-					MetricOperator:      MetricOperatorLTE,
-					Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+					Policies: newTestPolicyStore(ResolvedPolicy{
+						Budget: QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+						DefaultProfile: DiagnosticProfileConfig{
+							Image:          featRDMAImage,
+							MinMetricValue: 5.0,
+							MetricOperator: MetricOperatorLTE,
+						},
+					}, node),
 					LogReader: func(context.Context, string, string, string) (string, error) {
 						return tc.logOutput, nil
 					},
@@ -501,8 +514,9 @@ func TestFeatureF3MultiMetricAndLTE(t *testing.T) {
 				if len(gotRep.Status.Metrics) != 2 {
 					t.Fatalf("expected 2 metrics in Status.Metrics, got %+v", gotRep.Status.Metrics)
 				}
+				//nolint:staticcheck // Verifies backward-compatible v1alpha1 Status.Metric mirror.
 				if gotRep.Status.Metric == nil || gotRep.Status.Metric.Name != "p99-latency" || gotRep.Status.Metric.Value != tc.wantLast {
-					t.Fatalf("unexpected primary Status.Metric: %+v", gotRep.Status.Metric)
+					t.Fatalf("unexpected primary Status.Metric: %+v", gotRep.Status.Metric) //nolint:staticcheck // v1alpha1 compat assertion.
 				}
 				var gotNode corev1.Node
 				if err := c.Get(context.Background(), types.NamespacedName{Name: testNode1}, &gotNode); err != nil {
@@ -541,10 +555,13 @@ func TestFeatureF4ExemptionProvenanceAndVerify(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		l1 := &NodeConditionReconciler{
-			Client:              c,
+		store := newTestPolicyStore(ResolvedPolicy{
 			UnhealthyConditions: rules,
 			Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		}, node)
+		l1 := &NodeConditionReconciler{
+			Client:   c,
+			Policies: store,
 		}
 		if _, err := l1.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
 			t.Fatal(err)
@@ -558,10 +575,10 @@ func TestFeatureF4ExemptionProvenanceAndVerify(t *testing.T) {
 		}
 
 		l23 := &NodeReportReconciler{
-			Client: c,
-			Scheme: s,
-			Budget: QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
-			Now:    func() time.Time { return fixedNow },
+			Client:   c,
+			Scheme:   s,
+			Policies: store,
+			Now:      func() time.Time { return fixedNow },
 		}
 		if _, err := l23.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
 			t.Fatal(err)
@@ -594,11 +611,13 @@ func TestFeatureF4ExemptionProvenanceAndVerify(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := &NodeConditionReconciler{
-			Client:              c,
-			UnhealthyConditions: rules,
-			Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
-			AutoClearHealthy:    true,
-			Now:                 func() time.Time { return fixedNow },
+			Client: c,
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				UnhealthyConditions: rules,
+				Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+				AutoClearHealthy:    true,
+			}, node),
+			Now: func() time.Time { return fixedNow },
 		}
 
 		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
@@ -663,9 +682,11 @@ func TestFeatureF4L3Provenance(t *testing.T) {
 			Client:              c,
 			Scheme:              s,
 			DiagnosticNamespace: featTestNS,
-			DiagnosticImage:     testDiagImage,
-			Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
-			Now:                 func() time.Time { return fixedNow },
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				Budget:         QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+				DefaultProfile: DiagnosticProfileConfig{Image: testDiagImage},
+			}, node),
+			Now: func() time.Time { return fixedNow },
 		}
 
 		// First reconcile: applies suspected taint + provenance annotations and creates Job.
@@ -737,9 +758,11 @@ func TestFeatureF4ActionVerify(t *testing.T) {
 			Client:              c,
 			Scheme:              s,
 			DiagnosticNamespace: featTestNS,
-			DiagnosticImage:     testDiagImage,
-			UnhealthyConditions: rules,
-			Now:                 func() time.Time { return fixedNow },
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				UnhealthyConditions: rules,
+				DefaultProfile:      DiagnosticProfileConfig{Image: testDiagImage},
+			}, node),
+			Now: func() time.Time { return fixedNow },
 		}
 
 		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: featVerifyRep}); err != nil {
@@ -793,9 +816,11 @@ func TestFeatureF4ActionVerify(t *testing.T) {
 			Client:              c,
 			Scheme:              s,
 			DiagnosticNamespace: featTestNS,
-			DiagnosticImage:     testDiagImage,
-			UnhealthyConditions: rules,
-			Now:                 func() time.Time { return fixedNow },
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				UnhealthyConditions: rules,
+				DefaultProfile:      DiagnosticProfileConfig{Image: testDiagImage},
+			}, node),
+			Now: func() time.Time { return fixedNow },
 		}
 
 		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: featVerifyRep}); err != nil {
@@ -845,8 +870,10 @@ func TestFeatureF4ActionVerify(t *testing.T) {
 			Client:              c,
 			Scheme:              s,
 			DiagnosticNamespace: featTestNS,
-			DiagnosticImage:     testDiagImage,
-			Now:                 func() time.Time { return fixedNow },
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				DefaultProfile: DiagnosticProfileConfig{Image: testDiagImage},
+			}, node),
+			Now: func() time.Time { return fixedNow },
 		}
 
 		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: featVerifyRep}); err != nil {
@@ -887,11 +914,13 @@ func TestFeatureF5HoldDurationCooldownAndFlapping(t *testing.T) {
 
 		curTime := baseNow
 		r := &NodeConditionReconciler{
-			Client:                c,
-			UnhealthyConditions:   rules,
-			ConditionHoldDuration: 2 * time.Minute,
-			Budget:                QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
-			Now:                   func() time.Time { return curTime },
+			Client: c,
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				UnhealthyConditions:   rules,
+				ConditionHoldDuration: 2 * time.Minute,
+				Budget:                QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+			}, node),
+			Now: func() time.Time { return curTime },
 		}
 
 		res, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1})
@@ -969,11 +998,13 @@ func TestFeatureF5HoldDurationCooldownAndFlapping(t *testing.T) {
 			Client:              c,
 			Scheme:              s,
 			DiagnosticNamespace: featTestNS,
-			DiagnosticImage:     testDiagImage,
-			MinDistinctTasks:    2,
-			DiagnosticCooldown:  30 * time.Minute,
-			Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
-			Now:                 func() time.Time { return baseNow },
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				MinDistinctTasks:   2,
+				DiagnosticCooldown: 30 * time.Minute,
+				Budget:             QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+				DefaultProfile:     DiagnosticProfileConfig{Image: testDiagImage},
+			}, node),
+			Now: func() time.Time { return baseNow },
 		}
 
 		// Suspected report is skipped with InCooldown.
@@ -1041,15 +1072,17 @@ func TestFeatureF5HoldDurationCooldownAndFlapping(t *testing.T) {
 			WithStatusSubresource(rep1, rep2).Build()
 
 		r := &NodeReportReconciler{
-			Client:                  c,
-			Scheme:                  s,
-			DiagnosticNamespace:     featTestNS,
-			DiagnosticImage:         testDiagImage,
-			MinDistinctTasks:        2,
-			FlappingWindow:          time.Hour,
-			MaxDiagnosticsPerWindow: 3,
-			Budget:                  QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
-			Now:                     func() time.Time { return baseNow },
+			Client:              c,
+			Scheme:              s,
+			DiagnosticNamespace: featTestNS,
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				MinDistinctTasks:        2,
+				FlappingWindow:          time.Hour,
+				MaxDiagnosticsPerWindow: 3,
+				Budget:                  QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+				DefaultProfile:          DiagnosticProfileConfig{Image: testDiagImage},
+			}, node),
+			Now: func() time.Time { return baseNow },
 		}
 
 		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
@@ -1088,7 +1121,7 @@ func TestFeatureF6PolicyReconcilerAndMultiPool(t *testing.T) {
 
 		// Pre-populate 4 pool nodes, 1 already quarantined.
 		poolNodes := make([]client.Object, 0, 4)
-		for i, name := range []string{"h100-1", "h100-2", "h100-3", "h100-4"} {
+		for i, name := range []string{testNodeH1001, "h100-2", "h100-3", "h100-4"} {
 			n := makeNode(name)
 			n.Labels = map[string]string{featPoolLabelKey: featPoolGPU}
 			if i == 0 {
@@ -1292,11 +1325,13 @@ func TestFeatureF8WebhookNotifierIntegration(t *testing.T) {
 		}
 		rec := &recordingNotifier{}
 		r := &NodeConditionReconciler{
-			Client:              c,
-			UnhealthyConditions: rules,
-			Budget:              QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
-			Notifier:            rec,
-			Now:                 func() time.Time { return fixedNow },
+			Client: c,
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				UnhealthyConditions: rules,
+				Budget:              QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+			}, n1, n2, n3),
+			Notifier: rec,
+			Now:      func() time.Time { return fixedNow },
 		}
 
 		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
@@ -1369,10 +1404,12 @@ func TestFeatureF8WebhookNotifierIntegration(t *testing.T) {
 			Client:              c,
 			Scheme:              s,
 			DiagnosticNamespace: featTestNS,
-			DiagnosticImage:     testDiagImage,
-			Budget:              QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 2},
-			Notifier:            rec,
-			Now:                 func() time.Time { return fixedNow },
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				Budget:         QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 2},
+				DefaultProfile: DiagnosticProfileConfig{Image: testDiagImage},
+			}, n1, n2, n3),
+			Notifier: rec,
+			Now:      func() time.Time { return fixedNow },
 		}
 
 		// Reconcile rep1 (quarantines gn-1 -> total quarantined = 2: gn-1 + gn-3).
@@ -1438,10 +1475,12 @@ func TestFeatureB1ConcurrentSingleDiagnosticJob(t *testing.T) {
 		Client:              c,
 		Scheme:              s,
 		DiagnosticNamespace: featTestNS,
-		DiagnosticImage:     testDiagImage,
-		MinDistinctTasks:    2,
-		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
-		Now:                 func() time.Time { return fixedNow },
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			MinDistinctTasks: 2,
+			Budget:           QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+			DefaultProfile:   DiagnosticProfileConfig{Image: testDiagImage},
+		}, node),
+		Now: func() time.Time { return fixedNow },
 	}
 
 	start := make(chan struct{})
@@ -1538,9 +1577,13 @@ func TestFeatureB6ActionVerifyMessage(t *testing.T) {
 				Client:              c,
 				Scheme:              s,
 				DiagnosticNamespace: featTestNS,
-				DiagnosticImage:     testDiagImage,
-				MinMetricValue:      tc.minMetricValue,
-				Now:                 func() time.Time { return fixedNow },
+				Policies: newTestPolicyStore(ResolvedPolicy{
+					DefaultProfile: DiagnosticProfileConfig{
+						Image:          testDiagImage,
+						MinMetricValue: tc.minMetricValue,
+					},
+				}, node),
+				Now: func() time.Time { return fixedNow },
 			}
 			if tc.logOutput != "" {
 				out := tc.logOutput
@@ -1596,10 +1639,12 @@ func TestFeatureB7ExemptEventDeduplication(t *testing.T) {
 	}
 	rec := events.NewFakeRecorder(10)
 	r := &NodeConditionReconciler{
-		Client:              c,
-		Recorder:            rec,
-		UnhealthyConditions: rules,
-		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		Client:   c,
+		Recorder: rec,
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			UnhealthyConditions: rules,
+			Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		}, node),
 	}
 
 	// First reconcile emits NodeQuarantineExempted once.
@@ -1704,10 +1749,11 @@ func TestFeatureShellFreeExecAndAcceleratorResource(t *testing.T) {
 func TestFeatureSanitizeMetricField(t *testing.T) {
 	t.Run("strips control chars and ANSI escape from name and unit", func(t *testing.T) {
 		raw := `{"metric":{"name":"gpu\r\n\u001b[31mbw\u0007\u007f","value":250.5,"unit":"GB/s\r\n\u001b[0m\u0000"}}`
-		m, ok := ParseDiagnosticMetric(raw)
-		if !ok || m == nil {
-			t.Fatal("expected ParseDiagnosticMetric to succeed")
+		ms := ParseAllDiagnosticMetrics(raw)
+		if len(ms) != 1 {
+			t.Fatalf("expected 1 metric, got %d", len(ms))
 		}
+		m := &ms[0]
 		if strings.ContainsAny(m.Name, "\r\n\x1b\x00\x07\x7f") {
 			t.Fatalf("expected control characters stripped from name, got %q", m.Name)
 		}
@@ -1726,10 +1772,11 @@ func TestFeatureSanitizeMetricField(t *testing.T) {
 		longName := strings.Repeat("a", maxMetricNameLen+20)
 		longUnit := strings.Repeat("u", maxMetricUnitLen+20)
 		raw := `{"metric":{"name":"` + longName + `","value":100,"unit":"` + longUnit + `"}}`
-		m, ok := ParseDiagnosticMetric(raw)
-		if !ok || m == nil {
-			t.Fatal("expected ParseDiagnosticMetric to succeed for long name/unit")
+		ms := ParseAllDiagnosticMetrics(raw)
+		if len(ms) != 1 {
+			t.Fatalf("expected 1 metric for long name/unit, got %d", len(ms))
 		}
+		m := &ms[0]
 		if len(m.Name) != maxMetricNameLen {
 			t.Fatalf("len(name) = %d, want %d", len(m.Name), maxMetricNameLen)
 		}
@@ -1740,8 +1787,8 @@ func TestFeatureSanitizeMetricField(t *testing.T) {
 
 	t.Run("rejects name that sanitizes to empty", func(t *testing.T) {
 		raw := `{"metric":{"name":"\r\n\t\u001b\u0000\u007f   ","value":42,"unit":"GB/s"}}`
-		if m, ok := ParseDiagnosticMetric(raw); ok || m != nil {
-			t.Fatalf("expected metric with empty sanitized name to be rejected, got %+v", m)
+		if ms := ParseAllDiagnosticMetrics(raw); len(ms) != 0 {
+			t.Fatalf("expected metric with empty sanitized name to be rejected, got %+v", ms)
 		}
 	})
 }
@@ -1772,10 +1819,12 @@ func TestFeatureExemptDeleteCleanup(t *testing.T) {
 	}
 	rec := events.NewFakeRecorder(10)
 	r := &NodeConditionReconciler{
-		Client:              c,
-		Recorder:            rec,
-		UnhealthyConditions: rules,
-		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		Client:   c,
+		Recorder: rec,
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			UnhealthyConditions: rules,
+			Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		}, node),
 	}
 
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
@@ -1815,21 +1864,18 @@ func TestFeatureDiagnosticCPUMemoryLimits(t *testing.T) {
 	}
 
 	t.Run("applies CPULimit and MemoryLimit to Limits and Requests", func(t *testing.T) {
-		const (
-			cpuLimit = "2"
-			memLimit = "2Gi"
-		)
+		const cpuLimit = "2"
 		prof := DiagnosticProfileConfig{
 			Image:       featNCCLImage,
 			CPULimit:    cpuLimit,
-			MemoryLimit: memLimit,
+			MemoryLimit: testMemLimit2Gi,
 		}
 		job := r.buildDiagnosticJob(rep, featTestNS, DiagnosticJobName(rep.Name), prof)
 		ctr := job.Spec.Template.Spec.Containers[0]
 
 		wantCPULim := resource.MustParse(cpuLimit)
 		wantCPUReq := resource.MustParse("500m")
-		wantMemLim := resource.MustParse(memLimit)
+		wantMemLim := resource.MustParse(testMemLimit2Gi)
 		wantMemReq := resource.MustParse("512Mi")
 
 		if got := ctr.Resources.Limits[corev1.ResourceCPU]; !got.Equal(wantCPULim) {
@@ -1928,10 +1974,12 @@ func TestFeatureB8CacheLagSingleDiagnosticJob(t *testing.T) {
 			APIReader:           apiReader,
 			Scheme:              s,
 			DiagnosticNamespace: featTestNS,
-			DiagnosticImage:     featNCCLImage,
-			MinDistinctTasks:    1,
-			Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
-			Now:                 func() time.Time { return now },
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				MinDistinctTasks: 1,
+				Budget:           QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+				DefaultProfile:   DiagnosticProfileConfig{Image: featNCCLImage},
+			}, node),
+			Now: func() time.Time { return now },
 		}
 		r.recordActiveNodeJob(testNode1, existingJobRef)
 
@@ -1977,10 +2025,12 @@ func TestFeatureB8CacheLagSingleDiagnosticJob(t *testing.T) {
 			Client:              cacheClient,
 			Scheme:              s,
 			DiagnosticNamespace: featTestNS,
-			DiagnosticImage:     featNCCLImage,
-			MinDistinctTasks:    1,
-			Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
-			Now:                 func() time.Time { return current },
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				MinDistinctTasks: 1,
+				Budget:           QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+				DefaultProfile:   DiagnosticProfileConfig{Image: featNCCLImage},
+			}, node),
+			Now: func() time.Time { return current },
 		}
 		r.recordActiveNodeJob(testNode1, existingJobRef)
 		current = now.Add(time.Second)
@@ -2017,9 +2067,7 @@ func TestFeatureB8CacheLagSingleDiagnosticJob(t *testing.T) {
 func TestFeatureDiagnosticTmpVolumeAndRuntimeClass(t *testing.T) {
 	const testRuntimeClass = "nvidia"
 	r := &NodeReportReconciler{
-		DiagnosticNamespace:        featTestNS,
-		DiagnosticImage:            featNCCLImage,
-		DiagnosticRuntimeClassName: testRuntimeClass,
+		DiagnosticNamespace: featTestNS,
 	}
 	rep := &nhv1alpha1.NodeReport{
 		Name: testRep1,
@@ -2027,7 +2075,11 @@ func TestFeatureDiagnosticTmpVolumeAndRuntimeClass(t *testing.T) {
 		Spec: nhv1alpha1.NodeReportSpec{NodeName: testNode1, Reason: testNCCLReason},
 	}
 
-	job := r.buildDiagnosticJob(rep, featTestNS, DiagnosticJobName(rep.Name))
+	prof := DiagnosticProfileConfig{
+		Image:            featNCCLImage,
+		RuntimeClassName: testRuntimeClass,
+	}
+	job := r.buildDiagnosticJob(rep, featTestNS, DiagnosticJobName(rep.Name), prof)
 	podSpec := job.Spec.Template.Spec
 
 	if podSpec.RuntimeClassName == nil || *podSpec.RuntimeClassName != testRuntimeClass {
@@ -2035,20 +2087,20 @@ func TestFeatureDiagnosticTmpVolumeAndRuntimeClass(t *testing.T) {
 	}
 
 	var foundTmpVol bool
-	wantTmpSize := resource.NewQuantity(diagTmpSizeLimit, resource.BinarySI)
+	wantTmpSize := resource.MustParse(DefaultTmpSizeLimit)
 	for _, v := range podSpec.Volumes {
-		if v.Name == "tmp" && v.EmptyDir != nil && v.EmptyDir.SizeLimit != nil && v.EmptyDir.SizeLimit.Equal(*wantTmpSize) {
+		if v.Name == testTmpVolName && v.EmptyDir != nil && v.EmptyDir.SizeLimit != nil && v.EmptyDir.SizeLimit.Equal(wantTmpSize) {
 			foundTmpVol = true
 		}
 	}
 	if !foundTmpVol {
-		t.Fatalf("expected bounded 1Gi tmp EmptyDir volume, got %+v", podSpec.Volumes)
+		t.Fatalf("expected bounded %s tmp EmptyDir volume, got %+v", DefaultTmpSizeLimit, podSpec.Volumes)
 	}
 
 	ctr := podSpec.Containers[0]
 	var foundTmpMount bool
 	for _, vm := range ctr.VolumeMounts {
-		if vm.Name == "tmp" && vm.MountPath == "/tmp" {
+		if vm.Name == testTmpVolName && vm.MountPath == "/tmp" {
 			foundTmpMount = true
 		}
 	}
@@ -2060,8 +2112,7 @@ func TestFeatureDiagnosticTmpVolumeAndRuntimeClass(t *testing.T) {
 	}
 
 	// Unset RuntimeClassName leaves PodSpec.RuntimeClassName nil.
-	rNoRC := &NodeReportReconciler{DiagnosticNamespace: featTestNS, DiagnosticImage: featNCCLImage}
-	jobNoRC := rNoRC.buildDiagnosticJob(rep, featTestNS, DiagnosticJobName(rep.Name))
+	jobNoRC := r.buildDiagnosticJob(rep, featTestNS, DiagnosticJobName(rep.Name), DiagnosticProfileConfig{Image: featNCCLImage})
 	if jobNoRC.Spec.Template.Spec.RuntimeClassName != nil {
 		t.Fatalf("expected nil RuntimeClassName when unset, got %q", *jobNoRC.Spec.Template.Spec.RuntimeClassName)
 	}

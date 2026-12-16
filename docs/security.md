@@ -11,9 +11,9 @@ Helm Chart 默认创建的权限严格区分集群级与命名空间级作用域
 - **`ClusterRole`（集群级最小权限）**：
   - `nodes`：`get`、`list`、`watch`、`patch`（不授予 `create` / `delete` / `update`）
   - `events`（`""` 与 `events.k8s.io`）：`create`、`patch`
-  - `nodereports`（含 `status`、`finalizers`）：完整读写与 `delete`（用于终态 TTL 自动回收）
+  - `nodereports`（含 `status`、`finalizers`）：完整读写、`create`（用于 `--enable-auto-verify`）与 `delete`（用于终态 TTL 自动回收）
   - `nodehealthpolicies`：仅只读（`get`、`list`、`watch`）及 `status` 更新
-- **按需授予的驱逐权限**：仅在显式开启 `controller.drain.enabled=true` 时，才向 `ClusterRole` 追加集群级 `pods`（`get`、`list`、`watch`）与 `pods/eviction`（`create`）权限。
+- **按需授予的驱逐与选主权限**：仅在显式开启 `controller.drain.enabled=true` 时，才向 `ClusterRole` 追加集群级 `pods`（`get`、`list`、`watch`）与 `pods/eviction`（`create`）权限；仅在 `leaderElection=true` 时，才向命名空间 `Role` 授予 `coordination.k8s.io/leases` 权限。
 - **`Role`（严格收敛至控制器部署命名空间）**：
   - `batch/jobs`（`create`、`delete`、`get`、`list`、`watch`）
   - `pods`（`get`、`list`、`watch`）与 `pods/log`（`get`）
@@ -32,7 +32,7 @@ Helm Chart 默认创建的权限严格区分集群级与命名空间级作用域
 
 ## 诊断 Job 沙箱隔离与供应链约束
 
-- **最小权限容器沙箱**：诊断 `Job` 默认设置 `automountServiceAccountToken: false`，启用 `seccompProfile: RuntimeDefault`、`allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true`（仅挂载受 `1Gi` 上限约束的 `/tmp` `EmptyDir`）与 `capabilities.drop: ["ALL"]`；仅当用户显式开启 `allowIPCLock` / `hostNetwork` 时才放行对应 RDMA 压测能力。
+- **最小权限容器沙箱**：诊断 `Job` 默认设置 `automountServiceAccountToken: false`，启用 `seccompProfile: RuntimeDefault`、`allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true`（配默认 `256Mi` 有界 `/tmp` `EmptyDir`）与 `capabilities.drop: ["ALL"]`；仅当用户显式开启 `allowIPCLock` / `hostNetwork` 时才放行对应 RDMA 压测能力，且 `NodeHealthPolicy` 不可越权超过全局控制器安全上限（含 `drain.enabled` 与 `dryRun` 护栏）。
 - **精确节点调度**：诊断 Pod 仅通过 `NodeAffinity` 定向调度至目标节点，并只容忍隔离污点与显式配置的 `extraTolerationKeys`。
 - **镜像前缀白名单**：支持通过 `--allowed-diagnostic-image-prefixes`（`controller.allowedDiagnosticImagePrefixes`）限制全局及所有 `NodeHealthPolicy` 允许拉取的诊断镜像前缀，防止策略配置引用未授权镜像。
 - **无 Shell 直连执行**：`DiagnosticProfile.args`（或多元素 `command`）支持直接执行二进制及参数，避免经过 `/bin/sh -c` 引入命令注入面。
@@ -45,7 +45,7 @@ Helm Chart 默认创建的权限严格区分集群级与命名空间级作用域
 
 - **强制 HTTPS 与禁止重定向**：默认仅接受 `https://` 目标地址（除非显式开启 `--webhook-allow-http`），并始终禁用 HTTP 3xx 重定向跟踪。
 - **拨号层 IP 校验（防 SSRF / DNS Rebinding）**：在 `net.Dialer.Control` 阶段对解析后的真实目标 IP 执行拦截，默认阻断回环、RFC1918/ULA 私网、链路本地/云元数据（如 `169.254.169.254`）、未指定及组播地址；内网部署可通过 `--webhook-allow-private-ips`（`controller.webhook.allowPrivateIPs`）按需放行私网/回环 IP，链路本地与云元数据地址始终保持阻断。
-- **签名凭据保护与日志脱敏**：HMAC-SHA256 签名密钥通过 Kubernetes Secret 以只读卷挂载（不通过环境变量或命令行参数传递），支持 Secret 更新热轮换；日志中自动剔除 Webhook URL 中的凭据信息、查询参数与片段。
+- **签名与鉴权凭据保护**：HMAC-SHA256 签名密钥与可选 `Authorization` 鉴权头均通过 Kubernetes Secret 以只读卷挂载（不通过环境变量或命令行参数传递），支持 Secret 更新热轮换；日志中自动剔除 Webhook URL 中的凭据信息、查询参数与片段。
 
 ---
 
@@ -53,7 +53,7 @@ Helm Chart 默认创建的权限严格区分集群级与命名空间级作用域
 
 - **`NetworkPolicy`**：开启 `networkPolicy.enabled=true` 后：
   - **入站**：仅放行健康检查端口 `:8081` 与指标端口（`metrics.port`）。
-  - **出站**：仅放行 DNS（TCP/UDP `53`）、Kubernetes API Server 端口（`networkPolicy.apiServerPorts`，默认 `[443, 6443]`）及 Webhook 目标端口与 CIDR（`networkPolicy.webhookPorts` 默认 `[443]`，`networkPolicy.webhookCIDRs` 为空时按端口放行集群内 Webhook）。
+  - **出站**：仅放行 DNS（TCP/UDP `53`）、Kubernetes API Server 端口（`networkPolicy.apiServerPorts`，默认 `[443, 6443]`），以及仅在配置 Webhook URL 或 `networkPolicy.webhookCIDRs` 时放行对应 Webhook 端口与 CIDR。
 - **控制器容器硬化**：控制器 Pod 默认以非 root 用户运行（`runAsNonRoot: true`），启用只读根文件系统（`readOnlyRootFilesystem: true`）、`seccompProfile: RuntimeDefault`、`allowPrivilegeEscalation: false` 及 `capabilities.drop: ["ALL"]`。
 - **安全指标采集**：指标端点默认启用 HTTPS 并通过 `TokenReview` / `SubjectAccessReview` 鉴权；生产环境启用 `ServiceMonitor` 时建议配置 `metrics.serviceMonitor.tlsConfig`（`caFile` 与 `serverName`）完成完整 TLS 证书校验。
 

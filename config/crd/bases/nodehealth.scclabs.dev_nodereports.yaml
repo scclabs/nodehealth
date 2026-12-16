@@ -121,6 +121,11 @@ spec:
               rule: self == oldSelf
             - message: skipDiagnostic cannot be true when action is Verify
               rule: self.action != 'Verify' || !self.skipDiagnostic
+            - message: taskRef cannot be set when action is Verify
+              rule: self.action != 'Verify' || (!has(self.taskRef) || size(self.taskRef)
+                == 0)
+            - message: severity cannot be Confirmed when action is Verify
+              rule: self.action != 'Verify' || self.severity != 'Confirmed'
           status:
             description: NodeReportStatus records aggregation progress, diagnostic
               execution, and final verdict.
@@ -201,8 +206,11 @@ spec:
                 description: Message explains the current phase or verdict.
                 type: string
               metric:
-                description: Metric holds the benchmark metric parsed from the diagnostic
-                  Job.
+                description: |-
+                  Metric holds the benchmark metric parsed from the diagnostic Job.
+
+                  Deprecated: use Metrics instead; Metric mirrors the final element of Metrics
+                  and is scheduled for removal in v1beta1.
                 properties:
                   name:
                     type: string

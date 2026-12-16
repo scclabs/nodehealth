@@ -1,0 +1,106 @@
+{
+  "title": "NodeHealth Overview",
+  "uid": "nodehealth-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "tags": ["nodehealth", "gpu", "rdma", "kubernetes"],
+  "timezone": "browser",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Managed Pool Nodes",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "sum(nodehealth_pool_size)", "legendFormat": "nodes" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Quarantined Nodes (Unhealthy)",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "sum(nodehealth_quarantined_nodes{state=\"unhealthy\"})", "legendFormat": "unhealthy" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Quarantined Nodes (Suspected)",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "sum(nodehealth_quarantined_nodes{state=\"suspected\"})", "legendFormat": "suspected" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Budget Blocks (1h)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "increase(nodehealth_budget_blocks_total[1h])", "legendFormat": "blocks" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Per-Pool Quarantine Budget Utilization",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [
+        {
+          "expr": "sum by (pool) (nodehealth_pool_quarantined_nodes) / clamp_min(nodehealth_pool_budget_limit, 1)",
+          "legendFormat": "{{pool}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Quarantine Actions by Layer & Action",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        {
+          "expr": "sum by (layer, action, dry_run) (rate(nodehealth_quarantine_actions_total[5m]))",
+          "legendFormat": "{{layer}}/{{action}} (dry_run={{dry_run}})"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Diagnostic Duration (P50 / P95)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, verdict) (rate(nodehealth_diagnostic_duration_seconds_bucket[15m])))",
+          "legendFormat": "p50 {{verdict}}"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, verdict) (rate(nodehealth_diagnostic_duration_seconds_bucket[15m])))",
+          "legendFormat": "p95 {{verdict}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "NodeReports by Phase",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [{ "expr": "nodehealth_reports", "legendFormat": "{{phase}}" }]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Safe Drain Outcomes & Evictions",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "targets": [
+        { "expr": "increase(nodehealth_drains_total[15m])", "legendFormat": "drain {{result}}" },
+        { "expr": "increase(nodehealth_drain_evictions_total[15m])", "legendFormat": "eviction {{result}}" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Webhook Delivery & Drops",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "targets": [
+        { "expr": "increase(nodehealth_webhook_events_total[15m])", "legendFormat": "{{event}} ({{result}})" },
+        { "expr": "increase(nodehealth_webhook_dropped_total[15m])", "legendFormat": "dropped {{event}}" }
+      ]
+    }
+  ]
+}

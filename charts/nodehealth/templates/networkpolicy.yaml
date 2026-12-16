@@ -35,8 +35,9 @@ spec:
         - protocol: TCP
           port: {{ . }}
         {{- end }}
-    {{- if .Values.networkPolicy.webhookCIDRs }}
+    {{- if or (and .Values.controller.webhook .Values.controller.webhook.url) .Values.networkPolicy.webhookCIDRs }}
     {{- $webhookPorts := .Values.networkPolicy.webhookPorts | default (list 443) }}
+    {{- if .Values.networkPolicy.webhookCIDRs }}
     - to:
         {{- range .Values.networkPolicy.webhookCIDRs }}
         - ipBlock:
@@ -47,11 +48,12 @@ spec:
         - protocol: TCP
           port: {{ . }}
         {{- end }}
-    {{- else if .Values.networkPolicy.webhookPorts }}
+    {{- else if $webhookPorts }}
     - ports:
-        {{- range .Values.networkPolicy.webhookPorts }}
+        {{- range $webhookPorts }}
         - protocol: TCP
           port: {{ . }}
         {{- end }}
+    {{- end }}
     {{- end }}
 {{- end }}
