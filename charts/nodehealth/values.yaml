@@ -68,6 +68,7 @@ controller:
   diagnosticCommand: ""
   diagnosticGPUCount: 0
   diagnosticAcceleratorResource: "nvidia.com/gpu"
+  diagnosticRuntimeClassName: ""
   allowedDiagnosticImagePrefixes: ""
   diagnosticTimeoutSeconds: 300
   diagnosticCPULimit: "2"
@@ -107,6 +108,10 @@ resources:
     memory: 64Mi
 
 nodeSelector: {}
+
+affinity: {}
+
+topologySpreadConstraints: []
 
 tolerations:
   - key: node-role.kubernetes.io/control-plane

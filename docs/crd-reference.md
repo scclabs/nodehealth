@@ -117,6 +117,9 @@ spec:
 | `command` | 覆盖容器入口命令（最多 16 项） |
 | `args` | 无 Shell 直连执行参数（最多 32 项）；设置 `args` 或多元素 `command` 时直接执行，不经过 `/bin/sh -c` |
 | `gpuCount` | 请求的加速器设备数量（使用全局 `--diagnostic-accelerator-resource` 指定的资源名） |
+| `runtimeClassName` | 覆盖诊断 Pod 的 `runtimeClassName`（如 `nvidia`）；留空继承全局 `--diagnostic-runtime-class-name` |
+| `cpuLimit` | 覆盖诊断容器 CPU 上限（如 `4`，`"0"` 关闭）；留空继承全局 `--diagnostic-cpu-limit` |
+| `memoryLimit` | 覆盖诊断容器内存上限（如 `8Gi`，`"0"` 关闭）；留空继承全局 `--diagnostic-memory-limit` |
 | `shmSize` | `/dev/shm` 内存盘上限（如 `4Gi`） |
 | `extraResources` | 附加扩展资源映射（最多 16 项，如 `rdma/rdma_shared_device_a: "1"`） |
 | `allowIPCLock` | 是否授予 `IPC_LOCK` 能力（RDMA/InfiniBand 压测按需开启） |

@@ -315,10 +315,13 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 				DefaultProfile: "nccl-args",
 				Profiles: []nhv1alpha1.DiagnosticProfile{
 					{
-						Name:    "nccl-args",
-						Image:   "nccl-bench:v1",
-						Command: []string{"/usr/local/bin/all_reduce_perf"},
-						Args:    []string{"-b", "8M"},
+						Name:             "nccl-args",
+						Image:            "nccl-bench:v1",
+						Command:          []string{"/usr/local/bin/all_reduce_perf"},
+						Args:             []string{"-b", "8M"},
+						RuntimeClassName: "nvidia",
+						CPULimit:         "4",
+						MemoryLimit:      "8Gi",
 					},
 				},
 			},

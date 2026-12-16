@@ -32,7 +32,7 @@ Helm Chart 默认创建的权限严格区分集群级与命名空间级作用域
 
 ## 诊断 Job 沙箱隔离与供应链约束
 
-- **最小权限容器沙箱**：诊断 `Job` 默认设置 `automountServiceAccountToken: false`，启用 `seccompProfile: RuntimeDefault`、`allowPrivilegeEscalation: false` 与 `capabilities.drop: ["ALL"]`；仅当用户显式开启 `allowIPCLock` / `hostNetwork` 时才放行对应 RDMA 压测能力。
+- **最小权限容器沙箱**：诊断 `Job` 默认设置 `automountServiceAccountToken: false`，启用 `seccompProfile: RuntimeDefault`、`allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true`（仅挂载受 `1Gi` 上限约束的 `/tmp` `EmptyDir`）与 `capabilities.drop: ["ALL"]`；仅当用户显式开启 `allowIPCLock` / `hostNetwork` 时才放行对应 RDMA 压测能力。
 - **精确节点调度**：诊断 Pod 仅通过 `NodeAffinity` 定向调度至目标节点，并只容忍隔离污点与显式配置的 `extraTolerationKeys`。
 - **镜像前缀白名单**：支持通过 `--allowed-diagnostic-image-prefixes`（`controller.allowedDiagnosticImagePrefixes`）限制全局及所有 `NodeHealthPolicy` 允许拉取的诊断镜像前缀，防止策略配置引用未授权镜像。
 - **无 Shell 直连执行**：`DiagnosticProfile.args`（或多元素 `command`）支持直接执行二进制及参数，避免经过 `/bin/sh -c` 引入命令注入面。

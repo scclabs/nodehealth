@@ -42,6 +42,7 @@ const (
 	diagCacheSyncRequeue = 2 * time.Second
 	minDiagCPUReqMilli   = int64(100)
 	minDiagMemReqBytes   = int64(128 * 1024 * 1024)
+	diagTmpSizeLimit     = int64(1024 * 1024 * 1024)
 )
 
 // activeJobEntry records an in-flight diagnostic Job reference ("ns/name") and
@@ -571,8 +572,20 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 	}
 	applyDiagnosticResourceLimits(&resources, prof)
 
-	var volumes []corev1.Volume
-	var volumeMounts []corev1.VolumeMount
+	// Always mount a bounded writable /tmp EmptyDir so OpenMPI/CUDA/NCCL
+	// benchmarks can create runtime session files while keeping the container's
+	// root filesystem read-only.
+	tmpSize := *resource.NewQuantity(diagTmpSizeLimit, resource.BinarySI)
+	volumes := []corev1.Volume{{
+		Name: "tmp",
+		EmptyDir: &corev1.EmptyDirVolumeSource{
+			SizeLimit: &tmpSize,
+		},
+	}}
+	volumeMounts := []corev1.VolumeMount{{
+		Name:      "tmp",
+		MountPath: "/tmp",
+	}}
 	if prof.ShmSize != "" {
 		if shmQty, err := resource.ParseQuantity(prof.ShmSize); err == nil {
 			volumes = append(volumes, corev1.Volume{
@@ -603,6 +616,11 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 		}
 	}
 
+	var runtimeClassName *string
+	if rc := strings.TrimSpace(prof.RuntimeClassName); rc != "" {
+		runtimeClassName = &rc
+	}
+
 	backoff := int32(0)
 	ttl := int32(3600)
 	jobLabels := map[string]string{
@@ -628,6 +646,7 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 					Labels: jobLabels,
 				},
 				Spec: corev1.PodSpec{
+					RuntimeClassName:             runtimeClassName,
 					AutomountServiceAccountToken: new(false),
 					HostNetwork:                  prof.HostNetwork,
 					ImagePullSecrets:             pullSecrets,

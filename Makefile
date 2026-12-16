@@ -42,6 +42,7 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system >/dev/null
 	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
 		--set controller.drain.enabled=true \
+		--set controller.diagnosticRuntimeClassName=nvidia \
 		--set networkPolicy.enabled=true \
 		--set podDisruptionBudget.enabled=true \
 		--set metrics.serviceMonitor.enabled=true \

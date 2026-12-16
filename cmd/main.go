@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -89,6 +90,7 @@ type managerConfig struct {
 	diagnosticCommand              string
 	diagnosticGPUCount             int
 	diagnosticAcceleratorResource  string
+	diagnosticRuntimeClassName     string
 	allowedDiagnosticImagePrefixes string
 	diagnosticTimeoutSeconds       int64
 	diagnosticCPULimit             string
@@ -178,6 +180,8 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 	fs.StringVar(&cfg.diagnosticAcceleratorResource, "diagnostic-accelerator-resource",
 		nodehealth.DefaultAcceleratorResource,
 		"Accelerator device-plugin resource name requested by diagnostic Jobs (e.g. 'nvidia.com/gpu').")
+	fs.StringVar(&cfg.diagnosticRuntimeClassName, "diagnostic-runtime-class-name", "",
+		"Optional Kubernetes RuntimeClass name for diagnostic Jobs (e.g. 'nvidia').")
 	fs.StringVar(&cfg.allowedDiagnosticImagePrefixes, "allowed-diagnostic-image-prefixes", "",
 		"Optional comma-separated allowed container image prefixes for diagnostic Jobs.")
 	fs.Int64Var(&cfg.diagnosticTimeoutSeconds, "diagnostic-timeout-seconds", 300,
@@ -285,6 +289,12 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 	}
 	if err := validateOptionalQuantity("diagnostic-memory-limit", cfg.diagnosticMemoryLimit); err != nil {
 		return parsedConfig{}, err
+	}
+	if rc := strings.TrimSpace(cfg.diagnosticRuntimeClassName); rc != "" {
+		if errs := validation.IsDNS1123Subdomain(rc); len(errs) > 0 {
+			return parsedConfig{}, fmt.Errorf(
+				"invalid flag diagnostic-runtime-class-name=%q: %s", rc, strings.Join(errs, "; "))
+		}
 	}
 
 	allowedPrefixes := splitList(cfg.allowedDiagnosticImagePrefixes)
@@ -488,6 +498,7 @@ func setupControllers(
 		DiagnosticImage:            cfg.diagnosticImage,
 		DiagnosticCommand:          parsed.diagCmd,
 		DiagnosticGPUCount:         int32(cfg.diagnosticGPUCount),
+		DiagnosticRuntimeClassName: strings.TrimSpace(cfg.diagnosticRuntimeClassName),
 		DiagnosticTimeoutSeconds:   cfg.diagnosticTimeoutSeconds,
 		DiagnosticShmSize:          cfg.diagnosticShmSize,
 		DiagnosticExtraResources:   parsed.extraRes,
@@ -596,6 +607,7 @@ func main() {
 			Command:             parsed.diagCmd,
 			GPUCount:            int32(cfg.diagnosticGPUCount),
 			AcceleratorResource: accelResource,
+			RuntimeClassName:    strings.TrimSpace(cfg.diagnosticRuntimeClassName),
 			CPULimit:            cfg.diagnosticCPULimit,
 			MemoryLimit:         cfg.diagnosticMemoryLimit,
 			ShmSize:             cfg.diagnosticShmSize,

@@ -66,9 +66,8 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if apierrors.IsNotFound(err) {
 			r.lastVersion.Delete(req.Name)
 			if r.Policies != nil {
-				prevCount := r.Policies.PolicyCount()
 				r.Policies.DeletePolicy(req.Name)
-				if r.Policies.PolicyCount() < prevCount && r.Policies.PolicyCount() > 0 {
+				if r.Policies.NeedsReindex() && r.Policies.PolicyCount() > 0 {
 					var nodeList corev1.NodeList
 					if listErr := r.List(ctx, &nodeList); listErr != nil {
 						logger.Error(listErr, "Failed to list Nodes for policy reindex after delete", "policy", req.Name)
@@ -111,6 +110,8 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		return ctrl.Result{}, nil
 	}
+
+	needsReindex = needsReindex || r.Policies.NeedsReindex()
 
 	if !needsReindex {
 		curVer := r.Policies.StatsVersion()

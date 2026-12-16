@@ -172,6 +172,12 @@ spec:
                             type: string
                           maxItems: 16
                           type: array
+                        cpuLimit:
+                          description: |-
+                            CPULimit overrides the default CPU limit for the diagnostic container
+                            (e.g. "4", or "0" to disable). Empty inherits the controller default.
+                          maxLength: 32
+                          type: string
                         extraResources:
                           additionalProperties:
                             type: string
@@ -211,6 +217,12 @@ spec:
                             type: string
                           maxItems: 32
                           type: array
+                        memoryLimit:
+                          description: |-
+                            MemoryLimit overrides the default memory limit for the diagnostic container
+                            (e.g. "8Gi", or "0" to disable). Empty inherits the controller default.
+                          maxLength: 32
+                          type: string
                         metricOperator:
                           description: |-
                             MetricOperator controls how the parsed metric is compared against
@@ -229,6 +241,12 @@ spec:
                             within the policy.
                           maxLength: 63
                           minLength: 1
+                          type: string
+                        runtimeClassName:
+                          description: |-
+                            RuntimeClassName specifies the Kubernetes RuntimeClass for the diagnostic
+                            Pod (e.g. "nvidia" when the GPU runtime is not the node default).
+                          maxLength: 253
                           type: string
                         shmSize:
                           description: ShmSize configures an in-memory /dev/shm volume

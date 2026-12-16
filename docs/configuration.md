@@ -49,8 +49,9 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 
 ### 硬件与资源适配
 
-- **多厂商加速器适配**：通过 `--diagnostic-accelerator-resource`（`controller.diagnosticAcceleratorResource`，默认 `nvidia.com/gpu`）指定设备插件资源名（例如 `amd.com/gpu`），配合 `--diagnostic-gpu-count`（`controller.diagnosticGPUCount`）声明申请数量。
-- **默认 CPU / 内存限额**：通过 `--diagnostic-cpu-limit`（`controller.diagnosticCPULimit`，默认 `"2"`）与 `--diagnostic-memory-limit`（`controller.diagnosticMemoryLimit`，默认 `"2Gi"`）设置容器上限，防止异常诊断镜像 OOM 拖垮宿主机（设 `"0"` 或空字符串关闭）。
+- **多厂商加速器与运行时适配**：通过 `--diagnostic-accelerator-resource`（`controller.diagnosticAcceleratorResource`，默认 `nvidia.com/gpu`）指定设备插件资源名（例如 `amd.com/gpu`），配合 `--diagnostic-gpu-count`（`controller.diagnosticGPUCount`）声明申请数量；若 GPU 容器运行时非节点默认运行时，可通过 `--diagnostic-runtime-class-name`（`controller.diagnosticRuntimeClassName`，如 `nvidia`）或 `DiagnosticProfile.runtimeClassName` 指定 `RuntimeClass`。
+- **默认 CPU / 内存限额**：通过 `--diagnostic-cpu-limit`（`controller.diagnosticCPULimit`，默认 `"2"`）与 `--diagnostic-memory-limit`（`controller.diagnosticMemoryLimit`，默认 `"2Gi"`）设置容器上限，或在 `DiagnosticProfile` 中按节点池覆写 `cpuLimit` / `memoryLimit`，防止异常诊断镜像 OOM 拖垮宿主机（设 `"0"` 或空字符串关闭）。
+- **只读根文件系统与受限 `/tmp`**：诊断容器默认开启 `readOnlyRootFilesystem: true`，并自动挂载受 `1Gi` 上限约束的 `/tmp` `EmptyDir` 卷，确保 OpenMPI / HPC-X / CUDA 压测程序可正常创建临时会话目录。
 - **超时护栏**：通过 `--diagnostic-timeout-seconds`（`controller.diagnosticTimeoutSeconds`，默认 `300`）或 `DiagnosticProfile.timeoutSeconds` 配置 `activeDeadlineSeconds`，上限受 CRD 校验限制为 `86400` 秒。
 - **多卡 NCCL 与 RDMA 增强**：按需开启 `/dev/shm` 内存盘（`diagnosticShmSize`）、RDMA 扩展资源（`diagnosticExtraResources`，逗号分隔 `k=v`）、`IPC_LOCK` 能力（`diagnosticAllowIPCLock`）、`hostNetwork`（`diagnosticHostNetwork`）与私有镜像拉取凭据（`diagnosticImagePullSecrets`）。
 - **无 Shell 直连执行**：在 `NodeHealthPolicy` 的 `DiagnosticProfile.args` 中直接声明参数列表（或提供多元素 `command`），控制器将直接执行命令而不包裹 `/bin/sh -c`，消除 Shell 注入面。

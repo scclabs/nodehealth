@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -75,6 +76,7 @@ type DiagnosticProfileConfig struct {
 	Args                []string
 	GPUCount            int32
 	AcceleratorResource string
+	RuntimeClassName    string
 	CPULimit            string
 	MemoryLimit         string
 	ShmSize             string
@@ -142,14 +144,16 @@ type policySnapshot struct {
 // PolicyStore maintains compiled NodeHealthPolicies sorted by priority and
 // manages isolated per-policy PoolTrackers alongside the default CLI fallback.
 type PolicyStore struct {
-	mu             sync.Mutex
-	defaults       ResolvedPolicy
-	defaultTracker *PoolTracker
-	security       PolicySecurityConfig
-	byName         map[string]*compiledPolicy
-	snap           atomic.Pointer[policySnapshot]
-	statsVersion   atomic.Uint64
-	nodeOwners     sync.Map // nodeName (string) -> policyName (string)
+	mu                   sync.Mutex
+	defaults             ResolvedPolicy
+	defaultTracker       *PoolTracker
+	security             PolicySecurityConfig
+	byName               map[string]*compiledPolicy
+	snap                 atomic.Pointer[policySnapshot]
+	statsVersion         atomic.Uint64
+	policyVersion        atomic.Uint64
+	indexedPolicyVersion atomic.Uint64
+	nodeOwners           sync.Map // nodeName (string) -> policyName (string)
 }
 
 // NewStaticPolicyStore constructs a PolicyStore with static CLI/test defaults
@@ -233,6 +237,12 @@ func (s *PolicyStore) StatsVersion() uint64 {
 	return s.statsVersion.Load()
 }
 
+// NeedsReindex reports whether policy membership/priority has changed since the
+// last ReindexNodes call (including changes ingested via informer callbacks).
+func (s *PolicyStore) NeedsReindex() bool {
+	return s.indexedPolicyVersion.Load() < s.policyVersion.Load()
+}
+
 // NodeEventHandler returns a ResourceEventHandler adapter that routes Node
 // informer events to UpdateNode and DeleteNode with O(1) lock-free heartbeat
 // pruning and O(1) taint-only owner routing.
@@ -288,10 +298,12 @@ func (s *PolicyStore) UpsertPolicy(pol *nhv1alpha1.NodeHealthPolicy) error {
 
 // UpsertPolicyChanged compiles and stores a NodeHealthPolicy and reports
 // whether callers should reindex cluster Nodes (when a new policy is added,
-// or an existing policy's selector or priority changed).
-// When pol.Generation > 0 matches the already-compiled generation, it returns
-// immediately in lock-free O(1). When only non-selector fields change, the
-// existing PoolTracker (including active optimistic reservations) is preserved.
+// an existing policy's selector or priority changed, or an earlier informer
+// event has not yet been reindexed).
+// When pol.Generation > 0 matches the already-compiled generation, it skips
+// recompilation in lock-free O(1) while still reporting pending reindex work.
+// When only non-selector fields change, the existing PoolTracker (including
+// active optimistic reservations) is preserved.
 func (s *PolicyStore) UpsertPolicyChanged(pol *nhv1alpha1.NodeHealthPolicy) (bool, error) {
 	if pol == nil {
 		return false, fmt.Errorf("policy is nil")
@@ -318,6 +330,9 @@ func (s *PolicyStore) UpsertPolicyChanged(pol *nhv1alpha1.NodeHealthPolicy) (boo
 
 	s.byName[pol.Name] = compiled
 	s.publishSnapshotLocked()
+	if needsReindex {
+		s.policyVersion.Add(1)
+	}
 	s.statsVersion.Add(1)
 	return needsReindex, nil
 }
@@ -334,6 +349,8 @@ func (s *PolicyStore) DeletePolicy(name string) {
 	delete(s.byName, name)
 	if len(s.byName) == 0 {
 		s.nodeOwners.Clear()
+	} else {
+		s.policyVersion.Add(1)
 	}
 	s.publishSnapshotLocked()
 	s.statsVersion.Add(1)
@@ -343,8 +360,10 @@ func (s *PolicyStore) DeletePolicy(name string) {
 // current policy snapshot, assigning each node exclusively to its highest-priority
 // matching policy pool.
 func (s *PolicyStore) ReindexNodes(nodes []corev1.Node) {
+	ver := s.policyVersion.Load()
 	snap := s.loadSnap()
 	if len(snap.policies) == 0 {
+		s.markIndexedVersion(ver)
 		return
 	}
 	for i := range nodes {
@@ -363,7 +382,20 @@ func (s *PolicyStore) ReindexNodes(nodes []corev1.Node) {
 			}
 		}
 	}
+	s.markIndexedVersion(ver)
 	s.statsVersion.Add(1)
+}
+
+func (s *PolicyStore) markIndexedVersion(ver uint64) {
+	for {
+		cur := s.indexedPolicyVersion.Load()
+		if cur >= ver {
+			return
+		}
+		if s.indexedPolicyVersion.CompareAndSwap(cur, ver) {
+			return
+		}
+	}
 }
 
 func (s *PolicyStore) updateNodeTaintsOnly(node *corev1.Node) {
@@ -757,6 +789,19 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		accelRes = DefaultAcceleratorResource
 	}
 
+	runtimeClass, err := resolveRuntimeClassName(prof.RuntimeClassName, fallback.RuntimeClassName)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+	cpuLimit, err := resolveProfileResourceLimit("cpuLimit", prof.CPULimit, fallback.CPULimit)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+	memLimit, err := resolveProfileResourceLimit("memoryLimit", prof.MemoryLimit, fallback.MemoryLimit)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+
 	return DiagnosticProfileConfig{
 		Name:                prof.Name,
 		MatchReasons:        slices.Clone(prof.MatchReasons),
@@ -765,8 +810,9 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		Args:                slices.Clone(prof.Args),
 		GPUCount:            prof.GPUCount,
 		AcceleratorResource: accelRes,
-		CPULimit:            fallback.CPULimit,
-		MemoryLimit:         fallback.MemoryLimit,
+		RuntimeClassName:    runtimeClass,
+		CPULimit:            cpuLimit,
+		MemoryLimit:         memLimit,
 		ShmSize:             prof.ShmSize,
 		ExtraResources:      extraResources,
 		AllowIPCLock:        prof.AllowIPCLock,
@@ -776,4 +822,35 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		MinMetricValue:      minVal,
 		MetricOperator:      op,
 	}, nil
+}
+
+func resolveRuntimeClassName(raw, fallback string) (string, error) {
+	rc := strings.TrimSpace(raw)
+	if rc == "" {
+		rc = strings.TrimSpace(fallback)
+	}
+	if rc != "" {
+		if errs := validation.IsDNS1123Subdomain(rc); len(errs) > 0 {
+			return "", fmt.Errorf("invalid runtimeClassName %q: %s", rc, strings.Join(errs, "; "))
+		}
+	}
+	return rc, nil
+}
+
+func resolveProfileResourceLimit(fieldName, raw, fallback string) (string, error) {
+	limit := strings.TrimSpace(raw)
+	if limit == "" {
+		return fallback, nil
+	}
+	if limit == "0" {
+		return limit, nil
+	}
+	qty, err := resource.ParseQuantity(limit)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s %q: %w", fieldName, raw, err)
+	}
+	if qty.Sign() < 0 {
+		return "", fmt.Errorf("invalid %s %q: must be non-negative", fieldName, raw)
+	}
+	return limit, nil
 }
