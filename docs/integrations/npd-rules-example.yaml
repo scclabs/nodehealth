@@ -1,5 +1,11 @@
 # Example node-problem-detector (NPD) kernel monitor rules for NodeHealth L1
-# deterministic quarantine (GPUXidError=True, RDMALinkDown=True).
+# deterministic quarantine (default --unhealthy-conditions:
+#   GPUXidError=True,RDMALinkDown=True,GPUHealthy=False).
+#
+# Note: NodeHealth is fully decoupled from NPD rule names. If your existing
+# cluster NPD uses custom condition types (for example GPUUnhealthy=True or
+# RoCELinkUnhealthy=True), simply list those condition types in
+# --unhealthy-conditions or NodeHealthPolicy.spec.unhealthyConditions.
 #
 # Deploy node-problem-detector independently using the official upstream chart
 # (https://github.com/kubernetes/node-problem-detector) and pass these custom

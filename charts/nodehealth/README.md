@@ -62,6 +62,9 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `metrics.enabled` | `true` | 是否暴露 Prometheus 指标端口 |
 | `metrics.secure` | `true` | 是否启用 HTTPS 与 `TokenReview`/`SubjectAccessReview` 鉴权 |
 | `metrics.port` | `8443` | 指标监听端口 |
+| `metrics.tls.secretName` | `""` | 可选指标服务端 TLS 证书 Secret 名称（启用后挂载至 `/etc/nodehealth/metrics-certs` 并传入 `--metrics-cert-dir`） |
+| `metrics.tls.certName` | `"tls.crt"` | 指标 TLS 证书文件名 |
+| `metrics.tls.keyName` | `"tls.key"` | 指标 TLS 私钥文件名 |
 | `metrics.serviceMonitor.enabled` | `false` | 是否创建 Prometheus Operator `ServiceMonitor` |
 | `metrics.serviceMonitor.interval` | `"30s"` | 抓取间隔 |
 | `metrics.serviceMonitor.scrapeTimeout` | `"10s"` | 抓取超时 |
@@ -77,15 +80,22 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `podDisruptionBudget.enabled` | `false` | 是否创建 `PodDisruptionBudget` |
 | `podDisruptionBudget.minAvailable` | `1` | 最小可用副本数（也可在自定义 values 中改设 `maxUnavailable`） |
 | `networkPolicy.enabled` | `false` | 是否创建 `NetworkPolicy` 收敛入站/出站流量 |
+| `networkPolicy.dnsNamespace` | `"kube-system"` | 允许控制器 DNS 出站（TCP/UDP 53）的目标命名空间 |
 | `networkPolicy.apiServerPorts` | `[443, 6443]` | 允许控制器访问 Kubernetes API Server 的出站 TCP 端口 |
+| `networkPolicy.apiServerCIDRs` | `[]` | 可选 Kubernetes API Server 出站 CIDR 白名单 |
+| `networkPolicy.metricsIngressFrom` | `[]` | 可选指标端口入站来源选择器（如 Prometheus / vmagent 命名空间） |
 | `networkPolicy.webhookPorts` | `[443]` | 允许控制器访问 Webhook 的出站 TCP 端口 |
 | `networkPolicy.webhookCIDRs` | `[]` | 允许访问的外部 Webhook CIDR 列表（为空时按端口放行集群内 Webhook） |
+| `networkPolicy.diagnosticPodIsolation.enabled` | `true` | 开启 `networkPolicy.enabled` 时是否为诊断 Job Pod 创建独立默认拒绝入站/出站的 `NetworkPolicy` |
+| `networkPolicy.diagnosticPodIsolation.egress` | `[]` | 可选诊断 Job Pod 额外放行的出站规则列表（默认空，完全阻断内网与 `169.254.169.254` 云元数据访问） |
 
 ### 控制器核心与 L1 / L2 策略
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `controller.shardSelector` | `""` | 可选 Node 标签分片选择器（在 Informer 源头实现水平分片） |
+| `controller.shardID` | `0` | 确定性哈希水平分片编号（`0 <= shardID < shardCount`） |
+| `controller.shardCount` | `1` | 确定性哈希水平分片总数（`1` 关闭；`>1` 启用多主 Active-Active 分片，自动按 `<leaderElectionID>-shard-<id>` 隔离选主锁） |
 | `controller.unhealthyConditions` | `"GPUXidError=True,RDMALinkDown=True,GPUHealthy=False"` | 触发 L1 确定性隔离的 `NodeCondition` 规则 |
 | `controller.unhealthyTaintKey` | `"scclabs.dev/node-unhealthy"` | 确诊故障节点污点键（`NoSchedule`） |
 | `controller.suspectedTaintKey` | `"scclabs.dev/node-suspected"` | 疑似故障节点临时污点键（`NoSchedule`） |
@@ -121,10 +131,16 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.diagnosticTimeoutSeconds` | `300` | 诊断 `Job` `activeDeadlineSeconds`（上限 `86400`） |
 | `controller.diagnosticCPULimit` | `"2"` | 诊断容器默认 CPU 上限（`"0"` 或空关闭） |
 | `controller.diagnosticMemoryLimit` | `"2Gi"` | 诊断容器默认内存上限（`"0"` 或空关闭） |
+| `controller.diagnosticMaxCPULimit` | `"16"` | 跨所有 `NodeHealthPolicy` 的诊断容器 CPU 硬上限天花板（`"0"` 关闭上限；开启时禁止策略设 `"0"` 绕过） |
+| `controller.diagnosticMaxMemoryLimit` | `"32Gi"` | 跨所有 `NodeHealthPolicy` 的诊断容器内存硬上限天花板（`"0"` 关闭上限；开启时禁止策略设 `"0"` 绕过） |
+| `controller.diagnosticMaxTmpSizeLimit` | `"2Gi"` | 跨所有 `NodeHealthPolicy` 的诊断容器 `/tmp` 卷容量硬上限天花板（`"0"` 关闭上限） |
+| `controller.diagnosticMaxShmSize` | `"16Gi"` | 跨所有 `NodeHealthPolicy` 的诊断容器 `/dev/shm` 容量硬上限天花板（`"0"` 关闭上限） |
 | `controller.diagnosticShmSize` | `""` | 可选 `/dev/shm` 内存盘大小（如 `"4Gi"`） |
 | `controller.diagnosticExtraResources` | `""` | 附加扩展资源（逗号分隔 `k=v`，如 `rdma/rdma_shared_device_a=1`） |
 | `controller.diagnosticAllowIPCLock` | `false` | 是否为 RDMA/InfiniBand 压测授予 `IPC_LOCK` 能力 |
 | `controller.diagnosticHostNetwork` | `false` | 是否为诊断 Pod 启用 `hostNetwork` |
+| `controller.diagnosticRunAsNonRoot` | `false` | 是否强制要求诊断 Pod 以非 root 运行（开启时同时作为 `NodeHealthPolicy` 的安全上限） |
+| `controller.diagnosticRunAsUser` | `0` | 启用 `diagnosticRunAsNonRoot` 时可选指定诊断 Pod 的非零数字 UID |
 | `controller.diagnosticImagePullSecrets` | `""` | 私有诊断镜像拉取凭据 Secret 名称（逗号分隔） |
 | `controller.diagnosticMetricOperator` | `"gte"` | 指标阈值比较操作符：`gte`（`>=`）或 `lte`（`<=`） |
 | `controller.extraTolerationKeys` | `"nvidia.com/gpu"` | 诊断 `Job` 额外容忍的污点键（逗号分隔） |

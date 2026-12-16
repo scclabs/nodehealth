@@ -52,7 +52,7 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 ### 硬件与资源适配
 
 - **多厂商加速器与运行时适配**：通过 `--diagnostic-accelerator-resource`（`controller.diagnosticAcceleratorResource`，默认 `nvidia.com/gpu`）指定设备插件资源名（例如 `amd.com/gpu`），配合 `--diagnostic-gpu-count`（`controller.diagnosticGPUCount`）声明申请数量；若 GPU 容器运行时非节点默认运行时，可通过 `--diagnostic-runtime-class-name`（`controller.diagnosticRuntimeClassName`，如 `nvidia`）或 `DiagnosticProfile.runtimeClassName` 指定 `RuntimeClass`。
-- **默认 `/tmp` 可写卷与 CPU / 内存限额**：在保持 `readOnlyRootFilesystem: true` 的前提下，诊断容器默认挂载有界 `/tmp` `EmptyDir`（`256Mi`，可在 `DiagnosticProfile.tmpSizeLimit` 覆盖或设 `"0"` 关闭），避免 `dcgmi` / CUDA JIT / OpenMPI 等工具因只读根文件系统崩溃；通过 `--diagnostic-cpu-limit`（默认 `"2"`）与 `--diagnostic-memory-limit`（默认 `"2Gi"`）设置容器上限（可在 `DiagnosticProfile` 按池覆盖，设 `"0"` 或空字符串关闭）。
+- **默认 `/tmp` 可写卷、资源限额与硬天花板**：在保持 `readOnlyRootFilesystem: true`、`enableServiceLinks: false`、`shareProcessNamespace: false` 的前提下，诊断容器默认挂载有界 `/tmp` `EmptyDir`（`256Mi`，可在 `DiagnosticProfile.tmpSizeLimit` 覆盖或设 `"0"` 关闭），避免 `dcgmi` / CUDA JIT / OpenMPI 等工具因只读根文件系统崩溃；通过 `--diagnostic-cpu-limit`（默认 `"2"`）与 `--diagnostic-memory-limit`（默认 `"2Gi"`）设置默认限额，并通过 `--diagnostic-max-cpu-limit` / `--diagnostic-max-memory-limit` / `--diagnostic-max-tmp-size-limit` / `--diagnostic-max-shm-size` 与 `--diagnostic-run-as-non-root` 约束策略上限。
 - **环境变量与多指标规则**：可在 `NodeHealthPolicy` 的 `DiagnosticProfile.env` 中声明纯字面量环境变量（如 `NCCL_IB_HCA`、`NCCL_DEBUG`、`UCX_NET_DEVICES`），并通过 `metricRules` 定义多指标联合校验（支持 `gte`、`lte`、`eq` 及 `required` 约束）。
 - **超时护栏**：通过 `--diagnostic-timeout-seconds`（`controller.diagnosticTimeoutSeconds`，默认 `300`）或 `DiagnosticProfile.timeoutSeconds` 配置 `activeDeadlineSeconds`，上限受 CRD 校验限制为 `86400` 秒。
 - **多卡 NCCL 与 RDMA 增强**：按需开启 `/dev/shm` 内存盘（`diagnosticShmSize`）、RDMA 扩展资源（`diagnosticExtraResources`，逗号分隔 `k=v`）、`IPC_LOCK` 能力（`diagnosticAllowIPCLock`）、`hostNetwork`（`diagnosticHostNetwork`）与私有镜像拉取凭据（`diagnosticImagePullSecrets`）。
@@ -92,7 +92,7 @@ Safe Drain 默认关闭（`--enable-drain=false` / `controller.drain.enabled=fal
 
 ## 外部告警 Webhook 通知
 
-配置 `--webhook-url`（`controller.webhook.url`）后，控制器以异步非阻塞有界队列（支持指数退避重试与连续失败熔断）向外部系统推送标准 JSON 载荷：
+配置 `--webhook-url`（`controller.webhook.url`）后，控制器以异步非阻塞有界队列（支持指数退避重试、连续失败熔断与停机有界队列排空）向外部系统推送标准 JSON 载荷：
 
 - **默认订阅事件**：`NodeQuarantined`、`QuarantineBlockedByBudget`、`DiagnosticFailed`、`NodeDrained`、`NodeDrainTimeout`、`NodeRecovered`、`NodeFlappingDetected`（可通过 `controller.webhook.events` 自定义过滤，另可选订阅 `NodeSuspected`）。
 - **请求头与鉴权**：`Content-Type: application/json`、`X-NodeHealth-Event: <event>`；配置签名密钥时附加 `X-NodeHealth-Signature: sha256=<hex>`；配置 `--webhook-auth-header-file`（`controller.webhook.authHeaderSecretName`）时热加载并附加 `Authorization` 请求头。
@@ -129,9 +129,9 @@ kubectl nodehealth report gpu-node-01 --reason NCCLTimeout --task-ref ml/job-a
 
 控制器针对大规模集群（万级至十万级节点）内置了多层内存与锁争用优化：
 
-- **节点与 Pod 缓存裁剪**：Informer Transform 自动裁剪 Node 的 `Images`、`VolumesAttached`、`VolumesInUse`、`Addresses`、`Capacity`、`Allocatable`、`NodeInfo`、`ManagedFields`、`last-applied-configuration` 及非 `nodehealth.scclabs.dev/` 注解；Pod 缓存严格收敛至诊断命名空间内带 `nodehealth.scclabs.dev/managed-by` 标签的诊断 Pod 并裁剪容器明细。
-- **事件 Predicate 与无锁快路径**：`NodeConditionReconciler`、`NodeReportReconciler`、`NodeDrainReconciler` 与 `PolicyStore` 入口均配备心跳剪枝与回环过滤，稳态 kubelet 心跳在无锁快路径中直接丢弃。
-- **并发、水平分片与 API 限流参数**：可按集群规模调整 `--max-concurrent-reconciles`（默认 `4`）、`--kube-api-qps`（默认 `50`）、`--kube-api-burst`（默认 `100`）；超十万节点或跨可用区场景可配置 `--shard-selector`（如 `topology.kubernetes.io/zone=az-a`）配合独立 `--leader-election-id` 在 Informer 源头进行水平分片。
+- **节点与 Pod 缓存裁剪**：Informer Transform 自动裁剪 Node 的 `Images`、`VolumesAttached`、`VolumesInUse`、`Addresses`、`Capacity`、`Allocatable`、`NodeInfo`、`ManagedFields`、`last-applied-configuration`、高频噪声标签 `nvidia.com/gfd.timestamp` 及非 `nodehealth.scclabs.dev/` 注解；Pod 缓存严格收敛至诊断命名空间内带 `nodehealth.scclabs.dev/managed-by` 标签的诊断 Pod 并裁剪容器明细。
+- **GFD 噪声免疫与 O(1) 路由**：`PolicyStore` 仅对比策略与默认选择器引用的标签键与被监控的 `NodeCondition` 类型（无视 `nvidia.com/gfd.timestamp` 等 50+ 无关标签刷新与非监控条件抖动），并通过版本化标签哈希缓存实现 O(1) 策略解析、单锁批量 `ReindexNodes` 及 4 合 1 紧凑 `uint8` 位图 `PoolTracker`。
+- **并发、水平分片、退避限流与抖动 GC**：可按集群规模调整 `--max-concurrent-reconciles`（默认 `4`）、`--kube-api-qps`（默认 `50`）、`--kube-api-burst`（默认 `100`）；所有控制器均内置指数退避 `RateLimiter`（`100ms` ~ `5m`），终态 `NodeReport` GC 叠加 0–5% 确定性哈希抖动防止集中打满 etcd；超十万至百万节点场景可配置 `--shard-selector`（按拓扑标签分片）或 `--shard-id` / `--shard-count`（基于 FNV-1a 的确定性多主水平分片，自动隔离各分片选主锁）。
 
 ## 相关文档
 

@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
@@ -67,7 +68,7 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			r.lastVersion.Delete(req.Name)
 			if r.Policies != nil {
 				r.Policies.DeletePolicy(req.Name)
-				if r.Policies.NeedsReindex() && r.Policies.PolicyCount() > 0 {
+				if r.Policies.NeedsReindex() {
 					var nodeList corev1.NodeList
 					if listErr := r.List(ctx, &nodeList); listErr != nil {
 						logger.Error(listErr, "Failed to list Nodes for policy reindex after delete", "policy", req.Name)
@@ -177,6 +178,9 @@ func (r *NodeHealthPolicyReconciler) now() time.Time {
 func (r *NodeHealthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&nhv1alpha1.NodeHealthPolicy{}).
+		WithOptions(controller.Options{
+			RateLimiter: DefaultControllerRateLimiter(),
+		}).
 		Named("nodehealth-policies").
 		Complete(r)
 }

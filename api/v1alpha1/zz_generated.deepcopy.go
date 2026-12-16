@@ -152,6 +152,11 @@ func (in *DiagnosticProfile) DeepCopyInto(out *DiagnosticProfile) {
 			(*out)[key] = val
 		}
 	}
+	if in.RunAsNonRoot != nil {
+		in, out := &in.RunAsNonRoot, &out.RunAsNonRoot
+		*out = new(bool)
+		**out = **in
+	}
 	if in.ImagePullSecrets != nil {
 		in, out := &in.ImagePullSecrets, &out.ImagePullSecrets
 		*out = make([]string, len(*in))

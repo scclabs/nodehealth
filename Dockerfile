@@ -1,5 +1,5 @@
 # Build the standalone nodehealth manager binary.
-ARG BASE_IMAGE=golang:1.27
+ARG BASE_IMAGE=golang:1.27.5
 FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH

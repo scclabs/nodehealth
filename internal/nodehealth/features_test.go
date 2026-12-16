@@ -152,9 +152,10 @@ func TestFeatureF1ReportTTLGC(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		wantRequeue := 90 * time.Minute
-		if res.RequeueAfter != wantRequeue {
-			t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, wantRequeue)
+		wantMinRequeue := 90 * time.Minute
+		wantMaxRequeue := wantMinRequeue + min(ttl/20, 5*time.Minute)
+		if res.RequeueAfter < wantMinRequeue || res.RequeueAfter > wantMaxRequeue {
+			t.Fatalf("RequeueAfter = %v, want in [%v, %v]", res.RequeueAfter, wantMinRequeue, wantMaxRequeue)
 		}
 		var still nhv1alpha1.NodeReport
 		if err := c.Get(context.Background(), types.NamespacedName{Name: testRep1}, &still); err != nil {

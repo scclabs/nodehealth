@@ -44,6 +44,9 @@ jobs:
       - name: Lint Helm chart
         run: make helm-lint
 
+      - name: Run vulnerability check (govulncheck)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   contract:
     permissions:
       contents: read

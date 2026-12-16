@@ -27,6 +27,14 @@
         "enabled": { "type": "boolean" },
         "secure": { "type": "boolean" },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "secretName": { "type": "string" },
+            "certName": { "type": "string" },
+            "keyName": { "type": "string" }
+          }
+        },
         "serviceMonitor": {
           "type": "object",
           "properties": {
@@ -51,6 +59,25 @@
         }
       }
     },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "dnsNamespace": { "type": "string" },
+        "apiServerPorts": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 65535 } },
+        "apiServerCIDRs": { "type": "array", "items": { "type": "string" } },
+        "metricsIngressFrom": { "type": "array", "items": { "type": "object" } },
+        "webhookPorts": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 65535 } },
+        "webhookCIDRs": { "type": "array", "items": { "type": "string" } },
+        "diagnosticPodIsolation": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "egress": { "type": "array", "items": { "type": "object" } }
+          }
+        }
+      }
+    },
     "controller": {
       "type": "object",
       "properties": {
@@ -61,11 +88,19 @@
         "allowControlPlane": { "type": "boolean" },
         "dryRun": { "type": "boolean" },
         "shardSelector": { "type": "string" },
+        "shardID": { "type": "integer", "minimum": 0 },
+        "shardCount": { "type": "integer", "minimum": 1 },
         "minDistinctTasks": { "type": "integer", "minimum": 1 },
         "diagnosticGPUCount": { "type": "integer", "minimum": 0 },
         "diagnosticTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+        "diagnosticMaxCPULimit": { "type": "string" },
+        "diagnosticMaxMemoryLimit": { "type": "string" },
+        "diagnosticMaxTmpSizeLimit": { "type": "string" },
+        "diagnosticMaxShmSize": { "type": "string" },
         "diagnosticAllowIPCLock": { "type": "boolean" },
         "diagnosticHostNetwork": { "type": "boolean" },
+        "diagnosticRunAsNonRoot": { "type": "boolean" },
+        "diagnosticRunAsUser": { "type": "integer", "minimum": 0 },
         "diagnosticMetricOperator": { "type": "string", "enum": ["gte", "lte"] },
         "maxDiagnosticsPerWindow": { "type": "integer", "minimum": 0 },
         "diagnosticRuntimeClassName": { "type": "string" },

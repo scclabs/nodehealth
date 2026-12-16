@@ -121,17 +121,18 @@ spec:
 | `gpuCount` | 请求的加速器设备数量 |
 | `acceleratorResource` | 覆盖该套件请求的加速器设备插件资源名（如 `nvidia.com/gpu`、`amd.com/gpu`、`huawei.com/Ascend910`） |
 | `runtimeClassName` | 覆盖诊断 Pod 的 `runtimeClassName`（如 `nvidia`）；留空继承全局 `--diagnostic-runtime-class-name` |
-| `cpuLimit` | 覆盖诊断容器 CPU 上限（如 `"4"`，`"0"` 关闭）；留空继承全局 `--diagnostic-cpu-limit` |
-| `memoryLimit` | 覆盖诊断容器内存上限（如 `"16Gi"`，`"0"` 关闭）；留空继承全局 `--diagnostic-memory-limit` |
-| `tmpSizeLimit` | 可写 `/tmp` `EmptyDir` 卷容量上限（默认 `"256Mi"`，`"0"` 关闭） |
-| `shmSize` | `/dev/shm` 内存盘上限（如 `4Gi`） |
+| `cpuLimit` | 覆盖诊断容器 CPU 上限（如 `"4"`）；留空继承全局 `--diagnostic-cpu-limit`，受 `--diagnostic-max-cpu-limit` 硬天花板约束（开启天花板时禁止设 `"0"` 绕过） |
+| `memoryLimit` | 覆盖诊断容器内存上限（如 `"16Gi"`）；留空继承全局 `--diagnostic-memory-limit`，受 `--diagnostic-max-memory-limit` 硬天花板约束（开启天花板时禁止设 `"0"` 绕过） |
+| `tmpSizeLimit` | 可写 `/tmp` `EmptyDir` 卷容量上限（默认 `"256Mi"`，`"0"` 禁用 `/tmp` 挂载），受 `--diagnostic-max-tmp-size-limit` 硬天花板约束 |
+| `shmSize` | `/dev/shm` 内存盘上限（如 `4Gi`），受 `--diagnostic-max-shm-size` 硬天花板约束 |
 | `env` | 注入诊断容器的纯字面量环境变量映射（最多 32 项，如 `NCCL_IB_HCA`、`NCCL_DEBUG`） |
-| `extraResources` | 附加扩展资源映射（最多 16 项，如 `rdma/rdma_shared_device_a: "1"`） |
+| `extraResources` | 附加扩展资源映射（最多 16 项，如 `rdma/rdma_shared_device_a: "1"`；若指定 `cpu`/`memory` 同样受全局天花板约束） |
 | `allowIPCLock` | 是否授予 `IPC_LOCK` 能力（RDMA/InfiniBand 压测按需开启，受全局上限约束） |
 | `hostNetwork` | 是否启用 `hostNetwork`（RDMA/InfiniBand 压测按需开启，受全局上限约束） |
-| `imagePullSecrets` | 私有镜像拉取 Secret 名称列表（最多 16 项） |
+| `runAsNonRoot` | 可选布尔值：为 `true` 时强制诊断 Pod 非 root 运行；当控制器开启 `--diagnostic-run-as-non-root=true` 时，策略不可将其设为 `false` |
+| `imagePullSecrets` | 私有镜像拉取 Secret 名称列表（最多 16 项，单项 ≤253 字符） |
 | `timeoutSeconds` | 诊断 `Job` `activeDeadlineSeconds`（`0` ~ `86400` 秒） |
-| `metricRules` | 结构化多指标联合阈值规则列表（最多 16 条，每条含 `name`、`operator: gte\|lte\|eq`、`threshold`、`required`）；非空时优先生效 |
+| `metricRules` | 结构化多指标联合阈值规则列表（最多 16 条，每条含 `name`、`operator`（`gte` / `lte` / `eq`）、`threshold`、`required`）；非空时优先生效 |
 | `minMetricValue` | **Deprecated（`v1beta1` 计划收口至 `metricRules`）**：单指标阈值（字符串形式的十进制数） |
 | `metricOperator` | **Deprecated（`v1beta1` 计划收口至 `metricRules`）**：单指标阈值比较方向 `gte` 或 `lte` |
 

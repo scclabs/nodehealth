@@ -24,8 +24,8 @@ import (
 )
 
 const (
-	lastAppliedAnnotation      = "kubectl.kubernetes.io/last-applied-configuration"
-	nodeHealthAnnotationPrefix = "nodehealth.scclabs.dev/"
+	lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+	gfdTimestampLabel     = "nvidia.com/gfd.timestamp"
 )
 
 // TransformStripHeavyMetadata strips managedFields and last-applied-configuration
@@ -56,10 +56,13 @@ func TransformNodeForCache(obj any) (any, error) {
 	if !ok {
 		return obj, nil
 	}
+	if len(node.Labels) > 0 {
+		delete(node.Labels, gfdTimestampLabel)
+	}
 	if len(node.Annotations) > 0 {
 		var kept map[string]string
 		for k, v := range node.Annotations {
-			if strings.HasPrefix(k, nodeHealthAnnotationPrefix) {
+			if strings.HasPrefix(k, DefaultAnnotationPrefix) {
 				if kept == nil {
 					kept = make(map[string]string, 4)
 				}

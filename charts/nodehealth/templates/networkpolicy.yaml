@@ -19,18 +19,34 @@ spec:
     - ports:
         - protocol: TCP
           port: 8081
-        {{- if .Values.metrics.enabled }}
+    {{- if .Values.metrics.enabled }}
+    - {{- if .Values.networkPolicy.metricsIngressFrom }}
+      from:
+        {{- toYaml .Values.networkPolicy.metricsIngressFrom | nindent 8 }}
+      {{- end }}
+      ports:
         - protocol: TCP
           port: {{ .Values.metrics.port }}
-        {{- end }}
+    {{- end }}
   egress:
-    - ports:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dnsNamespace | default "kube-system" }}
+      ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
           port: 53
     {{- $apiServerPorts := .Values.networkPolicy.apiServerPorts | default (list 443 6443) }}
-    - ports:
+    - {{- if .Values.networkPolicy.apiServerCIDRs }}
+      to:
+        {{- range .Values.networkPolicy.apiServerCIDRs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      {{- end }}
+      ports:
         {{- range $apiServerPorts }}
         - protocol: TCP
           port: {{ . }}
@@ -56,4 +72,29 @@ spec:
         {{- end }}
     {{- end }}
     {{- end }}
+{{- if not (and (hasKey .Values.networkPolicy "diagnosticPodIsolation") (hasKey .Values.networkPolicy.diagnosticPodIsolation "enabled") (not .Values.networkPolicy.diagnosticPodIsolation.enabled)) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-nodehealth-diagnostics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: nodehealth
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      nodehealth.scclabs.dev/managed-by: nodehealth-controller
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  {{- if and .Values.networkPolicy.diagnosticPodIsolation .Values.networkPolicy.diagnosticPodIsolation.egress }}
+  egress:
+    {{- toYaml .Values.networkPolicy.diagnosticPodIsolation.egress | nindent 4 }}
+  {{- else }}
+  egress: []
+  {{- end }}
+{{- end }}
 {{- end }}

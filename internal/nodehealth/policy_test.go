@@ -585,7 +585,11 @@ func TestPolicyGenerationIdempotencyAndPreserveReservations(t *testing.T) {
 
 func TestPolicyQuarantinedNodeCountsMatchesPoolCapacity(t *testing.T) {
 	defaults := ResolvedPolicy{
-		Budget: QuarantineBudget{MaxUnhealthyPercent: 10, MinAllowed: 1},
+		Budget: QuarantineBudget{
+			MaxUnhealthyPercent: 10,
+			MinAllowed:          1,
+			PoolSelector:        labels.SelectorFromSet(labels.Set{testPoolKey: testPoolGPU}),
+		},
 	}
 	store := NewPolicyStore(defaults, nil)
 
