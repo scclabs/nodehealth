@@ -965,6 +965,50 @@ func DiagnosticJobPredicate() predicate.Funcs {
 	}
 }
 
+// mapDiagnosticJobToReports maps a finished or deleted diagnostic Job back to
+// the non-terminal NodeReport(s) actually bound to that Job. Unbound Pending
+// sibling reports on the same node are intentionally excluded so they do not
+// race the owning report's settleSiblingReports and launch a duplicate Job.
+func (r *NodeReportReconciler) mapDiagnosticJobToReports(ctx context.Context, obj client.Object) []reconcile.Request {
+	nodeName := obj.GetAnnotations()[NodeNameAnnotation]
+	if nodeName == "" {
+		nodeName = obj.GetLabels()[NodeLabel]
+	}
+	reportLabel := obj.GetLabels()[ReportLabel]
+	if nodeName == "" {
+		if reportLabel != "" {
+			return []reconcile.Request{{Name: reportLabel}}
+		}
+		return nil
+	}
+	items, err := r.listReportsForNode(ctx, nodeName)
+	if err != nil {
+		return nil
+	}
+	jobRef := obj.GetNamespace() + "/" + obj.GetName()
+	ownerUID := obj.GetAnnotations()[ReportUIDAnnotation]
+	var reqs []reconcile.Request
+	for i := range items {
+		item := &items[i]
+		if item.Status.Phase.IsTerminal() {
+			continue
+		}
+		if item.Status.DiagnosticJob == jobRef || (ownerUID != "" && string(item.UID) == ownerUID) {
+			reqs = append(reqs, reconcile.Request{Name: item.Name})
+		}
+	}
+	if len(reqs) == 0 && reportLabel != "" {
+		for i := range items {
+			item := &items[i]
+			if !item.Status.Phase.IsTerminal() && SafeLabelValue(item.Name) == reportLabel {
+				reqs = append(reqs, reconcile.Request{Name: item.Name})
+				break
+			}
+		}
+	}
+	return reqs
+}
+
 // SetupWithManager registers the field index and NodeReportReconciler.
 func (r *NodeReportReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
@@ -986,29 +1030,8 @@ func (r *NodeReportReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&nhv1alpha1.NodeReport{}, builder.WithPredicates(r.EventPredicate())).
-		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-			nodeName := obj.GetAnnotations()[NodeNameAnnotation]
-			if nodeName == "" {
-				nodeName = obj.GetLabels()[NodeLabel]
-			}
-			if nodeName == "" {
-				if name := obj.GetLabels()[ReportLabel]; name != "" {
-					return []reconcile.Request{{Name: name}}
-				}
-				return nil
-			}
-			items, err := r.listReportsForNode(ctx, nodeName)
-			if err != nil {
-				return nil
-			}
-			var reqs []reconcile.Request
-			for i := range items {
-				if !items[i].Status.Phase.IsTerminal() {
-					reqs = append(reqs, reconcile.Request{Name: items[i].Name})
-				}
-			}
-			return reqs
-		}), builder.WithPredicates(DiagnosticJobPredicate())).
+		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.mapDiagnosticJobToReports),
+			builder.WithPredicates(DiagnosticJobPredicate())).
 		WithOptions(controller.Options{MaxConcurrentReconciles: maxConc}).
 		Named("nodehealth-reports").
 		Complete(r)

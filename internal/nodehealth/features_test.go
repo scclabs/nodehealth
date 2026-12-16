@@ -2066,3 +2066,51 @@ func TestFeatureDiagnosticTmpVolumeAndRuntimeClass(t *testing.T) {
 		t.Fatalf("expected nil RuntimeClassName when unset, got %q", *jobNoRC.Spec.Template.Spec.RuntimeClassName)
 	}
 }
+
+func TestMapDiagnosticJobSkipsUnboundPendingSiblings(t *testing.T) {
+	s := testScheme(t)
+	jobName := DiagnosticJobName(testRep2)
+	jobRef := featTestNS + "/" + jobName
+
+	pendingSibling := &nhv1alpha1.NodeReport{
+		Name:   testRep1,
+		UID:    types.UID("uid-pending-1"),
+		Spec:   nhv1alpha1.NodeReportSpec{NodeName: testNode1, Severity: nhv1alpha1.SeveritySuspected, Reason: testNCCLReason, TaskRef: "ns/a"},
+		Status: nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhasePending},
+	}
+	owningReport := &nhv1alpha1.NodeReport{
+		Name:   testRep2,
+		UID:    types.UID("uid-owner-2"),
+		Spec:   nhv1alpha1.NodeReportSpec{NodeName: testNode1, Severity: nhv1alpha1.SeveritySuspected, Reason: testNCCLReason, TaskRef: "ns/b"},
+		Status: nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseDiagnosing, DiagnosticJob: jobRef},
+	}
+	job := &batchv1.Job{
+		Name:      jobName,
+		Namespace: featTestNS,
+		Labels: map[string]string{
+			ManagedByLabel: ManagedByValue,
+			NodeLabel:      SafeLabelValue(testNode1),
+			ReportLabel:    SafeLabelValue(testRep2),
+		},
+		Annotations: map[string]string{
+			NodeNameAnnotation:  testNode1,
+			ReportUIDAnnotation: string(owningReport.UID),
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithIndex(&nhv1alpha1.NodeReport{}, NodeNameIndexField, ExtractNodeReportNodeName).
+		WithObjects(pendingSibling, owningReport).
+		Build()
+
+	r := &NodeReportReconciler{
+		Client:       c,
+		UseNodeIndex: true,
+	}
+
+	reqs := r.mapDiagnosticJobToReports(context.Background(), job)
+	if len(reqs) != 1 || reqs[0].Name != testRep2 {
+		t.Fatalf("expected only bound report %q to be enqueued, got %+v", testRep2, reqs)
+	}
+}
