@@ -246,15 +246,20 @@ func LastClearedAt(node *corev1.Node) (time.Time, bool) {
 }
 
 // BudgetLimit computes the maximum number of nodes allowed to be quarantined for a pool of size total.
+// An explicit maxPercent of 0 permits 0% (honoring only minAllowed, enabling either a complete
+// quarantine freeze with minAllowed=0 or an exact fixed node cap). Negative maxPercent falls back to 5%.
 func BudgetLimit(total, maxPercent, minAllowed int) (allowed, pct int) {
 	pct = maxPercent
-	if pct <= 0 {
+	if pct < 0 {
 		pct = 5
 	}
 	if pct > 100 {
 		pct = 100
 	}
 	floor := max(minAllowed, 0)
+	if pct == 0 {
+		return floor, 0
+	}
 	// Ceiling division ensures a non-zero percentage always permits at least 1
 	// node in a non-empty pool even when MinAllowed is 0.
 	return max((total*pct+99)/100, floor), pct

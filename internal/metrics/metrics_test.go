@@ -178,11 +178,12 @@ func TestRecordQuarantineAction(t *testing.T) {
 }
 
 type stubNodeStats struct {
-	unhealthy   int
-	suspected   int
-	totalNodes  int
-	budgetLimit int
-	snapshots   []PoolSnapshot
+	unhealthy       int
+	suspected       int
+	totalNodes      int
+	budgetLimit     int
+	invalidPolicies int
+	snapshots       []PoolSnapshot
 }
 
 func (s stubNodeStats) QuarantinedNodeCounts() (int, int) {
@@ -195,6 +196,31 @@ func (s stubNodeStats) PoolCapacity() (int, int) {
 
 func (s stubNodeStats) PoolSnapshots() []PoolSnapshot {
 	return s.snapshots
+}
+
+func (s stubNodeStats) InvalidPolicyCount() int {
+	return s.invalidPolicies
+}
+
+type stubDrainStats struct {
+	active int
+}
+
+func (s stubDrainStats) ActiveDrainCount() int {
+	return s.active
+}
+
+type stubWebhookStats struct {
+	queueLen    int
+	circuitOpen bool
+}
+
+func (s stubWebhookStats) WebhookQueueLength() int {
+	return s.queueLen
+}
+
+func (s stubWebhookStats) WebhookCircuitOpen() bool {
+	return s.circuitOpen
 }
 
 type stubReportStats struct {
@@ -251,10 +277,11 @@ func TestRegisteredMetricNames(t *testing.T) {
 		WebhookDroppedTotal,
 		&Collector{
 			NodeStats: stubNodeStats{
-				unhealthy:   1,
-				suspected:   2,
-				totalNodes:  10,
-				budgetLimit: 2,
+				unhealthy:       1,
+				suspected:       2,
+				totalNodes:      10,
+				budgetLimit:     2,
+				invalidPolicies: 1,
 				snapshots: []PoolSnapshot{{
 					Pool:        "h100-pool",
 					TotalNodes:  10,
@@ -266,6 +293,8 @@ func TestRegisteredMetricNames(t *testing.T) {
 			ReportStats: &stubReportStats{
 				counts: map[nhv1alpha1.NodeReportPhase]int{nhv1alpha1.ReportPhasePending: 1},
 			},
+			DrainStats:   stubDrainStats{active: 1},
+			WebhookStats: stubWebhookStats{queueLen: 3, circuitOpen: true},
 		},
 	)
 

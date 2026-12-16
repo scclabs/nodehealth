@@ -524,3 +524,42 @@ func BenchmarkPoolTrackerMemory100k(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkPolicyStoreResolveCold100k(b *testing.B) {
+	const numPolicies = 100
+	store := makeBenchPolicies(b, numPolicies)
+	nodes := makeLightPoolNodes(numPolicies)
+	// Intentionally leave ownerShards cold to benchmark inverted equality selector index directly.
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	idx := 0
+	for b.Loop() {
+		pol, matched := store.ResolveForNode(nodes[idx%benchScaleNodes])
+		if !matched || pol.PolicyName == "" {
+			b.Fatalf("expected matched policy for cold node %d", idx%benchScaleNodes)
+		}
+		idx++
+	}
+}
+
+func BenchmarkReindexFromStore100k(b *testing.B) {
+	const numPolicies = 100
+	store := makeBenchPolicies(b, numPolicies)
+	rawNodes := makeLightPoolNodes(numPolicies)
+	indexer := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{})
+	for _, n := range rawNodes {
+		if err := indexer.Add(n); err != nil {
+			b.Fatal(err)
+		}
+	}
+	store.SetNodeStore(indexer)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if !store.ReindexFromStore() {
+			b.Fatal("expected ReindexFromStore to run")
+		}
+	}
+}

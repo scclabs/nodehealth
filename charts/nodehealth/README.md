@@ -156,7 +156,8 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.drain.skipNamespaces` | `"kube-system,nodehealth-system"` | 驱逐时跳过的命名空间列表 |
 | `controller.webhook.url` | `""` | 外部告警 Webhook URL（默认要求 `https://`） |
 | `controller.webhook.allowHTTP` | `false` | 是否放行明文 `http://` Webhook |
-| `controller.webhook.allowPrivateIPs` | `false` | 是否放行私网/回环 IP（链路本地与云元数据 IP 始终阻断） |
+| `controller.webhook.allowPrivateIPs` | `false` | 是否放行私网/回环/CGNAT IP（链路本地、广播、NAT64 与多云元数据 IP 始终阻断） |
+| `controller.webhook.allowProxy` | `false` | 是否允许 Webhook 出站请求读取 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量代理（默认关闭以防绕过拨号层 SSRF IP 校验） |
 | `controller.webhook.secretName` | `""` | HMAC-SHA256 签名密钥 Secret 名称（只读挂载，支持热轮换） |
 | `controller.webhook.secretKey` | `"secret"` | Secret 中保存签名密钥的键名 |
 | `controller.webhook.authHeaderSecretName` | `""` | 可选 `Authorization` 请求头 Secret 名称（只读挂载，支持热轮换） |

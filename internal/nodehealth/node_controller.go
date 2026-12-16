@@ -412,7 +412,7 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 			if !r.matchesPoolAndScope(newNode) {
 				return false
 			}
-			if !labelsEqual && !r.matchesPoolAndScope(oldNode) {
+			if !labelsEqual {
 				return true
 			}
 			if !condsEqual {

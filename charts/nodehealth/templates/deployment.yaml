@@ -26,6 +26,7 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ .Values.serviceAccount.name }}
+      terminationGracePeriodSeconds: 35
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
@@ -150,6 +151,7 @@ spec:
             - {{ printf "--webhook-url=%s" .Values.controller.webhook.url | quote }}
             - --webhook-allow-http={{ default false .Values.controller.webhook.allowHTTP }}
             - --webhook-allow-private-ips={{ default false .Values.controller.webhook.allowPrivateIPs }}
+            - --webhook-allow-proxy={{ default false .Values.controller.webhook.allowProxy }}
             - --webhook-timeout={{ default "5s" .Values.controller.webhook.timeout }}
             {{- if .Values.controller.webhook.events }}
             - --webhook-events={{ .Values.controller.webhook.events }}
@@ -207,7 +209,8 @@ spec:
               drop: ["ALL"]
       volumes:
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 64Mi
         {{- if and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.tls .Values.metrics.tls.secretName }}
         - name: metrics-certs
           secret:

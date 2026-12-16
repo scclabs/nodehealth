@@ -88,6 +88,9 @@ func applyPolicyGeneralSpecs(pol *nhv1alpha1.NodeHealthPolicy, resolved *Resolve
 		resolved.UnhealthyConditions = rules
 	}
 	if pol.Spec.ConditionHoldDuration != nil {
+		if pol.Spec.ConditionHoldDuration.Duration < 0 {
+			return fmt.Errorf("invalid conditionHoldDuration in policy %q: must be >= 0", pol.Name)
+		}
 		resolved.ConditionHoldDuration = pol.Spec.ConditionHoldDuration.Duration
 	}
 	if pol.Spec.AutoClearHealthy != nil {
@@ -103,20 +106,35 @@ func applyPolicyGeneralSpecs(pol *nhv1alpha1.NodeHealthPolicy, resolved *Resolve
 	}
 	if pol.Spec.Aggregation != nil {
 		if pol.Spec.Aggregation.MinDistinctTasks != nil {
+			if *pol.Spec.Aggregation.MinDistinctTasks < 1 {
+				return fmt.Errorf("invalid aggregation.minDistinctTasks in policy %q: must be >= 1", pol.Name)
+			}
 			resolved.MinDistinctTasks = int(*pol.Spec.Aggregation.MinDistinctTasks)
 		}
 		if pol.Spec.Aggregation.Window != nil {
+			if pol.Spec.Aggregation.Window.Duration <= 0 {
+				return fmt.Errorf("invalid aggregation.window in policy %q: must be > 0", pol.Name)
+			}
 			resolved.AggregationWindow = pol.Spec.Aggregation.Window.Duration
 		}
 	}
 	if pol.Spec.Cooldown != nil {
 		if pol.Spec.Cooldown.DiagnosticCooldown != nil {
+			if pol.Spec.Cooldown.DiagnosticCooldown.Duration < 0 {
+				return fmt.Errorf("invalid cooldown.diagnosticCooldown in policy %q: must be >= 0", pol.Name)
+			}
 			resolved.DiagnosticCooldown = pol.Spec.Cooldown.DiagnosticCooldown.Duration
 		}
 		if pol.Spec.Cooldown.FlappingWindow != nil {
+			if pol.Spec.Cooldown.FlappingWindow.Duration < 0 {
+				return fmt.Errorf("invalid cooldown.flappingWindow in policy %q: must be >= 0", pol.Name)
+			}
 			resolved.FlappingWindow = pol.Spec.Cooldown.FlappingWindow.Duration
 		}
 		if pol.Spec.Cooldown.MaxDiagnosticsPerWindow != nil {
+			if *pol.Spec.Cooldown.MaxDiagnosticsPerWindow < 0 {
+				return fmt.Errorf("invalid cooldown.maxDiagnosticsPerWindow in policy %q: must be >= 0", pol.Name)
+			}
 			resolved.MaxDiagnosticsPerWindow = int(*pol.Spec.Cooldown.MaxDiagnosticsPerWindow)
 		}
 	}
@@ -139,7 +157,16 @@ func applyPolicyDrainSpec(policyName string, drain *nhv1alpha1.DrainSpec, resolv
 		resolved.DrainTimeout = drain.Timeout.Duration
 	}
 	if len(drain.SkipNamespaces) > 0 {
-		resolved.DrainSkipNamespaces = slices.Clone(drain.SkipNamespaces)
+		skipNS := make([]string, 0, len(drain.SkipNamespaces))
+		for _, ns := range drain.SkipNamespaces {
+			trimmed := strings.TrimSpace(ns)
+			if errs := validation.IsDNS1123Label(trimmed); len(errs) > 0 {
+				return fmt.Errorf("invalid drain.skipNamespaces entry %q in policy %q: %s",
+					ns, policyName, strings.Join(errs, "; "))
+			}
+			skipNS = append(skipNS, trimmed)
+		}
+		resolved.DrainSkipNamespaces = skipNS
 	}
 	return nil
 }
@@ -271,6 +298,19 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		runAsUser = &uid
 	}
 
+	var pullSecrets []string
+	if len(prof.ImagePullSecrets) > 0 {
+		pullSecrets = make([]string, 0, len(prof.ImagePullSecrets))
+		for _, secretName := range prof.ImagePullSecrets {
+			trimmed := strings.TrimSpace(secretName)
+			if errs := validation.IsDNS1123Subdomain(trimmed); len(errs) > 0 {
+				return DiagnosticProfileConfig{}, fmt.Errorf("invalid imagePullSecret %q: %s",
+					secretName, strings.Join(errs, "; "))
+			}
+			pullSecrets = append(pullSecrets, trimmed)
+		}
+	}
+
 	return DiagnosticProfileConfig{
 		Name:                prof.Name,
 		MatchReasons:        slices.Clone(prof.MatchReasons),
@@ -290,7 +330,7 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		HostNetwork:         prof.HostNetwork,
 		RunAsNonRoot:        runAsNonRoot,
 		RunAsUser:           runAsUser,
-		ImagePullSecrets:    slices.Clone(prof.ImagePullSecrets),
+		ImagePullSecrets:    pullSecrets,
 		TimeoutSeconds:      timeout,
 		MetricRules:         metricRules,
 		MinMetricValue:      minVal,
@@ -299,6 +339,11 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 }
 
 func validateProfileSecurity(prof nhv1alpha1.DiagnosticProfile, sec PolicySecurityConfig) error {
+	if prof.Image != "" {
+		if err := ValidateDiagnosticImage(prof.Image); err != nil {
+			return err
+		}
+	}
 	if prof.HostNetwork && !sec.AllowHostNetwork {
 		return &SecurityPolicyError{
 			Message: fmt.Sprintf("diagnostic profile %q requests hostNetwork=true, which is disabled by controller security policy", prof.Name),
@@ -315,14 +360,7 @@ func validateProfileSecurity(prof nhv1alpha1.DiagnosticProfile, sec PolicySecuri
 		}
 	}
 	if len(sec.AllowedImagePrefixes) > 0 && prof.Image != "" {
-		allowed := false
-		for _, prefix := range sec.AllowedImagePrefixes {
-			if prefix != "" && strings.HasPrefix(prof.Image, prefix) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
+		if !MatchesAllowedImagePrefix(prof.Image, sec.AllowedImagePrefixes) {
 			return &SecurityPolicyError{
 				Message: fmt.Sprintf("diagnostic profile %q image %q does not match any allowed image prefix", prof.Name, prof.Image),
 			}
@@ -374,7 +412,11 @@ func checkQuantityCeiling(profileName, field, requested, ceiling string, allowZe
 	if reqStr == "" {
 		return nil
 	}
-	if reqStr == "0" {
+	reqQty, err := resource.ParseQuantity(reqStr)
+	if err != nil {
+		return err
+	}
+	if reqQty.Sign() == 0 {
 		if allowZero {
 			return nil
 		}
@@ -382,10 +424,6 @@ func checkQuantityCeiling(profileName, field, requested, ceiling string, allowZe
 			Message: fmt.Sprintf("diagnostic profile %q sets %s=%q, which would disable the controller resource ceiling (%s)",
 				profileName, field, requested, ceilStr),
 		}
-	}
-	reqQty, err := resource.ParseQuantity(reqStr)
-	if err != nil {
-		return err
 	}
 	if reqQty.Cmp(ceilQty) > 0 {
 		return &SecurityPolicyError{
@@ -469,16 +507,14 @@ func compileProfileEnv(raw map[string]string) (map[string]string, error) {
 	out := make(map[string]string, len(raw))
 	for k, v := range raw {
 		key := strings.TrimSpace(k)
-		if key == "" || len(key) > maxEnvKeyLen || strings.ContainsRune(key, '=') {
+		if key == "" || len(key) > maxEnvKeyLen || len(validation.IsEnvVarName(key)) > 0 {
 			return nil, fmt.Errorf("invalid env key %q", k)
-		}
-		for i := range len(key) {
-			if key[i] < 0x20 || key[i] >= 0x7f {
-				return nil, fmt.Errorf("invalid env key %q: contains control character", k)
-			}
 		}
 		if len(v) > maxEnvValueLen {
 			return nil, fmt.Errorf("env %q value exceeds max length %d", key, maxEnvValueLen)
+		}
+		if strings.IndexByte(v, 0) >= 0 {
+			return nil, fmt.Errorf("env %q value contains NUL byte", key)
 		}
 		out[key] = v
 	}

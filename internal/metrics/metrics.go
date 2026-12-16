@@ -217,6 +217,23 @@ type PoolBreakdownProvider interface {
 	PoolSnapshots() []PoolSnapshot
 }
 
+// PolicyHealthProvider is an optional interface that a NodeStatsProvider may
+// implement to expose the number of invalid NodeHealthPolicies in O(1).
+type PolicyHealthProvider interface {
+	InvalidPolicyCount() int
+}
+
+// DrainStatsProvider exposes the current number of actively draining nodes in O(1).
+type DrainStatsProvider interface {
+	ActiveDrainCount() int
+}
+
+// WebhookStatsProvider exposes live webhook queue depth and circuit breaker state in O(1).
+type WebhookStatsProvider interface {
+	WebhookQueueLength() int
+	WebhookCircuitOpen() bool
+}
+
 // ReportStatsProvider returns point-in-time NodeReport counts per phase in
 // lock-free O(1) without allocating a map.
 type ReportStatsProvider interface {
@@ -227,6 +244,7 @@ type ReportStatsProvider interface {
 // Prometheus metric names emitted by this package.
 func RegisteredMetricNames() []string {
 	names := []string{
+		"nodehealth_active_drains",
 		"nodehealth_budget_blocks_total",
 		"nodehealth_budget_limit",
 		"nodehealth_build_info",
@@ -235,6 +253,7 @@ func RegisteredMetricNames() []string {
 		"nodehealth_drain_evictions_total",
 		"nodehealth_drains_total",
 		"nodehealth_node_flapping_total",
+		"nodehealth_policies_invalid",
 		"nodehealth_pool_budget_limit",
 		"nodehealth_pool_nodes_total",
 		"nodehealth_pool_quarantined_nodes",
@@ -243,16 +262,35 @@ func RegisteredMetricNames() []string {
 		"nodehealth_quarantined_nodes",
 		"nodehealth_reports",
 		"nodehealth_reports_gc_total",
+		"nodehealth_webhook_circuit_open",
 		"nodehealth_webhook_dropped_total",
 		"nodehealth_webhook_events_total",
+		"nodehealth_webhook_queue_length",
 	}
 	slices.Sort(names)
 	return names
 }
 
+// CollectorOption configures optional runtime stat providers on Collector.
+type CollectorOption func(*Collector)
+
+// WithDrainStats attaches a DrainStatsProvider to the live Collector.
+func WithDrainStats(p DrainStatsProvider) CollectorOption {
+	return func(c *Collector) {
+		c.DrainStats = p
+	}
+}
+
+// WithWebhookStats attaches a WebhookStatsProvider to the live Collector.
+func WithWebhookStats(p WebhookStatsProvider) CollectorOption {
+	return func(c *Collector) {
+		c.WebhookStats = p
+	}
+}
+
 // Register registers counters, build metadata, and the live node/report collector
 // on the controller-runtime Prometheus registry.
-func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider) {
+func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider, opts ...CollectorOption) {
 	registerOnce.Do(func() {
 		BuildInfo.WithLabelValues(version.Version, version.Commit, version.GoVersion()).Set(1)
 		ctrlmetrics.Registry.MustRegister(
@@ -268,11 +306,18 @@ func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider) {
 			WebhookEventsTotal,
 			WebhookDroppedTotal,
 		)
-		if nodeStats != nil || reportStats != nil {
-			ctrlmetrics.Registry.MustRegister(&Collector{
-				NodeStats:   nodeStats,
-				ReportStats: reportStats,
-			})
+		collector := &Collector{
+			NodeStats:   nodeStats,
+			ReportStats: reportStats,
+		}
+		for _, opt := range opts {
+			if opt != nil {
+				opt(collector)
+			}
+		}
+		if collector.NodeStats != nil || collector.ReportStats != nil ||
+			collector.DrainStats != nil || collector.WebhookStats != nil {
+			ctrlmetrics.Registry.MustRegister(collector)
 		}
 	})
 }
@@ -321,14 +366,36 @@ var (
 		"Current maximum number of nodes allowed to be quarantined in each managed node pool.",
 		[]string{labelPool}, nil,
 	)
+	policiesInvalidDesc = prometheus.NewDesc(
+		"nodehealth_policies_invalid",
+		"Current number of NodeHealthPolicies failing compilation or security ceiling checks.",
+		nil, nil,
+	)
+	activeDrainsDesc = prometheus.NewDesc(
+		"nodehealth_active_drains",
+		"Current number of confirmed unhealthy nodes actively undergoing safe drain.",
+		nil, nil,
+	)
+	webhookQueueLengthDesc = prometheus.NewDesc(
+		"nodehealth_webhook_queue_length",
+		"Current number of webhook notification events buffered in the delivery queue.",
+		nil, nil,
+	)
+	webhookCircuitOpenDesc = prometheus.NewDesc(
+		"nodehealth_webhook_circuit_open",
+		"Whether the outbound webhook circuit breaker is currently open (1) or closed/probing (0).",
+		nil, nil,
+	)
 )
 
 const labelPool = "pool"
 
 // Collector emits point-in-time gauges from O(1) trackers.
 type Collector struct {
-	NodeStats   NodeStatsProvider
-	ReportStats ReportStatsProvider
+	NodeStats    NodeStatsProvider
+	ReportStats  ReportStatsProvider
+	DrainStats   DrainStatsProvider
+	WebhookStats WebhookStatsProvider
 }
 
 // Describe implements prometheus.Collector.
@@ -340,6 +407,10 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- poolQuarantinedNodesDesc
 	ch <- poolSizeDesc
 	ch <- poolBudgetLimitDesc
+	ch <- policiesInvalidDesc
+	ch <- activeDrainsDesc
+	ch <- webhookQueueLengthDesc
+	ch <- webhookCircuitOpenDesc
 }
 
 // Collect implements prometheus.Collector.
@@ -361,6 +432,9 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 				ch <- prometheus.MustNewConstMetric(poolQuarantinedNodesDesc, prometheus.GaugeValue, float64(ps.Suspected), ps.Pool, "suspected")
 			}
 		}
+		if health, ok := c.NodeStats.(PolicyHealthProvider); ok {
+			ch <- prometheus.MustNewConstMetric(policiesInvalidDesc, prometheus.GaugeValue, float64(health.InvalidPolicyCount()))
+		}
 	}
 
 	if c.ReportStats != nil {
@@ -368,4 +442,21 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(reportsDesc, prometheus.GaugeValue, float64(c.ReportStats.ReportPhaseCount(p)), string(p))
 		}
 	}
+
+	activeDrains := 0
+	if c.DrainStats != nil {
+		activeDrains = c.DrainStats.ActiveDrainCount()
+	}
+	ch <- prometheus.MustNewConstMetric(activeDrainsDesc, prometheus.GaugeValue, float64(activeDrains))
+
+	queueLen := 0
+	circuitOpen := 0.0
+	if c.WebhookStats != nil {
+		queueLen = c.WebhookStats.WebhookQueueLength()
+		if c.WebhookStats.WebhookCircuitOpen() {
+			circuitOpen = 1
+		}
+	}
+	ch <- prometheus.MustNewConstMetric(webhookQueueLengthDesc, prometheus.GaugeValue, float64(queueLen))
+	ch <- prometheus.MustNewConstMetric(webhookCircuitOpenDesc, prometheus.GaugeValue, circuitOpen)
 }

@@ -70,6 +70,7 @@ type DiagnosticMetric struct {
 // +kubebuilder:validation:XValidation:rule="self.action != 'Verify' || !self.skipDiagnostic",message="skipDiagnostic cannot be true when action is Verify"
 // +kubebuilder:validation:XValidation:rule="self.action != 'Verify' || (!has(self.taskRef) || size(self.taskRef) == 0)",message="taskRef cannot be set when action is Verify"
 // +kubebuilder:validation:XValidation:rule="self.action != 'Verify' || self.severity != 'Confirmed'",message="severity cannot be Confirmed when action is Verify"
+// +kubebuilder:validation:XValidation:rule="self.severity == 'Confirmed' || !self.skipDiagnostic",message="skipDiagnostic can only be true when severity is Confirmed"
 type NodeReportSpec struct {
 	// NodeName is the Kubernetes Node being reported.
 	// +kubebuilder:validation:MinLength=1

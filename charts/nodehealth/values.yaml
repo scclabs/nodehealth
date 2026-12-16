@@ -127,6 +127,7 @@ controller:
     url: ""
     allowHTTP: false
     allowPrivateIPs: false
+    allowProxy: false
     secretName: ""
     secretKey: "secret"
     authHeaderSecretName: ""

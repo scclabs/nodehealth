@@ -2,8 +2,7 @@
 #
 # Instead of embedding a cron scheduler inside the NodeHealth controller, use a
 # lightweight Kubernetes CronJob to periodically trigger `action: Verify`
-# NodeReports for quarantined nodes or submit `Suspected` health checks on
-# selected idle GPU nodes.
+# NodeReports for quarantined nodes labeled ready for recheck.
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -50,21 +49,41 @@ spec:
         spec:
           serviceAccountName: nodehealth-scheduled-verify
           restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
           containers:
             - name: trigger-verify
-              image: bitnami/kubectl:latest
+              image: registry.k8s.io/kubectl:v1.32.5
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
               command:
                 - /bin/sh
                 - -ec
                 - |
                   TS=$(date +%s)
-                  # Select quarantined GPU nodes labeled ready-for-recheck=true and file Verify NodeReports.
+                  # Select quarantined GPU nodes labeled nodehealth.scclabs.dev/recheck=true and file Verify NodeReports.
                   for NODE in $(kubectl get nodes -l nodehealth.scclabs.dev/recheck=true -o jsonpath='{.items[*].metadata.name}'); do
-                    cat <<EOF | kubectl apply -f -
+                    ACTIVE=$(kubectl get nodereports -o jsonpath="{range .items[?(@.spec.nodeName=='${NODE}')]}{@.spec.action}:{@.status.phase} {end}")
+                    case " ${ACTIVE} " in
+                      *" Verify: "*|*" Verify:Pending "*|*" Verify:Diagnosing "*)
+                        continue
+                        ;;
+                    esac
+                    SHORT_NODE=$(printf '%s' "${NODE}" | tr '[:upper:]._' '[:lower:]--' | cut -c1-36 | sed 's/-*$//')
+                    HASH=$(printf '%s' "${NODE}" | cksum | awk '{print $1}')
+                    NAME="verify-${SHORT_NODE}-${HASH}-${TS}"
+                    NAME=$(printf '%s' "${NAME}" | cut -c1-63 | sed 's/-*$//')
+                    cat <<EOF | kubectl create -f -
                   apiVersion: nodehealth.scclabs.dev/v1alpha1
                   kind: NodeReport
                   metadata:
-                    name: scheduled-verify-${NODE}-${TS}
+                    name: ${NAME}
                   spec:
                     nodeName: ${NODE}
                     action: Verify

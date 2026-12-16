@@ -26,6 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -38,24 +39,29 @@ var (
 	_ metrics.NodeStatsProvider       = (*PolicyStore)(nil)
 	_ metrics.PoolCapacityProvider    = (*PolicyStore)(nil)
 	_ metrics.PoolBreakdownProvider   = (*PolicyStore)(nil)
+	_ metrics.PolicyHealthProvider    = (*PolicyStore)(nil)
 )
 
 // PolicyStore maintains compiled NodeHealthPolicies sorted by priority and
 // manages isolated per-policy PoolTrackers alongside the default CLI fallback.
 type PolicyStore struct {
 	mu                   sync.Mutex
+	reindexMu            sync.RWMutex
 	defaults             ResolvedPolicy
 	defaultTracker       *PoolTracker
 	security             PolicySecurityConfig
 	shardID              atomic.Int64
 	shardCount           atomic.Int64
 	byName               map[string]*compiledPolicy
+	invalidPolicies      map[string]struct{}
+	invalidPolicyCount   atomic.Int64
+	nodeStore            atomic.Pointer[toolscache.Store]
 	snap                 atomic.Pointer[policySnapshot]
 	snapSeq              atomic.Uint64
 	statsVersion         atomic.Uint64
 	policyVersion        atomic.Uint64
 	indexedPolicyVersion atomic.Uint64
-	nodeOwners           sync.Map // nodeName (string) -> ownerCacheEntry
+	ownerShards          [ownerCacheShards]ownerShard
 }
 
 // NewStaticPolicyStore constructs a PolicyStore with static CLI/test defaults
@@ -85,11 +91,87 @@ func NewPolicyStore(defaults ResolvedPolicy, defaultTracker *PoolTracker) *Polic
 			EnableDrain:         defaults.DrainEnabled,
 			RequireRunAsNonRoot: defaults.DefaultProfile.RunAsNonRoot,
 		},
-		byName: make(map[string]*compiledPolicy),
+		byName:          make(map[string]*compiledPolicy),
+		invalidPolicies: make(map[string]struct{}),
+	}
+	for i := range s.ownerShards {
+		s.ownerShards[i].m = make(map[string]ownerCacheEntry)
 	}
 	s.shardCount.Store(1)
 	s.publishSnapshotLocked()
 	return s
+}
+
+// SetNodeStore attaches the read-only Node informer store so policy reindexing
+// iterates cached *corev1.Node pointers with zero DeepCopy allocations.
+func (s *PolicyStore) SetNodeStore(store toolscache.Store) {
+	if store == nil {
+		s.nodeStore.Store(nil)
+		return
+	}
+	s.nodeStore.Store(&store)
+}
+
+// InvalidPolicyCount implements metrics.PolicyHealthProvider in lock-free O(1).
+func (s *PolicyStore) InvalidPolicyCount() int {
+	return int(s.invalidPolicyCount.Load())
+}
+
+func (s *PolicyStore) ownerShardFor(name string) *ownerShard {
+	return &s.ownerShards[fnv32a(name)&(ownerCacheShards-1)]
+}
+
+func (s *PolicyStore) getOwner(name string) (ownerCacheEntry, bool) {
+	sh := s.ownerShardFor(name)
+	sh.mu.RLock()
+	entry, ok := sh.m[name]
+	sh.mu.RUnlock()
+	return entry, ok
+}
+
+func (s *PolicyStore) setOwner(name string, entry ownerCacheEntry) {
+	sh := s.ownerShardFor(name)
+	sh.mu.Lock()
+	sh.m[name] = entry
+	sh.mu.Unlock()
+}
+
+func (s *PolicyStore) loadAndDeleteOwner(name string) (ownerCacheEntry, bool) {
+	sh := s.ownerShardFor(name)
+	sh.mu.Lock()
+	entry, ok := sh.m[name]
+	if ok {
+		delete(sh.m, name)
+	}
+	sh.mu.Unlock()
+	return entry, ok
+}
+
+func (s *PolicyStore) clearOwners() {
+	for i := range s.ownerShards {
+		sh := &s.ownerShards[i]
+		sh.mu.Lock()
+		clear(sh.m)
+		sh.mu.Unlock()
+	}
+}
+
+func (s *PolicyStore) replaceAllOwners(next [ownerCacheShards]map[string]ownerCacheEntry) {
+	for i := range s.ownerShards {
+		m := next[i]
+		if m == nil {
+			m = make(map[string]ownerCacheEntry)
+		}
+		sh := &s.ownerShards[i]
+		sh.mu.Lock()
+		sh.m = m
+		sh.mu.Unlock()
+	}
+}
+
+func (s *PolicyStore) hasCachedOwner(name string) bool {
+	_, ok := s.getOwner(name)
+	return ok
 }
 
 // SetShard configures deterministic hash sharding for node tracking.
@@ -298,9 +380,15 @@ func (s *PolicyStore) UpsertPolicyChanged(pol *nhv1alpha1.NodeHealthPolicy) (boo
 
 	compiled, needsReindex, err := s.compilePolicyLocked(pol, existing)
 	if err != nil {
+		s.invalidPolicies[pol.Name] = struct{}{}
+		s.invalidPolicyCount.Store(int64(len(s.invalidPolicies)))
 		return false, err
 	}
 
+	if _, wasInvalid := s.invalidPolicies[pol.Name]; wasInvalid {
+		delete(s.invalidPolicies, pol.Name)
+		s.invalidPolicyCount.Store(int64(len(s.invalidPolicies)))
+	}
 	s.byName[pol.Name] = compiled
 	s.publishSnapshotLocked()
 	if needsReindex {
@@ -316,22 +404,62 @@ func (s *PolicyStore) DeletePolicy(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if _, wasInvalid := s.invalidPolicies[name]; wasInvalid {
+		delete(s.invalidPolicies, name)
+		s.invalidPolicyCount.Store(int64(len(s.invalidPolicies)))
+	}
 	if _, exists := s.byName[name]; !exists {
 		return
 	}
 	delete(s.byName, name)
 	if len(s.byName) == 0 {
-		s.nodeOwners.Clear()
+		s.clearOwners()
 	}
 	s.policyVersion.Add(1)
 	s.publishSnapshotLocked()
 	s.statsVersion.Add(1)
 }
 
+// ReindexFromStore re-evaluates pool membership directly from the attached
+// Node informer store with zero Node.DeepCopy allocations, serialized against
+// concurrent Node informer events via reindexMu. Returns false when no store
+// is attached (allowing callers to fall back to List + ReindexNodes).
+func (s *PolicyStore) ReindexFromStore() bool {
+	storePtr := s.nodeStore.Load()
+	if storePtr == nil || *storePtr == nil {
+		return false
+	}
+	store := *storePtr
+	s.reindexMu.Lock()
+	defer s.reindexMu.Unlock()
+
+	objs := store.List()
+	s.reindexLocked(len(objs), func(yield func(*corev1.Node)) {
+		for _, obj := range objs {
+			if node, ok := obj.(*corev1.Node); ok && node != nil {
+				yield(node)
+			}
+		}
+	})
+	return true
+}
+
 // ReindexNodes re-evaluates pool membership for the provided nodes against the
 // current policy snapshot, performing exactly one mutex swap per policy tracker
-// (O(P) locks total instead of O(N*P)) while preserving active reservations.
+// (O(P) locks total instead of O(N*P)) while preserving active reservations and
+// serializing against concurrent UpdateNode/DeleteNode calls.
 func (s *PolicyStore) ReindexNodes(nodes []corev1.Node) {
+	s.reindexMu.Lock()
+	defer s.reindexMu.Unlock()
+
+	s.reindexLocked(len(nodes), func(yield func(*corev1.Node)) {
+		for i := range nodes {
+			yield(&nodes[i])
+		}
+	})
+}
+
+func (s *PolicyStore) reindexLocked(hint int, iter func(yield func(*corev1.Node))) {
 	ver := s.policyVersion.Load()
 	snap := s.loadSnap()
 	unhealthyKey := s.defaults.Budget.unhealthyKey()
@@ -340,70 +468,54 @@ func (s *PolicyStore) ReindexNodes(nodes []corev1.Node) {
 
 	policyMaps := make([]map[string]uint8, len(snap.policies))
 	defaultMap := make(map[string]uint8)
-	seen := make(map[string]struct{}, len(nodes))
+	var nextOwners [ownerCacheShards]map[string]ownerCacheEntry
+	perShardCap := max(hint/ownerCacheShards, 8)
+	for i := range nextOwners {
+		nextOwners[i] = make(map[string]ownerCacheEntry, perShardCap)
+	}
 
-	for i := range nodes {
-		node := &nodes[i]
+	hasPolicies := len(snap.policies) > 0
+	iter(func(node *corev1.Node) {
 		if !s.OwnsNode(node.Name) {
-			continue
+			return
 		}
-		seen[node.Name] = struct{}{}
 		bits := computeNodeBits(node, unhealthyKey, suspectedKey)
 		lblHash := hashWatchedLabels(node.Labels, snap.watchedLabelKeys)
+		shardIdx := fnv32a(node.Name) & (ownerCacheShards - 1)
 
-		ownerIdx := -1
-		if len(snap.policies) > 0 {
-			lbls := labels.Set(node.Labels)
-			for pIdx, cp := range snap.policies {
-				if cp.selector.Matches(lbls) {
-					ownerIdx = pIdx
-					break
+		if hasPolicies {
+			if owner, ownerIdx := matchPolicySnapshotWithIndex(snap, node.Labels); owner != nil {
+				if policyMaps[ownerIdx] == nil {
+					policyMaps[ownerIdx] = make(map[string]uint8)
 				}
+				policyMaps[ownerIdx][node.Name] = bits
+				nextOwners[shardIdx][node.Name] = ownerCacheEntry{
+					policyName:  owner.name,
+					snapVersion: snap.version,
+					labelHash:   lblHash,
+				}
+				return
 			}
-		}
-
-		if ownerIdx >= 0 {
-			if policyMaps[ownerIdx] == nil {
-				policyMaps[ownerIdx] = make(map[string]uint8)
-			}
-			policyMaps[ownerIdx][node.Name] = bits
-			s.nodeOwners.Store(node.Name, ownerCacheEntry{
-				policyName:  snap.policies[ownerIdx].name,
-				snapVersion: snap.version,
-				labelHash:   lblHash,
-			})
-			continue
 		}
 
 		matchesDefault := defaultSel == nil || defaultSel.Matches(labels.Set(node.Labels))
 		if matchesDefault {
 			defaultMap[node.Name] = bits
 		}
-		s.nodeOwners.Store(node.Name, ownerCacheEntry{
+		nextOwners[shardIdx][node.Name] = ownerCacheEntry{
 			matchesDefault: matchesDefault,
 			snapVersion:    snap.version,
 			labelHash:      lblHash,
-		})
-	}
+		}
+	})
 
 	s.defaultTracker.ReplaceNodes(defaultMap)
 	for pIdx, cp := range snap.policies {
 		cp.tracker.ReplaceNodes(policyMaps[pIdx])
 	}
-	s.pruneStaleNodeOwners(seen)
+	s.replaceAllOwners(nextOwners)
 	s.markIndexedVersion(ver)
 	s.statsVersion.Add(1)
-}
-
-func (s *PolicyStore) pruneStaleNodeOwners(seen map[string]struct{}) {
-	s.nodeOwners.Range(func(k, _ any) bool {
-		if name, ok := k.(string); ok {
-			if _, exists := seen[name]; !exists {
-				s.nodeOwners.Delete(name)
-			}
-		}
-		return true
-	})
 }
 
 func (s *PolicyStore) markIndexedVersion(ver uint64) {
@@ -419,35 +531,39 @@ func (s *PolicyStore) markIndexedVersion(ver uint64) {
 }
 
 func (s *PolicyStore) updateNodeTaintsOnly(node *corev1.Node) {
+	s.reindexMu.RLock()
 	snap := s.loadSnap()
 	if len(snap.policies) == 0 {
-		if s.defaultTracker.updateNodeChanged(node) {
+		changed := s.defaultTracker.updateNodeChanged(node)
+		s.reindexMu.RUnlock()
+		if changed {
 			s.statsVersion.Add(1)
 		}
 		return
 	}
-	ownerVal, ok := s.nodeOwners.Load(node.Name)
-	if !ok {
-		s.UpdateNode(node)
-		return
-	}
-	entry := ownerVal.(ownerCacheEntry)
-	if entry.snapVersion != snap.version {
+	entry, ok := s.getOwner(node.Name)
+	if !ok || entry.snapVersion != snap.version {
+		s.reindexMu.RUnlock()
 		s.UpdateNode(node)
 		return
 	}
 	if entry.policyName == "" {
-		if s.defaultTracker.updateNodeChanged(node) {
+		changed := s.defaultTracker.updateNodeChanged(node)
+		s.reindexMu.RUnlock()
+		if changed {
 			s.statsVersion.Add(1)
 		}
 		return
 	}
 	cp, exists := snap.byName[entry.policyName]
 	if !exists {
+		s.reindexMu.RUnlock()
 		s.UpdateNode(node)
 		return
 	}
-	if cp.tracker.updateNodeChanged(node) {
+	changed := cp.tracker.updateNodeChanged(node)
+	s.reindexMu.RUnlock()
+	if changed {
 		s.statsVersion.Add(1)
 	}
 }
@@ -458,6 +574,9 @@ func (s *PolicyStore) UpdateNode(node *corev1.Node) {
 	if node == nil || !s.OwnsNode(node.Name) {
 		return
 	}
+	s.reindexMu.RLock()
+	defer s.reindexMu.RUnlock()
+
 	snap := s.loadSnap()
 	lblHash := hashWatchedLabels(node.Labels, snap.watchedLabelKeys)
 	if len(snap.policies) == 0 {
@@ -465,14 +584,14 @@ func (s *PolicyStore) UpdateNode(node *corev1.Node) {
 			s.statsVersion.Add(1)
 		}
 		matchesDefault := s.defaults.Budget.PoolSelector == nil || s.defaults.Budget.PoolSelector.Matches(labels.Set(node.Labels))
-		s.nodeOwners.Store(node.Name, ownerCacheEntry{
+		s.setOwner(node.Name, ownerCacheEntry{
 			matchesDefault: matchesDefault,
 			snapVersion:    snap.version,
 			labelHash:      lblHash,
 		})
 		return
 	}
-	owner := matchPolicy(snap.policies, node)
+	owner, _ := matchPolicySnapshotWithIndex(snap, node.Labels)
 	newOwnerName := ""
 	matchesDefault := false
 	changed := false
@@ -487,8 +606,7 @@ func (s *PolicyStore) UpdateNode(node *corev1.Node) {
 			changed = true
 		}
 	}
-	if prevVal, hasPrev := s.nodeOwners.Load(node.Name); hasPrev {
-		prevEntry := prevVal.(ownerCacheEntry)
+	if prevEntry, hasPrev := s.getOwner(node.Name); hasPrev {
 		if prevEntry.policyName != newOwnerName && prevEntry.policyName != "" {
 			if prevCP, ok := snap.byName[prevEntry.policyName]; ok {
 				if prevCP.tracker.deleteNodeChanged(node.Name) {
@@ -512,7 +630,7 @@ func (s *PolicyStore) UpdateNode(node *corev1.Node) {
 			}
 		}
 	}
-	s.nodeOwners.Store(node.Name, ownerCacheEntry{
+	s.setOwner(node.Name, ownerCacheEntry{
 		policyName:     newOwnerName,
 		matchesDefault: matchesDefault,
 		snapVersion:    snap.version,
@@ -525,11 +643,13 @@ func (s *PolicyStore) UpdateNode(node *corev1.Node) {
 
 // DeleteNode removes a deleted node from defaultTracker and all policy PoolTrackers.
 func (s *PolicyStore) DeleteNode(name string) {
+	s.reindexMu.RLock()
+	defer s.reindexMu.RUnlock()
+
 	changed := s.defaultTracker.deleteNodeChanged(name)
 
 	snap := s.loadSnap()
-	if prevVal, ok := s.nodeOwners.LoadAndDelete(name); ok {
-		prevEntry := prevVal.(ownerCacheEntry)
+	if prevEntry, ok := s.loadAndDeleteOwner(name); ok {
 		if prevEntry.policyName != "" {
 			if cp, exists := snap.byName[prevEntry.policyName]; exists {
 				if cp.tracker.deleteNodeChanged(name) {
@@ -550,8 +670,8 @@ func (s *PolicyStore) DeleteNode(name string) {
 }
 
 // ResolveForNode returns the effective ResolvedPolicy for node and whether node
-// belongs to a managed pool in lock-free O(1) via the versioned, label-hash-verified
-// owner cache (falling back to O(P) matching only on cold cache or label/policy change).
+// belongs to a managed pool in O(1) via the versioned, label-hash-verified
+// sharded owner cache (falling back to O(1) equality-indexed policy matching on cold cache).
 func (s *PolicyStore) ResolveForNode(node *corev1.Node) (ResolvedPolicy, bool) {
 	if node == nil {
 		return ResolvedPolicy{}, false
@@ -565,8 +685,7 @@ func (s *PolicyStore) ResolveForNode(node *corev1.Node) (ResolvedPolicy, bool) {
 
 	if !snap.watchAllLabels && node.Name != "" {
 		lblHash := hashWatchedLabels(node.Labels, snap.watchedLabelKeys)
-		if cached, ok := s.nodeOwners.Load(node.Name); ok {
-			entry := cached.(ownerCacheEntry)
+		if entry, ok := s.getOwner(node.Name); ok {
 			if entry.snapVersion == snap.version && entry.labelHash == lblHash {
 				if entry.policyName != "" {
 					if cp, exists := snap.byName[entry.policyName]; exists {
@@ -579,7 +698,7 @@ func (s *PolicyStore) ResolveForNode(node *corev1.Node) (ResolvedPolicy, bool) {
 		}
 	}
 
-	if owner := matchPolicy(snap.policies, node); owner != nil {
+	if owner, _ := matchPolicySnapshotWithIndex(snap, node.Labels); owner != nil {
 		return owner.resolved, true
 	}
 	matchesDefault := s.defaults.Budget.PoolSelector == nil || s.defaults.Budget.PoolSelector.Matches(labels.Set(node.Labels))
@@ -685,14 +804,120 @@ func (s *PolicyStore) PoolSnapshots() []metrics.PoolSnapshot {
 	return out
 }
 
-func matchPolicy(policies []*compiledPolicy, node *corev1.Node) *compiledPolicy {
-	lbls := labels.Set(node.Labels)
-	for _, cp := range policies {
-		if cp.selector.Matches(lbls) {
-			return cp
+func matchPolicySnapshotWithIndex(snap *policySnapshot, nodeLabels map[string]string) (*compiledPolicy, int) {
+	var best *compiledPolicy
+	bestIdx := len(snap.policies)
+
+	for i := range snap.eqBuckets {
+		b := &snap.eqBuckets[i]
+		val, ok := nodeLabels[b.key]
+		if !ok {
+			continue
+		}
+		for _, cand := range b.byVal[val] {
+			if cand.index >= bestIdx {
+				break
+			}
+			if cand.singleEq || cand.cp.selector.Matches(labels.Set(nodeLabels)) {
+				best = cand.cp
+				bestIdx = cand.index
+				break
+			}
 		}
 	}
-	return nil
+
+	for _, cand := range snap.fallbackPolicies {
+		if cand.index >= bestIdx {
+			break
+		}
+		if cand.cp.selector.Matches(labels.Set(nodeLabels)) {
+			best = cand.cp
+			bestIdx = cand.index
+			break
+		}
+	}
+
+	return best, bestIdx
+}
+
+func buildPolicySelectorIndex(list []*compiledPolicy) ([]eqIndexBucket, []indexedPolicy) {
+	if len(list) == 0 {
+		return nil, nil
+	}
+	keyFreq := make(map[string]int, len(list))
+	type eqChoice struct {
+		key      string
+		val      string
+		singleEq bool
+	}
+	choices := make([][]eqChoice, len(list))
+	for i, cp := range list {
+		reqs, selectable := cp.selector.Requirements()
+		if !selectable || len(reqs) == 0 {
+			continue
+		}
+		for _, req := range reqs {
+			op := req.Operator()
+			if op != selection.Equals && op != selection.DoubleEquals {
+				continue
+			}
+			vals := req.Values().UnsortedList()
+			if len(vals) != 1 {
+				continue
+			}
+			k := req.Key()
+			keyFreq[k]++
+			choices[i] = append(choices[i], eqChoice{
+				key:      k,
+				val:      vals[0],
+				singleEq: len(reqs) == 1,
+			})
+		}
+	}
+
+	bucketMap := make(map[string]map[string][]indexedPolicy)
+	var fallback []indexedPolicy
+	for i, cp := range list {
+		cands := choices[i]
+		if len(cands) == 0 {
+			fallback = append(fallback, indexedPolicy{cp: cp, index: i})
+			continue
+		}
+		chosen := cands[0]
+		for _, c := range cands[1:] {
+			if keyFreq[c.key] > keyFreq[chosen.key] || (keyFreq[c.key] == keyFreq[chosen.key] && c.key < chosen.key) {
+				chosen = c
+			}
+		}
+		byVal := bucketMap[chosen.key]
+		if byVal == nil {
+			byVal = make(map[string][]indexedPolicy)
+			bucketMap[chosen.key] = byVal
+		}
+		byVal[chosen.val] = append(byVal[chosen.val], indexedPolicy{
+			cp:       cp,
+			index:    i,
+			singleEq: chosen.singleEq,
+		})
+	}
+
+	if len(bucketMap) == 0 {
+		return nil, fallback
+	}
+	buckets := make([]eqIndexBucket, 0, len(bucketMap))
+	for k, byVal := range bucketMap {
+		buckets = append(buckets, eqIndexBucket{key: k, byVal: byVal})
+	}
+	slices.SortFunc(buckets, func(a, b eqIndexBucket) int {
+		if fa, fb := keyFreq[a.key], keyFreq[b.key]; fa != fb {
+			if fa > fb {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	return buckets, fallback
 }
 
 func collectSelectorKeys(sel labels.Selector, dst map[string]struct{}) bool {
@@ -756,10 +981,14 @@ func (s *PolicyStore) publishSnapshotLocked() {
 	}
 	slices.Sort(watchedConds)
 
+	eqBuckets, fallbackPolicies := buildPolicySelectorIndex(list)
+
 	s.snap.Store(&policySnapshot{
 		version:           s.snapSeq.Add(1),
 		policies:          list,
 		byName:            byNameCopy,
+		eqBuckets:         eqBuckets,
+		fallbackPolicies:  fallbackPolicies,
 		watchedLabelKeys:  watchedKeys,
 		watchAllLabels:    watchAll,
 		watchedConditions: watchedConds,

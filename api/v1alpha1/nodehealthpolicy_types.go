@@ -251,6 +251,7 @@ type DiagnosticProfile struct {
 }
 
 // DiagnosticsSpec configures the diagnostic benchmark profiles for a node pool.
+// +kubebuilder:validation:XValidation:rule="!has(self.defaultProfile) || size(self.defaultProfile) == 0 || (has(self.profiles) && self.profiles.exists(p, p.name == self.defaultProfile))",message="defaultProfile must reference an existing profile name"
 type DiagnosticsSpec struct {
 	// DefaultProfile is the name of the fallback profile used when no profile's
 	// MatchReasons matches the NodeReport reason.

@@ -52,6 +52,12 @@ const (
 	// NodeNameIndexField indexes NodeReport objects by spec.nodeName.
 	NodeNameIndexField = "spec.nodeName"
 
+	// JobNodeLabelIndexField indexes diagnostic batch/v1 Jobs by NodeLabel in O(1).
+	JobNodeLabelIndexField = "metadata.labels." + NodeLabel
+
+	// PodJobNameIndexField indexes diagnostic Pods by their job-name label in O(1).
+	PodJobNameIndexField = "metadata.labels.job-name"
+
 	// HostnameLabel pins diagnostic Jobs to the target Node via NodeAffinity.
 	HostnameLabel = "kubernetes.io/hostname"
 
@@ -88,6 +94,30 @@ func ExtractNodeReportNodeName(rawObj client.Object) []string {
 		return nil
 	}
 	return []string{rep.Spec.NodeName}
+}
+
+// ExtractJobNodeLabel extracts NodeLabel from a controller-managed diagnostic Job for O(1) indexing.
+func ExtractJobNodeLabel(rawObj client.Object) []string {
+	job, ok := rawObj.(*batchv1.Job)
+	if !ok || job.Labels[ManagedByLabel] != ManagedByValue {
+		return nil
+	}
+	if val := job.Labels[NodeLabel]; val != "" {
+		return []string{val}
+	}
+	return nil
+}
+
+// ExtractPodJobName extracts the job-name label from a controller-managed diagnostic Pod for O(1) indexing.
+func ExtractPodJobName(rawObj client.Object) []string {
+	pod, ok := rawObj.(*corev1.Pod)
+	if !ok || pod.Labels[ManagedByLabel] != ManagedByValue {
+		return nil
+	}
+	if val := pod.Labels["job-name"]; val != "" {
+		return []string{val}
+	}
+	return nil
 }
 
 // NodeReportReconciler (Layer 2 + Layer 3 / L2/L3) aggregates suspected node
@@ -132,6 +162,14 @@ type NodeReportReconciler struct {
 	// UseNodeIndex enables O(1) indexed NodeReport lookups by spec.nodeName.
 	// Enabled automatically by SetupWithManager.
 	UseNodeIndex bool
+
+	// UseJobIndex enables O(1) indexed diagnostic Job lookups by NodeLabel.
+	// Enabled automatically by SetupWithManager.
+	UseJobIndex bool
+
+	// UsePodIndex enables O(1) indexed diagnostic Pod lookups by job-name.
+	// Enabled automatically by SetupWithManager.
+	UsePodIndex bool
 
 	// Now is overridable for tests.
 	Now func() time.Time
@@ -620,6 +658,26 @@ func (r *NodeReportReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return err
 	}
 	r.UseNodeIndex = true
+
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&batchv1.Job{},
+		JobNodeLabelIndexField,
+		ExtractJobNodeLabel,
+	); err != nil {
+		return err
+	}
+	r.UseJobIndex = true
+
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&corev1.Pod{},
+		PodJobNameIndexField,
+		ExtractPodJobName,
+	); err != nil {
+		return err
+	}
+	r.UsePodIndex = true
 
 	maxConc := r.MaxConcurrentReconciles
 	if maxConc <= 0 {

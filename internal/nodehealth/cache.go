@@ -21,6 +21,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 )
 
 const (
@@ -98,6 +100,60 @@ func TransformNodeForCache(obj any) (any, error) {
 	node.Status.Features = nil
 	node.Status.DeclaredFeatures = nil
 	return node, nil
+}
+
+// NewShardAwareNodeTransform returns an Informer cache transform that preserves
+// reconciliation fields for nodes owned by shard and strips foreign-shard nodes
+// down to a minimal ObjectMeta shell (Name + ResourceVersion + UID) so multi-shard
+// deployments scale memory linearly down with shard count.
+func NewShardAwareNodeTransform(shard ShardConfig) func(any) (any, error) {
+	if !shard.Enabled() {
+		return TransformNodeForCache
+	}
+	return func(obj any) (any, error) {
+		node, ok := obj.(*corev1.Node)
+		if !ok {
+			return TransformStripHeavyMetadata(obj)
+		}
+		if shard.OwnsNode(node.Name) {
+			return TransformNodeForCache(node)
+		}
+		node.Labels = nil
+		node.Annotations = nil
+		node.ManagedFields = nil
+		node.Finalizers = nil
+		node.OwnerReferences = nil
+		node.Spec = corev1.NodeSpec{}
+		node.Status = corev1.NodeStatus{}
+		return node, nil
+	}
+}
+
+// NewShardAwareReportTransform returns an Informer cache transform that strips
+// heavy metadata on owned NodeReports and minimizes foreign-shard NodeReports
+// down to Name, ResourceVersion, UID, and Spec.NodeName.
+func NewShardAwareReportTransform(shard ShardConfig) func(any) (any, error) {
+	if !shard.Enabled() {
+		return TransformStripHeavyMetadata
+	}
+	return func(obj any) (any, error) {
+		rep, ok := obj.(*nhv1alpha1.NodeReport)
+		if !ok {
+			return TransformStripHeavyMetadata(obj)
+		}
+		if shard.OwnsNode(rep.Spec.NodeName) {
+			return TransformStripHeavyMetadata(rep)
+		}
+		nodeName := rep.Spec.NodeName
+		rep.Labels = nil
+		rep.Annotations = nil
+		rep.ManagedFields = nil
+		rep.Finalizers = nil
+		rep.OwnerReferences = nil
+		rep.Spec = nhv1alpha1.NodeReportSpec{NodeName: nodeName}
+		rep.Status = nhv1alpha1.NodeReportStatus{}
+		return rep, nil
+	}
 }
 
 // TransformPodForCache strips heavy Pod fields (container specs, env, volumes,

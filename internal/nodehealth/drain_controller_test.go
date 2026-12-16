@@ -36,7 +36,27 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+	"github.com/scclabs/nodehealth/internal/notify"
 )
+
+type sliceDrainNotifier struct {
+	mu     sync.Mutex
+	events []notify.EventPayload
+}
+
+func (n *sliceDrainNotifier) Notify(p notify.EventPayload) {
+	n.mu.Lock()
+	n.events = append(n.events, p)
+	n.mu.Unlock()
+}
+
+func (n *sliceDrainNotifier) all() []notify.EventPayload {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]notify.EventPayload, len(n.events))
+	copy(out, n.events)
+	return out
+}
 
 func podNodeNameIndex(obj client.Object) []string {
 	p, ok := obj.(*corev1.Pod)
@@ -258,14 +278,11 @@ func TestDrainSkipsProtectedPodsAndTransitionsToDrained(t *testing.T) {
 		WithInterceptorFuncs(rec.funcs()).
 		Build()
 
-	var callbackNode, callbackResult string
+	notifier := &sliceDrainNotifier{}
 	r := &NodeDrainReconciler{
 		Client:   c,
 		Policies: newDrainPolicyStore(nil),
-		OnDrained: func(n, result, _ string) {
-			callbackNode = n
-			callbackResult = result
-		},
+		Notifier: notifier,
 	}
 
 	res, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1})
@@ -286,8 +303,9 @@ func TestDrainSkipsProtectedPodsAndTransitionsToDrained(t *testing.T) {
 	if got.Annotations[DrainStateAnnotation] != DrainStateDrained {
 		t.Fatalf("expected drain-state=%s, got %q", DrainStateDrained, got.Annotations[DrainStateAnnotation])
 	}
-	if callbackNode != testNode1 || callbackResult != drainResultSucceeded {
-		t.Fatalf("unexpected OnDrained callback: node=%q result=%q", callbackNode, callbackResult)
+	evs := notifier.all()
+	if len(evs) != 1 || evs[0].Node != testNode1 || evs[0].Event != notify.EventNodeDrained {
+		t.Fatalf("unexpected drain notifications: %+v", evs)
 	}
 }
 
@@ -306,14 +324,12 @@ func TestDrainEvictsWorkloadPodsAndCompletes(t *testing.T) {
 		Build()
 
 	now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-	var callbackResult string
+	notifier := &sliceDrainNotifier{}
 	r := &NodeDrainReconciler{
 		Client:   c,
 		Policies: newDrainPolicyStore(nil),
 		Now:      func() time.Time { return now },
-		OnDrained: func(_, result, _ string) {
-			callbackResult = result
-		},
+		Notifier: notifier,
 	}
 
 	// Pass 1: evicts both workload pods and requeues to confirm termination.
@@ -355,8 +371,9 @@ func TestDrainEvictsWorkloadPodsAndCompletes(t *testing.T) {
 	if done.Annotations[DrainStateAnnotation] != DrainStateDrained {
 		t.Fatalf("expected Drained state after pass 2, got %q", done.Annotations[DrainStateAnnotation])
 	}
-	if callbackResult != drainResultSucceeded {
-		t.Fatalf("expected OnDrained result %q, got %q", drainResultSucceeded, callbackResult)
+	evs := notifier.all()
+	if len(evs) != 1 || evs[0].Event != notify.EventNodeDrained {
+		t.Fatalf("expected NodeDrained notification, got %+v", evs)
 	}
 }
 
@@ -378,15 +395,13 @@ func TestDrainPDBBlockAndTimeoutWithoutForceDelete(t *testing.T) {
 		Build()
 
 	now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-	var callbackResult string
+	notifier := &sliceDrainNotifier{}
 	r := &NodeDrainReconciler{
 		Client:       c,
 		Policies:     newDrainPolicyStore(nil),
 		DrainTimeout: 10 * time.Minute,
 		Now:          func() time.Time { return now },
-		OnDrained: func(_, result, _ string) {
-			callbackResult = result
-		},
+		Notifier:     notifier,
 	}
 
 	// Pass 1: blocked by PDB -> requeue after 15s, stays Draining.
@@ -415,8 +430,9 @@ func TestDrainPDBBlockAndTimeoutWithoutForceDelete(t *testing.T) {
 	if got.Annotations[DrainStateAnnotation] != DrainStateTimeout {
 		t.Fatalf("expected drain-state=%s, got %q", DrainStateTimeout, got.Annotations[DrainStateAnnotation])
 	}
-	if callbackResult != drainResultTimeout {
-		t.Fatalf("expected OnDrained result %q, got %q", drainResultTimeout, callbackResult)
+	evs := notifier.all()
+	if len(evs) != 1 || evs[0].Event != notify.EventNodeDrainTimeout {
+		t.Fatalf("expected NodeDrainTimeout notification, got %+v", evs)
 	}
 	if len(rec.deletedPods()) != 0 {
 		t.Fatalf("timeout must NEVER force-delete pods, got deletes: %+v", rec.deletedPods())
@@ -612,7 +628,7 @@ func TestDrainEventPredicateBlocksSelfUpdateAndHealthyHeartbeats(t *testing.T) {
 	}
 }
 
-func TestDrainOnDrainedEmittedAtMostOnce(t *testing.T) {
+func TestDrainNotificationEmittedAtMostOnce(t *testing.T) {
 	s := testScheme(t)
 	node := makeTaintedNode(testNode1, DefaultUnhealthyTaintKey)
 
@@ -641,40 +657,38 @@ func TestDrainOnDrainedEmittedAtMostOnce(t *testing.T) {
 		WithInterceptorFuncs(funcs).
 		Build()
 
-	callbackCount := 0
+	notifier := &sliceDrainNotifier{}
 	r := &NodeDrainReconciler{
 		Client:   c,
 		Policies: newDrainPolicyStore(nil),
-		OnDrained: func(_, _, _ string) {
-			callbackCount++
-		},
+		Notifier: notifier,
 	}
 
-	// First reconcile hits optimistic-lock Conflict on Drained patch -> must return error and NOT emit OnDrained.
+	// First reconcile hits optimistic-lock Conflict on Drained patch -> must return error and NOT emit notification.
 	_, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1})
 	if !apierrors.IsConflict(err) {
 		t.Fatalf("expected conflict error on first reconcile, got: %v", err)
 	}
-	if callbackCount != 0 {
-		t.Fatalf("expected 0 OnDrained callbacks on conflicted patch, got %d", callbackCount)
+	if got := len(notifier.all()); got != 0 {
+		t.Fatalf("expected 0 drain notifications on conflicted patch, got %d", got)
 	}
 
-	// Retry succeeds -> OnDrained emitted exactly once.
+	// Retry succeeds -> notification emitted exactly once.
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
 		t.Fatalf("second reconcile error: %v", err)
 	}
-	if callbackCount != 1 {
-		t.Fatalf("expected 1 OnDrained callback after successful patch, got %d", callbackCount)
+	if got := len(notifier.all()); got != 1 {
+		t.Fatalf("expected 1 drain notification after successful patch, got %d", got)
 	}
 
-	// Repeated reconciles after Drained must never emit OnDrained again.
+	// Repeated reconciles after Drained must never emit notification again.
 	for i := range 3 {
 		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1}); err != nil {
 			t.Fatalf("repeat reconcile %d error: %v", i, err)
 		}
 	}
-	if callbackCount != 1 {
-		t.Fatalf("expected OnDrained to be emitted at most once, got %d", callbackCount)
+	if got := len(notifier.all()); got != 1 {
+		t.Fatalf("expected drain notification to be emitted at most once, got %d", got)
 	}
 }
 

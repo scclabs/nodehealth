@@ -348,6 +348,11 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                 type: object
+                x-kubernetes-validations:
+                - message: defaultProfile must reference an existing profile name
+                  rule: '!has(self.defaultProfile) || size(self.defaultProfile) ==
+                    0 || (has(self.profiles) && self.profiles.exists(p, p.name ==
+                    self.defaultProfile))'
               drain:
                 description: |-
                   Drain configures optional per-pool safe drain overrides for confirmed
@@ -663,6 +668,8 @@ spec:
                 == 0)
             - message: severity cannot be Confirmed when action is Verify
               rule: self.action != 'Verify' || self.severity != 'Confirmed'
+            - message: skipDiagnostic can only be true when severity is Confirmed
+              rule: self.severity == 'Confirmed' || !self.skipDiagnostic
           status:
             description: NodeReportStatus records aggregation progress, diagnostic
               execution, and final verdict.

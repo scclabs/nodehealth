@@ -19,8 +19,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,15 +31,21 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 	"github.com/scclabs/nodehealth/internal/nodehealth"
 )
 
 const (
-	testNodeGPU01 = "gpu-01"
-	testNodeGPU02 = "gpu-02"
-	flagReason    = "--reason"
+	testNodeGPU01  = "gpu-01"
+	testNodeGPU02  = "gpu-02"
+	flagReason     = "--reason"
+	cmdStatus      = "status"
+	cmdExempt      = "exempt"
+	cmdVerify      = "verify"
+	cmdReport      = "report"
+	testPolicyH100 = "h100-pool"
 )
 
 func TestKubectlPluginStatusVerifyExemptReportAndVersion(t *testing.T) {
@@ -45,7 +53,7 @@ func TestKubectlPluginStatusVerifyExemptReportAndVersion(t *testing.T) {
 	nowFn := func() time.Time { return now }
 
 	pol := &nhv1alpha1.NodeHealthPolicy{
-		Name: "h100-pool",
+		Name: testPolicyH100,
 		Spec: nhv1alpha1.NodeHealthPolicySpec{Priority: 100},
 		Status: nhv1alpha1.NodeHealthPolicyStatus{
 			PoolNodes:        16,
@@ -98,7 +106,7 @@ func TestKubectlPluginStatusVerifyExemptReportAndVersion(t *testing.T) {
 
 	t.Run("factory error propagates", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
-		if err := run(context.Background(), []string{"--kubeconfig", "fail", "status"},
+		if err := run(context.Background(), []string{"--kubeconfig", "fail", cmdStatus},
 			factory, &out, &errBuf, nowFn); err == nil {
 			t.Fatal("expected factory error")
 		}
@@ -106,11 +114,11 @@ func TestKubectlPluginStatusVerifyExemptReportAndVersion(t *testing.T) {
 
 	t.Run("status", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
-		if err := run(context.Background(), []string{"status"}, factory, &out, &errBuf, nowFn); err != nil {
+		if err := run(context.Background(), []string{cmdStatus}, factory, &out, &errBuf, nowFn); err != nil {
 			t.Fatalf("status failed: %v", err)
 		}
 		got := out.String()
-		for _, want := range []string{"h100-pool", testNodeGPU01, "unhealthy", "GPUXidError=True", "Drained"} {
+		for _, want := range []string{testPolicyH100, testNodeGPU01, "unhealthy", "GPUXidError=True", "Drained"} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("status output missing %q:\n%s", want, got)
 			}
@@ -122,7 +130,7 @@ func TestKubectlPluginStatusVerifyExemptReportAndVersion(t *testing.T) {
 
 	t.Run("exempt add and remove", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
-		if err := run(context.Background(), []string{"exempt", testNodeGPU02}, factory, &out, &errBuf, nowFn); err != nil {
+		if err := run(context.Background(), []string{cmdExempt, testNodeGPU02}, factory, &out, &errBuf, nowFn); err != nil {
 			t.Fatalf("exempt add failed: %v", err)
 		}
 		var n corev1.Node
@@ -134,7 +142,7 @@ func TestKubectlPluginStatusVerifyExemptReportAndVersion(t *testing.T) {
 		}
 
 		out.Reset()
-		args := []string{"exempt", "--remove", testNodeGPU02}
+		args := []string{cmdExempt, "--remove", testNodeGPU02}
 		if err := run(context.Background(), args, factory, &out, &errBuf, nowFn); err != nil {
 			t.Fatalf("exempt remove failed: %v", err)
 		}
@@ -148,7 +156,7 @@ func TestKubectlPluginStatusVerifyExemptReportAndVersion(t *testing.T) {
 
 	t.Run("verify creates action=Verify NodeReport", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
-		args := []string{"verify", flagReason, "HardwareSwapped", testNodeGPU01}
+		args := []string{cmdVerify, flagReason, "HardwareSwapped", testNodeGPU01}
 		if err := run(context.Background(), args, factory, &out, &errBuf, nowFn); err != nil {
 			t.Fatalf("verify failed: %v", err)
 		}
@@ -164,13 +172,138 @@ func TestKubectlPluginStatusVerifyExemptReportAndVersion(t *testing.T) {
 
 	t.Run("report creates Suspected NodeReport and rejects bad severity", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
-		args := []string{"report", flagReason, "NCCLTimeout", "--task-ref", "ml/job-1", testNodeGPU02}
+		args := []string{cmdReport, flagReason, "NCCLTimeout", "--task-ref", "ml/job-1", testNodeGPU02}
 		if err := run(context.Background(), args, factory, &out, &errBuf, nowFn); err != nil {
 			t.Fatalf("report failed: %v", err)
 		}
-		badArgs := []string{"report", flagReason, "X", "--severity", "Bogus", testNodeGPU02}
+		badArgs := []string{cmdReport, flagReason, "X", "--severity", "Bogus", testNodeGPU02}
 		if err := run(context.Background(), badArgs, factory, &out, &errBuf, nowFn); err == nil {
 			t.Fatal("expected invalid severity error")
+		}
+		badSkip := []string{cmdReport, testNodeGPU02, flagReason, "X", "--severity", "Suspected", "--skip-diagnostic"}
+		if err := run(context.Background(), badSkip, factory, &out, &errBuf, nowFn); err == nil {
+			t.Fatal("expected error for Suspected with --skip-diagnostic")
+		}
+	})
+}
+
+func TestKubectlPluginInterspersedJSONLongNameAndWatchRetry(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	pol := &nhv1alpha1.NodeHealthPolicy{
+		Name: testPolicyH100,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{Priority: 100},
+		Status: nhv1alpha1.NodeHealthPolicyStatus{
+			PoolNodes:        16,
+			QuarantinedNodes: 1,
+			BudgetLimit:      2,
+			Conditions: []metav1.Condition{{
+				Type:   "Ready",
+				Status: metav1.ConditionTrue,
+			}},
+		},
+	}
+	node1 := &corev1.Node{
+		Name: testNodeGPU01,
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{
+				Key:    nodehealth.DefaultUnhealthyTaintKey,
+				Value:  nodehealth.TaintValueTrue,
+				Effect: corev1.TaintEffectNoSchedule,
+			}},
+		},
+	}
+	node2 := &corev1.Node{Name: testNodeGPU02}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(buildScheme()).
+		WithStatusSubresource(&nhv1alpha1.NodeReport{}, &nhv1alpha1.NodeHealthPolicy{}).
+		WithObjects(pol, node1, node2).
+		Build()
+	factory := func(_, _ string) (client.Client, error) { return cl, nil }
+
+	t.Run("interspersed flags after positional node name work as documented", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		// Matches docs/configuration.md exact syntax: `kubectl nodehealth report <node> --reason ...`
+		if err := run(context.Background(), []string{
+			cmdReport, testNodeGPU02, flagReason, "SlowNode", "--task-ref", "ml/job-interspersed",
+		}, factory, &out, &errBuf, func() time.Time { return now.Add(time.Minute) }); err != nil {
+			t.Fatalf("interspersed report failed: %v", err)
+		}
+		if err := run(context.Background(), []string{cmdExempt, testNodeGPU02, "--remove"},
+			factory, &out, &errBuf, nowFn); err != nil {
+			t.Fatalf("interspersed exempt failed: %v", err)
+		}
+	})
+
+	t.Run("status supports -o json and -l label selector", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		if err := run(context.Background(), []string{cmdStatus, "-o", "json"}, factory, &out, &errBuf, nowFn); err != nil {
+			t.Fatalf("status -o json failed: %v", err)
+		}
+		var decoded statusOutput
+		if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
+			t.Fatalf("unmarshal status json: %v\n%s", err, out.String())
+		}
+		if len(decoded.Policies) != 1 || len(decoded.Nodes) != 1 || decoded.Nodes[0].Node != testNodeGPU01 {
+			t.Fatalf("unexpected status json output: %+v", decoded)
+		}
+	})
+
+	t.Run("long node name preserves timestamp and avoids collisions", func(t *testing.T) {
+		longNode := "ip-10-243-145-103.us-west-2.compute.internal.gpu-pool-alpha"
+		var out1, out2, errBuf bytes.Buffer
+		if err := run(context.Background(), []string{cmdVerify, longNode, flagReason, "PostRepair"},
+			factory, &out1, &errBuf, func() time.Time { return now }); err != nil {
+			t.Fatalf("first verify on long node failed: %v", err)
+		}
+		if err := run(context.Background(), []string{cmdVerify, longNode, flagReason, "PostRepair"},
+			factory, &out2, &errBuf, func() time.Time { return now.Add(5 * time.Second) }); err != nil {
+			t.Fatalf("second verify on long node failed (timestamp collision): %v", err)
+		}
+		if out1.String() == out2.String() {
+			t.Fatalf("expected distinct report names for distinct timestamps, got identical output %q", out1.String())
+		}
+	})
+
+	t.Run("verify --watch retries transient Get error until Cleared", func(t *testing.T) {
+		var getCalls atomic.Int32
+		flakyClient := fake.NewClientBuilder().
+			WithScheme(buildScheme()).
+			WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(
+					ctx context.Context,
+					c client.WithWatch,
+					key client.ObjectKey,
+					obj client.Object,
+					opts ...client.GetOption,
+				) error {
+					call := getCalls.Add(1)
+					if call == 1 {
+						return errors.New("transient network timeout")
+					}
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if rep, ok := obj.(*nhv1alpha1.NodeReport); ok {
+						rep.Status.Phase = nhv1alpha1.ReportPhaseCleared
+						rep.Status.Message = "verified healthy"
+					}
+					return nil
+				},
+			}).
+			Build()
+		flakyFactory := func(_, _ string) (client.Client, error) { return flakyClient, nil }
+
+		var out, errBuf bytes.Buffer
+		if err := run(context.Background(), []string{cmdVerify, testNodeGPU01, "--watch", "--timeout", "10s"},
+			flakyFactory, &out, &errBuf, nowFn); err != nil {
+			t.Fatalf("verify --watch failed after transient error: %v", err)
+		}
+		if !strings.Contains(errBuf.String(), "transient") || !strings.Contains(out.String(), "Phase=Cleared") {
+			t.Fatalf("expected transient warning and Cleared output, stdout=%q stderr=%q", out.String(), errBuf.String())
 		}
 	})
 }

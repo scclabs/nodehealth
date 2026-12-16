@@ -115,18 +115,40 @@ type NodeDrainReconciler struct {
 	// MaxConcurrentReconciles controls worker concurrency (default 2).
 	MaxConcurrentReconciles int
 
+	// DryRun globally enforces shadow mode without evicting Pods or mutating
+	// Node drain annotations (cannot be overridden to false by policies).
+	DryRun bool
+
 	// Notifier optionally dispatches asynchronous webhook notifications for
 	// NodeDrained and NodeDrainTimeout outcomes.
 	Notifier notify.Notifier
-
-	// OnDrained is an optional callback invoked when a Node reaches Drained or Timeout.
-	OnDrained func(node, result, msg string)
 
 	// Now returns the current time; defaults to time.Now when nil.
 	Now func() time.Time
 
 	mu           sync.Mutex
 	activeDrains map[string]time.Time
+}
+
+var _ metrics.DrainStatsProvider = (*NodeDrainReconciler)(nil)
+
+// ActiveDrainCount implements metrics.DrainStatsProvider in O(D), pruning expired leases.
+func (r *NodeDrainReconciler) ActiveDrainCount() int {
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.activeDrains) == 0 {
+		return 0
+	}
+	count := 0
+	for n, lastSeen := range r.activeDrains {
+		if now.Sub(lastSeen) > drainSlotLease {
+			delete(r.activeDrains, n)
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 // Reconcile safely evicts eligible Pods from a confirmed unhealthy Node.
@@ -166,6 +188,15 @@ func (r *NodeDrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	state := node.Annotations[DrainStateAnnotation]
 	if state == DrainStateDrained || state == DrainStateTimeout {
 		r.releaseSlot(node.Name)
+		return ctrl.Result{}, nil
+	}
+
+	if r.DryRun || eff.DryRun {
+		r.releaseSlot(node.Name)
+		msg := fmt.Sprintf("dry-run: would safely drain unhealthy node %s", node.Name)
+		logger.Info("Dry-run: would drain confirmed unhealthy Node",
+			"node", node.Name, "policy", eff.PolicyName)
+		r.event(&node, corev1.EventTypeNormal, "DryRunNodeDrain", msg)
 		return ctrl.Result{}, nil
 	}
 
@@ -361,7 +392,7 @@ func (r *NodeDrainReconciler) handleTimeout(ctx context.Context, node *corev1.No
 		node.Annotations = make(map[string]string)
 	}
 	node.Annotations[DrainStateAnnotation] = DrainStateTimeout
-	if err := r.Patch(ctx, node, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
+	if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.releaseSlot(node.Name)
@@ -378,7 +409,6 @@ func (r *NodeDrainReconciler) handleTimeout(ctx context.Context, node *corev1.No
 		Reason:  "NodeDrainTimeout",
 		Message: msg,
 	})
-	r.notifyDrained(node.Name, drainResultTimeout, msg)
 	return ctrl.Result{}, nil
 }
 
@@ -388,7 +418,7 @@ func (r *NodeDrainReconciler) handleDrained(ctx context.Context, node *corev1.No
 		node.Annotations = make(map[string]string)
 	}
 	node.Annotations[DrainStateAnnotation] = DrainStateDrained
-	if err := r.Patch(ctx, node, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
+	if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.releaseSlot(node.Name)
@@ -404,7 +434,6 @@ func (r *NodeDrainReconciler) handleDrained(ctx context.Context, node *corev1.No
 		Reason:  "NodeDrained",
 		Message: msg,
 	})
-	r.notifyDrained(node.Name, drainResultSucceeded, msg)
 	return ctrl.Result{}, nil
 }
 
@@ -527,12 +556,6 @@ func (r *NodeDrainReconciler) notify(payload notify.EventPayload) {
 	r.Notifier.Notify(payload)
 }
 
-func (r *NodeDrainReconciler) notifyDrained(node, result, msg string) {
-	if r.OnDrained != nil {
-		r.OnDrained(node, result, msg)
-	}
-}
-
 // EventPredicate filters Node events so only Nodes entering/leaving the
 // unhealthy taint state, changing drain eligibility, or needing cleanup are queued.
 func (r *NodeDrainReconciler) EventPredicate() predicate.Funcs {
@@ -561,7 +584,7 @@ func (r *NodeDrainReconciler) EventPredicate() predicate.Funcs {
 			oldHas := HasTaint(oldNode, unhealthyKey)
 			newHas := HasTaint(newNode, unhealthyKey)
 			if !oldHas && !newHas {
-				return newNode.Annotations[DrainStateAnnotation] != ""
+				return newNode.Annotations[DrainStateAnnotation] != "" || newNode.Annotations[DrainStartedAtAnnotation] != ""
 			}
 			if oldHas != newHas {
 				return true

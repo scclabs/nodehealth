@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
@@ -49,6 +51,7 @@ func run(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, "KUBEBUILDER_ASSETS is not set; run through `make test-contract`")
 		return 1
 	}
+	ctrl.SetLogger(logr.Discard())
 	env := &envtest.Environment{
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
 		ErrorIfCRDPathMissing: true,
@@ -230,6 +233,17 @@ func TestNodeReportActionValidationAndImmutability(t *testing.T) {
 		t.Fatalf("expected Invalid error for action=Verify with severity=Confirmed, got %v", err)
 	}
 
+	// severity: Suspected with skipDiagnostic: true is rejected by CEL validation.
+	badSuspectedSkip := makeUnstructured(kindNodeReport, "suspected-skip-diag", map[string]any{
+		fieldNodeName:    nodeGN10,
+		fieldReason:      reasonNCCLTimeout,
+		"severity":       string(nhv1alpha1.SeveritySuspected),
+		"skipDiagnostic": true,
+	})
+	if err := k8sClient.Create(ctx(t), badSuspectedSkip); err == nil || !apierrors.IsInvalid(err) {
+		t.Fatalf("expected Invalid error for severity=Suspected with skipDiagnostic=true, got %v", err)
+	}
+
 	// Invalid action enum value is rejected.
 	badAction := makeUnstructured(kindNodeReport, "action-invalid", map[string]any{
 		fieldNodeName: nodeGN10,
@@ -283,6 +297,7 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 	if err := k8sClient.Create(ctx(t), pol); err != nil {
 		t.Fatalf("create valid NodeHealthPolicy: %v", err)
 	}
+	t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), pol) })
 
 	// Verify status subresource update works.
 	var got nhv1alpha1.NodeHealthPolicy
@@ -326,6 +341,8 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 		if err := k8sClient.Create(ctx(t), u); err != nil {
 			t.Fatalf("expected budget.maxUnhealthyPercent=%d to succeed, got %v", tc.pct, err)
 		}
+		delObj := u.DeepCopy()
+		t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), delObj) })
 	}
 
 	// Diagnostic profile with shell-free args, env, metricRules, per-pool dryRun/drain is accepted.
@@ -364,6 +381,7 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 	if err := k8sClient.Create(ctx(t), argsPol); err != nil {
 		t.Fatalf("expected NodeHealthPolicy with v3 fields to be accepted, got %v", err)
 	}
+	t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), argsPol) })
 
 	// Invalid budget percentages, out-of-range priority, and invalid metricOperator enum values are rejected.
 	rejects := []struct {
@@ -433,6 +451,17 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 								map[string]any{"name": "bw", "operator": "gt", "threshold": "100"},
 							},
 						},
+					},
+				},
+			},
+		},
+		{
+			name: "dangling diagnostics defaultProfile",
+			spec: map[string]any{
+				"diagnostics": map[string]any{
+					"defaultProfile": "nonexistent-profile",
+					"profiles": []any{
+						map[string]any{fieldName: "real-prof", "image": "bench:v1"},
 					},
 				},
 			},

@@ -21,22 +21,28 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -45,6 +51,8 @@ import (
 	"github.com/scclabs/nodehealth/internal/nodehealth"
 	"github.com/scclabs/nodehealth/internal/version"
 )
+
+const statusListPageSize = 500
 
 type clientFactory func(kubeconfig, kubeContext string) (client.Client, error)
 
@@ -72,7 +80,9 @@ func defaultClientFactory(kubeconfig, kubeContext string) (client.Client, error)
 }
 
 func main() {
-	if err := run(context.Background(), os.Args[1:], defaultClientFactory, os.Stdout, os.Stderr, time.Now); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], defaultClientFactory, os.Stdout, os.Stderr, time.Now); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
@@ -140,19 +150,87 @@ Commands:
 `)
 }
 
+type statusPolicySummary struct {
+	Name        string `json:"name"`
+	Priority    int32  `json:"priority"`
+	PoolNodes   int32  `json:"poolNodes"`
+	Quarantined int32  `json:"quarantined"`
+	BudgetLimit int32  `json:"budgetLimit"`
+	Ready       string `json:"ready"`
+}
+
+type statusNodeSummary struct {
+	Node          string `json:"node"`
+	State         string `json:"state"`
+	Reason        string `json:"reason,omitempty"`
+	Source        string `json:"source,omitempty"`
+	DrainState    string `json:"drainState,omitempty"`
+	Exempt        bool   `json:"exempt"`
+	QuarantinedAt string `json:"quarantinedAt,omitempty"`
+}
+
+type statusOutput struct {
+	Policies []statusPolicySummary `json:"policies"`
+	Nodes    []statusNodeSummary   `json:"nodes"`
+}
+
 func runStatus(ctx context.Context, cl client.Client, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	policyFilter := fs.String("policy", "", "Filter output to a single NodeHealthPolicy name.")
+	selectorStr := fs.String("selector", "",
+		"Optional Kubernetes label selector for Nodes (e.g. 'node-role.kubernetes.io/gpu=true').")
+	shortSel := fs.String("l", "", "Shorthand for --selector.")
+	outputFmt := fs.String("output", "table", "Output format: table or json.")
+	shortOut := fs.String("o", "", "Shorthand for --output.")
 	unhealthyKey := fs.String("unhealthy-taint-key", nodehealth.DefaultUnhealthyTaintKey, "Unhealthy taint key.")
 	suspectedKey := fs.String("suspected-taint-key", nodehealth.DefaultSuspectedTaintKey, "Suspected taint key.")
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
+	rawSelector := strings.TrimSpace(*selectorStr)
+	if rawSelector == "" {
+		rawSelector = strings.TrimSpace(*shortSel)
+	}
+	var nodeSel labels.Selector
+	if rawSelector != "" {
+		var err error
+		nodeSel, err = labels.Parse(rawSelector)
+		if err != nil {
+			return fmt.Errorf("invalid --selector %q: %w", rawSelector, err)
+		}
+	}
+	outFmt := strings.ToLower(strings.TrimSpace(*outputFmt))
+	if *shortOut != "" {
+		outFmt = strings.ToLower(strings.TrimSpace(*shortOut))
+	}
+	if outFmt != "table" && outFmt != "json" {
+		return fmt.Errorf("invalid --output %q: must be table or json", outFmt)
+	}
 
+	policies, err := collectStatusPolicies(ctx, cl, *policyFilter)
+	if err != nil {
+		return err
+	}
+	nodes, err := collectStatusNodes(ctx, cl, nodeSel, *unhealthyKey, *suspectedKey)
+	if err != nil {
+		return err
+	}
+	result := statusOutput{Policies: policies, Nodes: nodes}
+
+	if outFmt == "json" {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(result)
+	}
+	renderStatusTable(stdout, result)
+	return nil
+}
+
+func collectStatusPolicies(ctx context.Context, cl client.Client, policyFilter string) ([]statusPolicySummary, error) {
 	var policies nhv1alpha1.NodeHealthPolicyList
 	if err := cl.List(ctx, &policies); err != nil {
-		return fmt.Errorf("list NodeHealthPolicies: %w", err)
+		return nil, fmt.Errorf("list NodeHealthPolicies: %w", err)
 	}
 	slices.SortFunc(policies.Items, func(a, b nhv1alpha1.NodeHealthPolicy) int {
 		if a.Spec.Priority != b.Spec.Priority {
@@ -164,63 +242,111 @@ func runStatus(ctx context.Context, cl client.Client, args []string, stdout, std
 		return strings.Compare(a.Name, b.Name)
 	})
 
-	_, _ = fmt.Fprintln(stdout, "POLICIES")
-	pw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(pw, "NAME\tPRIORITY\tPOOL_NODES\tQUARANTINED\tBUDGET_LIMIT\tREADY")
+	out := make([]statusPolicySummary, 0, len(policies.Items))
 	for i := range policies.Items {
 		p := &policies.Items[i]
-		if *policyFilter != "" && p.Name != *policyFilter {
+		if policyFilter != "" && p.Name != policyFilter {
 			continue
 		}
 		ready := "Unknown"
 		if c := meta.FindStatusCondition(p.Status.Conditions, "Ready"); c != nil {
 			ready = string(c.Status)
 		}
+		out = append(out, statusPolicySummary{
+			Name:        p.Name,
+			Priority:    p.Spec.Priority,
+			PoolNodes:   p.Status.PoolNodes,
+			Quarantined: p.Status.QuarantinedNodes,
+			BudgetLimit: p.Status.BudgetLimit,
+			Ready:       ready,
+		})
+	}
+	return out, nil
+}
+
+func collectStatusNodes(
+	ctx context.Context,
+	cl client.Client,
+	nodeSel labels.Selector,
+	unhealthyKey, suspectedKey string,
+) ([]statusNodeSummary, error) {
+	out := []statusNodeSummary{}
+	var continueToken string
+	for {
+		var nodes corev1.NodeList
+		opts := []client.ListOption{client.Limit(statusListPageSize)}
+		if nodeSel != nil {
+			opts = append(opts, client.MatchingLabelsSelector{Selector: nodeSel})
+		}
+		if continueToken != "" {
+			opts = append(opts, client.Continue(continueToken))
+		}
+		if err := cl.List(ctx, &nodes, opts...); err != nil {
+			return nil, fmt.Errorf("list Nodes: %w", err)
+		}
+		for i := range nodes.Items {
+			n := &nodes.Items[i]
+			isUnhealthy := nodehealth.HasTaint(n, unhealthyKey)
+			isSuspected := nodehealth.HasTaint(n, suspectedKey)
+			isExempt := nodehealth.IsExemptNode(n)
+			if !isUnhealthy && !isSuspected && !isExempt {
+				continue
+			}
+			state := "healthy"
+			switch {
+			case isUnhealthy && isSuspected:
+				state = "unhealthy,suspected"
+			case isUnhealthy:
+				state = "unhealthy"
+			case isSuspected:
+				state = "suspected"
+			}
+			out = append(out, statusNodeSummary{
+				Node:          n.Name,
+				State:         state,
+				Reason:        n.Annotations[nodehealth.QuarantineReasonAnnotation],
+				Source:        n.Annotations[nodehealth.QuarantineSourceAnnotation],
+				DrainState:    n.Annotations[nodehealth.DrainStateAnnotation],
+				Exempt:        isExempt,
+				QuarantinedAt: n.Annotations[nodehealth.QuarantinedAtAnnotation],
+			})
+		}
+		if nodes.Continue == "" {
+			break
+		}
+		continueToken = nodes.Continue
+	}
+	slices.SortFunc(out, func(a, b statusNodeSummary) int {
+		return strings.Compare(a.Node, b.Node)
+	})
+	return out, nil
+}
+
+func renderStatusTable(stdout io.Writer, result statusOutput) {
+	_, _ = fmt.Fprintln(stdout, "POLICIES")
+	pw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(pw, "NAME\tPRIORITY\tPOOL_NODES\tQUARANTINED\tBUDGET_LIMIT\tREADY")
+	for _, p := range result.Policies {
 		_, _ = fmt.Fprintf(pw, "%s\t%d\t%d\t%d\t%d\t%s\n",
-			p.Name, p.Spec.Priority, p.Status.PoolNodes, p.Status.QuarantinedNodes, p.Status.BudgetLimit, ready)
+			p.Name, p.Priority, p.PoolNodes, p.Quarantined, p.BudgetLimit, p.Ready)
 	}
 	_ = pw.Flush()
-
-	var nodes corev1.NodeList
-	if err := cl.List(ctx, &nodes); err != nil {
-		return fmt.Errorf("list Nodes: %w", err)
-	}
-	slices.SortFunc(nodes.Items, func(a, b corev1.Node) int {
-		return strings.Compare(a.Name, b.Name)
-	})
 
 	_, _ = fmt.Fprintln(stdout, "\nQUARANTINED / EXEMPT NODES")
 	nw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintln(nw, "NODE\tSTATE\tREASON\tSOURCE\tDRAIN_STATE\tEXEMPT\tQUARANTINED_AT")
-	for i := range nodes.Items {
-		n := &nodes.Items[i]
-		isUnhealthy := nodehealth.HasTaint(n, *unhealthyKey)
-		isSuspected := nodehealth.HasTaint(n, *suspectedKey)
-		isExempt := nodehealth.IsExemptNode(n)
-		if !isUnhealthy && !isSuspected && !isExempt {
-			continue
-		}
-		state := "healthy"
-		switch {
-		case isUnhealthy && isSuspected:
-			state = "unhealthy,suspected"
-		case isUnhealthy:
-			state = "unhealthy"
-		case isSuspected:
-			state = "suspected"
-		}
+	for _, n := range result.Nodes {
 		_, _ = fmt.Fprintf(nw, "%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
-			n.Name,
-			state,
-			dashIfEmpty(n.Annotations[nodehealth.QuarantineReasonAnnotation]),
-			dashIfEmpty(n.Annotations[nodehealth.QuarantineSourceAnnotation]),
-			dashIfEmpty(n.Annotations[nodehealth.DrainStateAnnotation]),
-			isExempt,
-			dashIfEmpty(n.Annotations[nodehealth.QuarantinedAtAnnotation]),
+			n.Node,
+			n.State,
+			dashIfEmpty(n.Reason),
+			dashIfEmpty(n.Source),
+			dashIfEmpty(n.DrainState),
+			n.Exempt,
+			dashIfEmpty(n.QuarantinedAt),
 		)
 	}
 	_ = nw.Flush()
-	return nil
 }
 
 func runVerify(
@@ -236,20 +362,19 @@ func runVerify(
 	source := fs.String("source", "kubectl-nodehealth", "Report source label.")
 	watch := fs.Bool("watch", false, "Wait until the Verify NodeReport reaches a terminal phase.")
 	timeout := fs.Duration("timeout", 10*time.Minute, "Maximum wait time when --watch is enabled.")
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
 		return errors.New("usage: kubectl nodehealth verify [flags] <node-name>")
 	}
 	nodeName := fs.Arg(0)
+	if errs := validation.IsDNS1123Subdomain(nodeName); len(errs) > 0 {
+		return fmt.Errorf("invalid node name %q: %s", nodeName, strings.Join(errs, "; "))
+	}
 
 	ts := strconv.FormatInt(nowFn().Unix(), 36)
-	repName := fmt.Sprintf("verify-%s-%s", sanitizeReportNamePart(nodeName), ts)
-	if len(repName) > 63 {
-		repName = repName[:63]
-		repName = strings.TrimRight(repName, "-")
-	}
+	repName := nodehealth.FormatReportName("verify", nodeName, ts)
 	rep := &nhv1alpha1.NodeReport{
 		Name: repName,
 		Spec: nhv1alpha1.NodeReportSpec{
@@ -276,20 +401,24 @@ func runVerify(
 	for {
 		var cur nhv1alpha1.NodeReport
 		if err := cl.Get(watchCtx, types.NamespacedName{Name: rep.Name}, &cur); err != nil {
-			return fmt.Errorf("get NodeReport %s: %w", rep.Name, err)
-		}
-		if cur.Status.Phase != lastPhase && cur.Status.Phase != "" {
-			lastPhase = cur.Status.Phase
-			_, _ = fmt.Fprintf(stdout, "Phase=%s Message=%s\n", cur.Status.Phase, cur.Status.Message)
-		}
-		if cur.Status.Phase.IsTerminal() {
-			for _, m := range cur.Status.Metrics {
-				_, _ = fmt.Fprintf(stdout, "Metric %s=%s %s\n", m.Name, m.Value, m.Unit)
+			if apierrors.IsNotFound(err) || watchCtx.Err() != nil {
+				return fmt.Errorf("get NodeReport %s: %w", rep.Name, err)
 			}
-			if cur.Status.Phase != nhv1alpha1.ReportPhaseCleared {
-				return fmt.Errorf("verification ended in phase %s: %s", cur.Status.Phase, cur.Status.Message)
+			_, _ = fmt.Fprintf(stderr, "Warning: transient error polling NodeReport %s: %v\n", rep.Name, err)
+		} else {
+			if cur.Status.Phase != lastPhase && cur.Status.Phase != "" {
+				lastPhase = cur.Status.Phase
+				_, _ = fmt.Fprintf(stdout, "Phase=%s Message=%s\n", cur.Status.Phase, cur.Status.Message)
 			}
-			return nil
+			if cur.Status.Phase.IsTerminal() {
+				for _, m := range cur.Status.Metrics {
+					_, _ = fmt.Fprintf(stdout, "Metric %s=%s %s\n", m.Name, m.Value, m.Unit)
+				}
+				if cur.Status.Phase != nhv1alpha1.ReportPhaseCleared {
+					return fmt.Errorf("verification ended in phase %s: %s", cur.Status.Phase, cur.Status.Message)
+				}
+				return nil
+			}
 		}
 		select {
 		case <-watchCtx.Done():
@@ -303,7 +432,7 @@ func runExempt(ctx context.Context, cl client.Client, args []string, stdout, std
 	fs := flag.NewFlagSet("exempt", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	remove := fs.Bool("remove", false, "Remove the exemption annotation instead of adding it.")
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
@@ -316,16 +445,25 @@ func runExempt(ctx context.Context, cl client.Client, args []string, stdout, std
 		return fmt.Errorf("get Node %s: %w", nodeName, err)
 	}
 	orig := node.DeepCopy()
+	changed := false
 	if *remove {
-		delete(node.Annotations, nodehealth.ExemptAnnotation)
-	} else {
-		if node.Annotations == nil {
-			node.Annotations = make(map[string]string, 1)
+		if _, exists := node.Annotations[nodehealth.ExemptAnnotation]; exists {
+			delete(node.Annotations, nodehealth.ExemptAnnotation)
+			changed = true
 		}
-		node.Annotations[nodehealth.ExemptAnnotation] = "true"
+	} else {
+		if node.Annotations[nodehealth.ExemptAnnotation] != "true" {
+			if node.Annotations == nil {
+				node.Annotations = make(map[string]string, 1)
+			}
+			node.Annotations[nodehealth.ExemptAnnotation] = "true"
+			changed = true
+		}
 	}
-	if err := cl.Patch(ctx, &node, client.MergeFrom(orig)); err != nil {
-		return fmt.Errorf("patch Node %s: %w", nodeName, err)
+	if changed {
+		if err := cl.Patch(ctx, &node, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
+			return fmt.Errorf("patch Node %s: %w", nodeName, err)
+		}
 	}
 	if *remove {
 		_, _ = fmt.Fprintf(stdout, "Removed exemption annotation from node %s\n", nodeName)
@@ -350,24 +488,26 @@ func runReport(
 	source := fs.String("source", "kubectl-nodehealth", "Report source label.")
 	evidence := fs.String("evidence", "", "Optional diagnostic evidence.")
 	skipDiag := fs.Bool("skip-diagnostic", false, "Skip active diagnostics when severity is Confirmed.")
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 || strings.TrimSpace(*reason) == "" {
 		return errors.New("usage: kubectl nodehealth report --reason <reason> [flags] <node-name>")
 	}
 	nodeName := fs.Arg(0)
+	if errs := validation.IsDNS1123Subdomain(nodeName); len(errs) > 0 {
+		return fmt.Errorf("invalid node name %q: %s", nodeName, strings.Join(errs, "; "))
+	}
 	sev := nhv1alpha1.NodeReportSeverity(*severity)
 	if sev != nhv1alpha1.SeveritySuspected && sev != nhv1alpha1.SeverityConfirmed {
 		return fmt.Errorf("invalid --severity %q: must be Suspected or Confirmed", *severity)
 	}
+	if *skipDiag && sev != nhv1alpha1.SeverityConfirmed {
+		return errors.New("--skip-diagnostic can only be used with --severity Confirmed")
+	}
 
 	ts := strconv.FormatInt(nowFn().Unix(), 36)
-	repName := fmt.Sprintf("report-%s-%s", sanitizeReportNamePart(nodeName), ts)
-	if len(repName) > 63 {
-		repName = repName[:63]
-		repName = strings.TrimRight(repName, "-")
-	}
+	repName := nodehealth.FormatReportName("report", nodeName, ts)
 	rep := &nhv1alpha1.NodeReport{
 		Name: repName,
 		Spec: nhv1alpha1.NodeReportSpec{
@@ -389,29 +529,48 @@ func runReport(
 	return nil
 }
 
+// parseInterspersedFlags allows flags to appear before or after positional
+// arguments (matching kubectl UX, e.g. `kubectl nodehealth verify node-1 --watch`)
+// without pulling in any external CLI parsing dependency.
+func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
+	boolFlags := make(map[string]bool)
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			boolFlags[f.Name] = true
+		}
+	})
+
+	flagArgs := make([]string, 0, len(args))
+	posArgs := make([]string, 0, 2)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			posArgs = append(posArgs, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			posArgs = append(posArgs, arg)
+			continue
+		}
+		flagArgs = append(flagArgs, arg)
+		trimmed := strings.TrimLeft(arg, "-")
+		name, _, hasEq := strings.Cut(trimmed, "=")
+		if hasEq || boolFlags[name] || name == "h" || name == "help" {
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			flagArgs = append(flagArgs, args[i])
+		}
+	}
+
+	reordered := append(flagArgs, posArgs...)
+	return fs.Parse(reordered)
+}
+
 func dashIfEmpty(s string) string {
 	if s == "" {
 		return "-"
 	}
 	return s
-}
-
-func sanitizeReportNamePart(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := range len(s) {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
-			b.WriteByte(c)
-		} else if c >= 'A' && c <= 'Z' {
-			b.WriteByte(c + ('a' - 'A'))
-		} else {
-			b.WriteByte('-')
-		}
-	}
-	res := strings.Trim(b.String(), "-")
-	if res == "" {
-		return "node"
-	}
-	return res
 }

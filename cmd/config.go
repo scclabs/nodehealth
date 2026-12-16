@@ -19,6 +19,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -96,6 +97,7 @@ type managerConfig struct {
 	webhookURL                     string
 	webhookAllowHTTP               bool
 	webhookAllowPrivateIPs         bool
+	webhookAllowProxy              bool
 	webhookSecretFile              string
 	webhookAuthHeaderFile          string
 	webhookEvents                  string
@@ -148,7 +150,7 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 	fs.StringVar(&cfg.poolSelectorStr, "pool-selector", "",
 		"Optional label selector restricting the node pool (e.g. 'node-role.kubernetes.io/gpu=true').")
 	fs.IntVar(&cfg.maxUnhealthyPercent, "max-unhealthy-percent", 5,
-		"Maximum percentage of pool nodes that may be automatically quarantined at once (1-100).")
+		"Maximum percentage of pool nodes that may be automatically quarantined at once (0-100).")
 	fs.IntVar(&cfg.maxUnhealthyMin, "max-unhealthy-min", 1,
 		"Minimum number of quarantined nodes allowed even in small pools.")
 	fs.BoolVar(&cfg.autoClearHealthy, "auto-clear-healthy", false,
@@ -238,7 +240,9 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 	fs.BoolVar(&cfg.webhookAllowHTTP, "webhook-allow-http", false,
 		"Allow plain HTTP webhook URLs (HTTPS is required by default).")
 	fs.BoolVar(&cfg.webhookAllowPrivateIPs, "webhook-allow-private-ips", false,
-		"Allow webhook connections to loopback and private (RFC1918/ULA) IP addresses.")
+		"Allow webhook connections to loopback and private (RFC1918/ULA/CGNAT) IP addresses.")
+	fs.BoolVar(&cfg.webhookAllowProxy, "webhook-allow-proxy", false,
+		"Allow outbound webhook requests to honor HTTP_PROXY/HTTPS_PROXY environment variables.")
 	fs.StringVar(&cfg.webhookSecretFile, "webhook-secret-file", "",
 		"Optional file path containing the HMAC-SHA256 secret for webhook signing.")
 	fs.StringVar(&cfg.webhookAuthHeaderFile, "webhook-auth-header-file", "",
@@ -269,22 +273,11 @@ func parseFlags() managerConfig {
 }
 
 func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
-	if cfg.maxUnhealthyPercent < 0 || cfg.maxUnhealthyPercent > 100 {
-		return parsedConfig{}, fmt.Errorf(
-			"invalid flag max-unhealthy-percent=%d: must be between 0 and 100", cfg.maxUnhealthyPercent)
+	if err := validateNumericAndDurationFlags(cfg); err != nil {
+		return parsedConfig{}, err
 	}
-	if cfg.maxUnhealthyMin < 0 {
-		return parsedConfig{}, fmt.Errorf(
-			"invalid flag max-unhealthy-min=%d: must be >= 0", cfg.maxUnhealthyMin)
-	}
-	if cfg.kubeAPIQPS <= 0 || cfg.kubeAPIBurst <= 0 {
-		return parsedConfig{}, fmt.Errorf("invalid flags: kube-api-qps and kube-api-burst must be > 0")
-	}
-	if cfg.diagnosticMetricOperator != "" &&
-		cfg.diagnosticMetricOperator != nodehealth.MetricOperatorGTE &&
-		cfg.diagnosticMetricOperator != nodehealth.MetricOperatorLTE {
-		return parsedConfig{}, fmt.Errorf(
-			"invalid flag diagnostic-metric-operator=%q: must be gte or lte", cfg.diagnosticMetricOperator)
+	if err := validateDiagnosticFlags(cfg); err != nil {
+		return parsedConfig{}, err
 	}
 
 	condRules, err := nodehealth.ParseConditionRules(splitList(cfg.unhealthyConditions))
@@ -317,37 +310,17 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 	if err != nil {
 		return parsedConfig{}, fmt.Errorf("invalid flag diagnostic-extra-resources: %w", err)
 	}
-	for _, qf := range []struct {
-		name string
-		val  string
-	}{
-		{"diagnostic-cpu-limit", cfg.diagnosticCPULimit},
-		{"diagnostic-memory-limit", cfg.diagnosticMemoryLimit},
-		{"diagnostic-max-cpu-limit", cfg.diagnosticMaxCPULimit},
-		{"diagnostic-max-memory-limit", cfg.diagnosticMaxMemoryLimit},
-		{"diagnostic-max-tmp-size-limit", cfg.diagnosticMaxTmpSizeLimit},
-		{"diagnostic-max-shm-size", cfg.diagnosticMaxShmSize},
-		{"diagnostic-shm-size", cfg.diagnosticShmSize},
-	} {
-		if err := validateOptionalQuantity(qf.name, qf.val); err != nil {
-			return parsedConfig{}, err
-		}
-	}
-	if cfg.diagnosticRunAsUser < 0 {
-		return parsedConfig{}, fmt.Errorf("invalid flag diagnostic-run-as-user=%d: must be >= 0", cfg.diagnosticRunAsUser)
-	}
-	if rc := strings.TrimSpace(cfg.diagnosticRuntimeClassName); rc != "" {
-		if errs := validation.IsDNS1123Subdomain(rc); len(errs) > 0 {
-			return parsedConfig{}, fmt.Errorf(
-				"invalid flag diagnostic-runtime-class-name=%q: %s", rc, strings.Join(errs, "; "))
-		}
-	}
 
 	allowedPrefixes := splitList(cfg.allowedDiagnosticImagePrefixes)
 	diagImage := strings.TrimSpace(cfg.diagnosticImage)
-	if len(allowedPrefixes) > 0 && diagImage != "" && !matchesAllowedPrefix(diagImage, allowedPrefixes) {
-		return parsedConfig{}, fmt.Errorf(
-			"invalid flag diagnostic-image=%q: does not match any allowed-diagnostic-image-prefixes", diagImage)
+	if diagImage != "" {
+		if err := nodehealth.ValidateDiagnosticImage(cfg.diagnosticImage); err != nil {
+			return parsedConfig{}, fmt.Errorf("invalid flag diagnostic-image: %w", err)
+		}
+		if len(allowedPrefixes) > 0 && !nodehealth.MatchesAllowedImagePrefix(diagImage, allowedPrefixes) {
+			return parsedConfig{}, fmt.Errorf(
+				"invalid flag diagnostic-image=%q: does not match any allowed-diagnostic-image-prefixes", diagImage)
+		}
 	}
 
 	var diagCmd []string
@@ -366,6 +339,112 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 	}, nil
 }
 
+func validateNumericAndDurationFlags(cfg managerConfig) error {
+	if cfg.maxUnhealthyPercent < 0 || cfg.maxUnhealthyPercent > 100 {
+		return fmt.Errorf(
+			"invalid flag max-unhealthy-percent=%d: must be between 0 and 100", cfg.maxUnhealthyPercent)
+	}
+	if cfg.maxUnhealthyMin < 0 {
+		return fmt.Errorf("invalid flag max-unhealthy-min=%d: must be >= 0", cfg.maxUnhealthyMin)
+	}
+	unhealthyKey := strings.TrimSpace(cfg.unhealthyTaintKey)
+	suspectedKey := strings.TrimSpace(cfg.suspectedTaintKey)
+	if unhealthyKey == "" || suspectedKey == "" {
+		return fmt.Errorf("invalid flags: unhealthy-taint-key and suspected-taint-key must not be empty")
+	}
+	if unhealthyKey == suspectedKey {
+		return fmt.Errorf(
+			"invalid flags: unhealthy-taint-key and suspected-taint-key must be distinct (got %q)", unhealthyKey)
+	}
+	for _, d := range []struct {
+		name string
+		val  time.Duration
+		pos  bool
+	}{
+		{"report-ttl", cfg.reportTTL, false},
+		{"condition-hold-duration", cfg.conditionHoldDuration, false},
+		{"diagnostic-cooldown", cfg.diagnosticCooldown, false},
+		{"flapping-window", cfg.flappingWindow, false},
+		{"aggregation-window", cfg.aggregationWindow, true},
+		{"drain-timeout", cfg.drainTimeout, true},
+		{"webhook-timeout", cfg.webhookTimeout, true},
+	} {
+		if d.pos && d.val <= 0 {
+			return fmt.Errorf("invalid flag %s=%s: must be > 0", d.name, d.val)
+		}
+		if !d.pos && d.val < 0 {
+			return fmt.Errorf("invalid flag %s=%s: must be >= 0", d.name, d.val)
+		}
+	}
+	for _, n := range []struct {
+		name string
+		val  int
+		min  int
+	}{
+		{"max-diagnostics-per-window", cfg.maxDiagnosticsPerWindow, 0},
+		{"min-distinct-tasks", cfg.minDistinctTasks, 1},
+		{"diagnostic-gpu-count", cfg.diagnosticGPUCount, 0},
+		{"max-concurrent-reconciles", cfg.maxConcurrentReconciles, 1},
+		{"max-concurrent-drains", cfg.maxConcurrentDrains, 1},
+	} {
+		if n.val < n.min {
+			return fmt.Errorf("invalid flag %s=%d: must be >= %d", n.name, n.val, n.min)
+		}
+	}
+	if cfg.kubeAPIQPS <= 0 || cfg.kubeAPIBurst <= 0 {
+		return fmt.Errorf("invalid flags: kube-api-qps and kube-api-burst must be > 0")
+	}
+	return nil
+}
+
+func validateDiagnosticFlags(cfg managerConfig) error {
+	if cfg.diagnosticTimeoutSeconds < 0 || cfg.diagnosticTimeoutSeconds > 86400 {
+		return fmt.Errorf(
+			"invalid flag diagnostic-timeout-seconds=%d: must be between 0 and 86400",
+			cfg.diagnosticTimeoutSeconds)
+	}
+	if math.IsNaN(cfg.minMetricValue) || math.IsInf(cfg.minMetricValue, 0) {
+		return fmt.Errorf("invalid flag min-metric-value: must be finite")
+	}
+	if ns := strings.TrimSpace(cfg.diagnosticNamespace); ns == "" {
+		return fmt.Errorf("invalid flag diagnostic-namespace: must not be empty")
+	} else if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
+		return fmt.Errorf("invalid flag diagnostic-namespace=%q: %s", ns, strings.Join(errs, "; "))
+	}
+	if cfg.diagnosticMetricOperator != "" &&
+		cfg.diagnosticMetricOperator != nodehealth.MetricOperatorGTE &&
+		cfg.diagnosticMetricOperator != nodehealth.MetricOperatorLTE {
+		return fmt.Errorf(
+			"invalid flag diagnostic-metric-operator=%q: must be gte or lte", cfg.diagnosticMetricOperator)
+	}
+	for _, qf := range []struct {
+		name string
+		val  string
+	}{
+		{"diagnostic-cpu-limit", cfg.diagnosticCPULimit},
+		{"diagnostic-memory-limit", cfg.diagnosticMemoryLimit},
+		{"diagnostic-max-cpu-limit", cfg.diagnosticMaxCPULimit},
+		{"diagnostic-max-memory-limit", cfg.diagnosticMaxMemoryLimit},
+		{"diagnostic-max-tmp-size-limit", cfg.diagnosticMaxTmpSizeLimit},
+		{"diagnostic-max-shm-size", cfg.diagnosticMaxShmSize},
+		{"diagnostic-shm-size", cfg.diagnosticShmSize},
+	} {
+		if err := validateOptionalQuantity(qf.name, qf.val); err != nil {
+			return err
+		}
+	}
+	if cfg.diagnosticRunAsUser < 0 {
+		return fmt.Errorf("invalid flag diagnostic-run-as-user=%d: must be >= 0", cfg.diagnosticRunAsUser)
+	}
+	if rc := strings.TrimSpace(cfg.diagnosticRuntimeClassName); rc != "" {
+		if errs := validation.IsDNS1123Subdomain(rc); len(errs) > 0 {
+			return fmt.Errorf(
+				"invalid flag diagnostic-runtime-class-name=%q: %s", rc, strings.Join(errs, "; "))
+		}
+	}
+	return nil
+}
+
 func validateOptionalQuantity(flagName, raw string) error {
 	v := strings.TrimSpace(raw)
 	if v == "" || v == "0" {
@@ -379,15 +458,6 @@ func validateOptionalQuantity(flagName, raw string) error {
 		return fmt.Errorf("invalid flag %s=%q: must be non-negative", flagName, raw)
 	}
 	return nil
-}
-
-func matchesAllowedPrefix(image string, prefixes []string) bool {
-	for _, prefix := range prefixes {
-		if prefix != "" && strings.HasPrefix(image, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 func splitList(v string) []string {
