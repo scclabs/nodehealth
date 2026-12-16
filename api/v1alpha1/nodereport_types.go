@@ -68,6 +68,8 @@ type DiagnosticMetric struct {
 // NodeReportSpec describes a suspected or confirmed node fault report.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable after creation"
 // +kubebuilder:validation:XValidation:rule="self.action != 'Verify' || !self.skipDiagnostic",message="skipDiagnostic cannot be true when action is Verify"
+// +kubebuilder:validation:XValidation:rule="self.action != 'Verify' || (!has(self.taskRef) || size(self.taskRef) == 0)",message="taskRef cannot be set when action is Verify"
+// +kubebuilder:validation:XValidation:rule="self.action != 'Verify' || self.severity != 'Confirmed'",message="severity cannot be Confirmed when action is Verify"
 type NodeReportSpec struct {
 	// NodeName is the Kubernetes Node being reported.
 	// +kubebuilder:validation:MinLength=1
@@ -131,6 +133,9 @@ type NodeReportStatus struct {
 	DiagnosticJob string `json:"diagnosticJob,omitempty"`
 
 	// Metric holds the benchmark metric parsed from the diagnostic Job.
+	//
+	// Deprecated: use Metrics instead; Metric mirrors the final element of Metrics
+	// and is scheduled for removal in v1beta1.
 	Metric *DiagnosticMetric `json:"metric,omitempty"`
 
 	// Metrics holds all benchmark metrics parsed from the diagnostic Job.

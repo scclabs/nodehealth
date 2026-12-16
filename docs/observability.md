@@ -1,27 +1,35 @@
 # 监控指标与可观测性
 
-## 指标端点与内置模板
+## 指标端点、就绪探针与内置模板
 
 - **安全指标端点**：Helm Chart 默认在 `:8443` 暴露受 `TokenReview` / `SubjectAccessReview` 保护的 HTTPS Prometheus 指标（直接运行二进制时 `--metrics-bind-address` 默认为 `0` 关闭）。
-- **`ServiceMonitor`**：通过 `metrics.serviceMonitor.enabled=true` 启用，支持自定义 `interval`、`scrapeTimeout`、`additionalLabels` 及 `metrics.serviceMonitor.tlsConfig`（生产环境推荐配置 `caFile` 与 `serverName` 进行完整 TLS 校验）。
-- **`PrometheusRule`**：通过 `metrics.prometheusRule.enabled=true` 启用，内置 5 条生产告警规则：
+- **真实缓存同步就绪探针**：`/readyz` 在 Informer Cache 完成首次同步前返回 `503`，同步完成后返回 `200`（多副本选主场景下主备副本均会同步缓存并独立就绪）。
+- **`ServiceMonitor`**：通过 `metrics.serviceMonitor.enabled=true` 启用，支持自定义 `interval`、`scrapeTimeout`、`scheme`、`bearerTokenFile`、`additionalLabels` 及 `metrics.serviceMonitor.tlsConfig`（生产环境推荐配置 `caFile` 与 `serverName` 进行完整 TLS 校验）。
+- **`PrometheusRule`**：通过 `metrics.prometheusRule.enabled=true` 启用，内置 7 条生产告警规则：
   - `NodeHealthBudgetBlocked`（`critical`）：过去 15 分钟内触发爆炸半径熔断拦截
-  - `NodeHealthQuarantineBudgetNearLimit`（`warning`）：隔离节点数持续达到预算上限的 80%
+  - `NodeHealthQuarantineBudgetNearLimit`（`warning`）：任意节点池（按 `pool` 独立计算）隔离节点数持续达到该池预算上限的 80%
   - `NodeHealthHighDiagnosticFailureRate`（`warning`）：30 分钟内诊断确诊故障节点达到 3 台及以上
+  - `NodeHealthReportStuckDiagnosing`（`warning`）：存在 `NodeReport` 持续处于 `Diagnosing` 阶段超过 45 分钟
+  - `NodeHealthDrainTimeouts`（`warning`）：过去 30 分钟内发生安全驱逐超时（未强杀 Pod，需人工介入）
   - `NodeHealthNodeFlapping`（`warning`）：1 小时内检测到节点诊断频次震荡
   - `NodeHealthWebhookDrops`（`warning`）：15 分钟内存在因队列满被丢弃的 Webhook 通知
+- **Grafana Dashboard**：内置看板 JSON 位于 [charts/nodehealth/dashboards/nodehealth-overview.json](../charts/nodehealth/dashboards/nodehealth-overview.json)，可通过 `metrics.grafanaDashboard.enabled=true` 渲染为带 `grafana_dashboard: "1"` 标签的 `ConfigMap`。
 - **`PodDisruptionBudget`**：通过 `podDisruptionBudget.enabled=true` 启用（默认 `minAvailable: 1`），保障多副本部署时的滚动更新与节点维护可用性。
 
 ## Prometheus 指标清单
 
-所有实时水位 Gauge 均直接从 O(1) 内存计数器无锁采集，不扫描集群 `NodeList` 或 `NodeReportList`；`nodehealth_quarantine_actions_total` 的 `reason` 标签受内置白名单与动态基数上限（最多 64 个动态值，超出归一化为 `other`）保护，防止高基数 DoS。
+所有实时水位 Gauge 均直接从 O(1)/O(P) 内存计数器无锁采集，不扫描集群 `NodeList` 或 `NodeReportList`；`nodehealth_quarantine_actions_total` 的 `reason` 标签受内置白名单与动态基数上限（最多 64 个动态值，超出归一化为 `other`）保护，防止高基数 DoS；Per-Pool 指标的 `pool` 标签严格限定为已编译的 `NodeHealthPolicy` 名称（无策略时为 `default`）。
 
 | 指标名称 | 类型 | 标签 | 说明 |
 | --- | --- | --- | --- |
-| `nodehealth_quarantined_nodes` | Gauge | `state="unhealthy\|suspected"` | 当前带有隔离污点的节点数量 |
+| `nodehealth_build_info` | Gauge | `version,commit,go_version` | 控制器构建版本元数据（恒为 `1`） |
+| `nodehealth_quarantined_nodes` | Gauge | `state="unhealthy\|suspected"` | 当前带有隔离污点的节点总数（全受管池聚合） |
+| `nodehealth_pool_quarantined_nodes` | Gauge | `pool,state="unhealthy\|suspected"` | 按节点池与污点状态拆分的当前隔离节点数 |
+| `nodehealth_pool_nodes_total` | Gauge | — | 当前受管节点池内的节点总数（全受管池聚合） |
+| `nodehealth_pool_size` | Gauge | `pool` | 按节点池拆分的当前受管节点数量 |
+| `nodehealth_budget_limit` | Gauge | — | 当前爆炸半径熔断器允许同时隔离的聚合最大节点数 |
+| `nodehealth_pool_budget_limit` | Gauge | `pool` | 按节点池拆分的爆炸半径熔断预算上限 |
 | `nodehealth_reports` | Gauge | `phase="Pending\|BlockedByBudget\|Diagnosing\|Cleared\|ConfirmedUnhealthy"` | 当前各生命周期阶段的 `NodeReport` 数量 |
-| `nodehealth_pool_nodes_total` | Gauge | — | 当前受管节点池内的节点总数 |
-| `nodehealth_budget_limit` | Gauge | — | 当前爆炸半径熔断器允许同时隔离的最大节点数 |
 | `nodehealth_budget_blocks_total` | Counter | — | 因触达爆炸半径预算上限而被拦截的隔离尝试总数 |
 | `nodehealth_quarantine_actions_total` | Counter | `layer,action,reason,dry_run` | 按层级、动作、原因与演练标记统计的隔离动作总数 |
 | `nodehealth_diagnostics_total` | Counter | `verdict="cleared\|confirmed_unhealthy"` | 已完成的主动诊断判决总数 |

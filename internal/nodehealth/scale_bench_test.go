@@ -125,23 +125,6 @@ func makeBenchReports(n int, now time.Time) []client.Object {
 
 func BenchmarkQuarantineBudget_CanQuarantine(b *testing.B) {
 	for _, n := range []int{100, 10000} {
-		b.Run(fmt.Sprintf("%d_nodes_scan_fallback", n), func(b *testing.B) {
-			s := benchScheme(b)
-			nodes := makeHeavyNodes(n)
-			c := fake.NewClientBuilder().WithScheme(s).WithObjects(nodes...).Build()
-			budget := QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1}
-			target := nodes[n-1].(*corev1.Node)
-			ctx := context.Background()
-
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				ok, _, err := budget.CanQuarantine(ctx, c, target)
-				if err != nil || !ok {
-					b.Fatalf("unexpected result: ok=%v err=%v", ok, err)
-				}
-			}
-		})
 		b.Run(fmt.Sprintf("%d_nodes_tracker_o1", n), func(b *testing.B) {
 			nodes := makeHeavyNodes(n)
 			tracker := NewPoolTracker(nil, DefaultUnhealthyTaintKey, DefaultSuspectedTaintKey)
@@ -150,12 +133,11 @@ func BenchmarkQuarantineBudget_CanQuarantine(b *testing.B) {
 			}
 			budget := QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1, Tracker: tracker}
 			target := nodes[n-1].(*corev1.Node)
-			ctx := context.Background()
 
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				ok, _, err := budget.CanQuarantine(ctx, nil, target)
+				ok, _, err := budget.CanQuarantine(target)
 				if err != nil || !ok {
 					b.Fatalf("unexpected result: ok=%v err=%v", ok, err)
 				}
@@ -172,10 +154,16 @@ func BenchmarkNodeCondition_HeartbeatSteadyState(b *testing.B) {
 			nodes := makeHeavyNodes(n)
 			c := fake.NewClientBuilder().WithScheme(s).WithObjects(nodes...).Build()
 			rules, _ := ParseConditionRules([]string{testXidTrueCond, "RDMALinkDown=True", testGPUHealthyFalseCond})
-			r := &NodeConditionReconciler{
-				Client:              c,
+			store := NewStaticPolicyStore(ResolvedPolicy{
 				UnhealthyConditions: rules,
 				Budget:              QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+			})
+			for _, obj := range nodes {
+				store.UpdateNode(obj.(*corev1.Node))
+			}
+			r := &NodeConditionReconciler{
+				Client:   c,
+				Policies: store,
 			}
 			ctx := context.Background()
 			req := ctrl.Request{Name: nodes[n-1].GetName()}
@@ -191,7 +179,7 @@ func BenchmarkNodeCondition_HeartbeatSteadyState(b *testing.B) {
 		b.Run(fmt.Sprintf("%d_nodes_predicate_filtered", n), func(b *testing.B) {
 			nodes := makeHeavyNodes(n)
 			rules, _ := ParseConditionRules([]string{testXidTrueCond, "RDMALinkDown=True", testGPUHealthyFalseCond})
-			r := &NodeConditionReconciler{UnhealthyConditions: rules}
+			r := &NodeConditionReconciler{Policies: NewStaticPolicyStore(ResolvedPolicy{UnhealthyConditions: rules})}
 			pred := r.EventPredicate()
 			oldNode := nodes[n-1].(*corev1.Node)
 			newNode := oldNode.DeepCopy()
@@ -273,10 +261,8 @@ func BenchmarkMetricsCollector(b *testing.B) {
 			}
 			reg := prometheus.NewRegistry()
 			reg.MustRegister(&metrics.Collector{
-				NodeStats:         poolTracker,
-				ReportStats:       repTracker,
-				UnhealthyTaintKey: DefaultUnhealthyTaintKey,
-				SuspectedTaintKey: DefaultSuspectedTaintKey,
+				NodeStats:   poolTracker,
+				ReportStats: repTracker,
 			})
 
 			b.ReportAllocs()
@@ -449,7 +435,7 @@ func BenchmarkPolicyStoreResolve100k(b *testing.B) {
 	}
 }
 
-func BenchmarkParseDiagnosticMetric(b *testing.B) {
+func BenchmarkParseAllDiagnosticMetrics(b *testing.B) {
 	var sb strings.Builder
 	for i := range 500 {
 		fmt.Fprintf(&sb, "# %10d  %10d  float  sum  -1  0.00  185.12  184.90  0  0.00  186.00  185.50  0\n", 8<<20, i)
@@ -460,9 +446,9 @@ func BenchmarkParseDiagnosticMetric(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		m, ok := ParseDiagnosticMetric(payload)
-		if !ok || m.Value != "185.5" {
-			b.Fatalf("unexpected parse: %+v ok=%v", m, ok)
+		ms := ParseAllDiagnosticMetrics(payload)
+		if len(ms) != 1 || ms[0].Value != "185.5" {
+			b.Fatalf("unexpected parse: %+v", ms)
 		}
 	}
 }

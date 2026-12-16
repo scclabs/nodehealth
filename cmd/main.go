@@ -19,10 +19,13 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
@@ -49,6 +52,7 @@ import (
 	"github.com/scclabs/nodehealth/internal/metrics"
 	"github.com/scclabs/nodehealth/internal/nodehealth"
 	"github.com/scclabs/nodehealth/internal/notify"
+	"github.com/scclabs/nodehealth/internal/version"
 )
 
 var (
@@ -63,12 +67,14 @@ func init() {
 }
 
 type managerConfig struct {
+	showVersion                    bool
 	metricsAddr                    string
 	secureMetrics                  bool
 	enableHTTP2                    bool
 	probeAddr                      string
 	enableLeaderElection           bool
 	leaderElectionID               string
+	shardSelectorStr               string
 	unhealthyConditions            string
 	unhealthyTaintKey              string
 	suspectedTaintKey              string
@@ -76,6 +82,7 @@ type managerConfig struct {
 	maxUnhealthyPercent            int
 	maxUnhealthyMin                int
 	autoClearHealthy               bool
+	enableAutoVerify               bool
 	allowControlPlane              bool
 	dryRun                         bool
 	reportTTL                      time.Duration
@@ -112,6 +119,7 @@ type managerConfig struct {
 	webhookAllowHTTP               bool
 	webhookAllowPrivateIPs         bool
 	webhookSecretFile              string
+	webhookAuthHeaderFile          string
 	webhookEvents                  string
 	webhookTimeout                 time.Duration
 	maxConcurrentReconciles        int
@@ -122,12 +130,14 @@ type managerConfig struct {
 type parsedConfig struct {
 	condRules            []nodehealth.ConditionRule
 	poolSel              labels.Selector
+	shardSel             labels.Selector
 	extraRes             corev1.ResourceList
 	diagCmd              []string
 	allowedImagePrefixes []string
 }
 
 func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
+	fs.BoolVar(&cfg.showVersion, "version", false, "Print version information and exit.")
 	fs.StringVar(&cfg.metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to (:8443 for HTTPS, :8080 for HTTP, or 0 to disable).")
 	fs.BoolVar(&cfg.secureMetrics, "metrics-secure", true,
@@ -137,6 +147,9 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 	fs.BoolVar(&cfg.enableLeaderElection, "leader-elect", false, "Enable leader election.")
 	fs.StringVar(&cfg.leaderElectionID, "leader-election-id", "nodehealth.scclabs.dev",
 		"Leader election lock identifier.")
+	fs.StringVar(&cfg.shardSelectorStr, "shard-selector", "",
+		"Optional Node label selector restricting the Informer cache to one horizontal shard "+
+			"(e.g. 'topology.kubernetes.io/zone=az-a').")
 	fs.StringVar(&cfg.unhealthyConditions, "unhealthy-conditions", "GPUXidError=True,RDMALinkDown=True,GPUHealthy=False",
 		"Comma-separated deterministic NodeConditions that trigger permanent quarantine.")
 	fs.StringVar(&cfg.unhealthyTaintKey, "unhealthy-taint-key", nodehealth.DefaultUnhealthyTaintKey,
@@ -151,6 +164,9 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"Minimum number of quarantined nodes allowed even in small pools.")
 	fs.BoolVar(&cfg.autoClearHealthy, "auto-clear-healthy", false,
 		"Automatically remove unhealthy-taint-key when deterministic unhealthy conditions clear.")
+	fs.BoolVar(&cfg.enableAutoVerify, "enable-auto-verify", false,
+		"Automatically create action=Verify NodeReports for unhealthy nodes with "+
+			"nodehealth.scclabs.dev/auto-verify=true.")
 	fs.BoolVar(&cfg.allowControlPlane, "allow-control-plane", false,
 		"Allow quarantining control-plane/master nodes (disabled by default for cluster safety).")
 	fs.BoolVar(&cfg.dryRun, "dry-run", false,
@@ -224,8 +240,11 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"Allow webhook connections to loopback and private (RFC1918/ULA) IP addresses.")
 	fs.StringVar(&cfg.webhookSecretFile, "webhook-secret-file", "",
 		"Optional file path containing the HMAC-SHA256 secret for webhook signing.")
+	fs.StringVar(&cfg.webhookAuthHeaderFile, "webhook-auth-header-file", "",
+		"Optional file path containing the Authorization HTTP header value for webhook requests.")
 	fs.StringVar(&cfg.webhookEvents, "webhook-events", "",
-		"Comma-separated event names to deliver via webhook (defaults to quarantine/budget/diagnostic/drain events).")
+		"Comma-separated event names to deliver via webhook "+
+			"(defaults to quarantine/budget/diagnostic/drain/recovery/flapping events).")
 	fs.DurationVar(&cfg.webhookTimeout, "webhook-timeout", notify.DefaultTimeout,
 		"HTTP timeout for webhook delivery requests.")
 	fs.IntVar(&cfg.maxConcurrentReconciles, "max-concurrent-reconciles", 4,
@@ -280,6 +299,14 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 		}
 	}
 
+	var shardSel labels.Selector
+	if strings.TrimSpace(cfg.shardSelectorStr) != "" {
+		shardSel, err = labels.Parse(cfg.shardSelectorStr)
+		if err != nil {
+			return parsedConfig{}, fmt.Errorf("invalid flag shard-selector: %w", err)
+		}
+	}
+
 	extraRes, err := nodehealth.ParseResourceMap(splitList(cfg.diagnosticExtraResources))
 	if err != nil {
 		return parsedConfig{}, fmt.Errorf("invalid flag diagnostic-extra-resources: %w", err)
@@ -312,6 +339,7 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 	return parsedConfig{
 		condRules:            condRules,
 		poolSel:              poolSel,
+		shardSel:             shardSel,
 		extraRes:             extraRes,
 		diagCmd:              diagCmd,
 		allowedImagePrefixes: allowedPrefixes,
@@ -351,6 +379,7 @@ func buildNotifier(cfg managerConfig) (notify.Notifier, *notify.WebhookNotifier)
 		AllowHTTP:       cfg.webhookAllowHTTP,
 		AllowPrivateIPs: cfg.webhookAllowPrivateIPs,
 		SecretFile:      strings.TrimSpace(cfg.webhookSecretFile),
+		AuthHeaderFile:  strings.TrimSpace(cfg.webhookAuthHeaderFile),
 		Events:          splitList(cfg.webhookEvents),
 		Timeout:         cfg.webhookTimeout,
 		ClusterName:     strings.TrimSpace(cfg.clusterName),
@@ -368,7 +397,7 @@ func buildNotifier(cfg managerConfig) (notify.Notifier, *notify.WebhookNotifier)
 	return webhookNotifier, webhookNotifier
 }
 
-func buildManagerOptions(cfg managerConfig) ctrl.Options {
+func buildManagerOptions(cfg managerConfig, shardSel labels.Selector) ctrl.Options {
 	var tlsOpts []func(*tls.Config)
 	if !cfg.enableHTTP2 {
 		tlsOpts = append(tlsOpts, func(c *tls.Config) {
@@ -392,6 +421,13 @@ func buildManagerOptions(cfg managerConfig) ctrl.Options {
 		leaderElectionID = "nodehealth.scclabs.dev"
 	}
 
+	nodeCacheCfg := cache.ByObject{
+		Transform: nodehealth.TransformNodeForCache,
+	}
+	if shardSel != nil {
+		nodeCacheCfg.Label = shardSel
+	}
+
 	return ctrl.Options{
 		Scheme:                        scheme,
 		Metrics:                       metricsOpts,
@@ -402,9 +438,7 @@ func buildManagerOptions(cfg managerConfig) ctrl.Options {
 		Cache: cache.Options{
 			DefaultTransform: nodehealth.TransformStripHeavyMetadata,
 			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Node{}: {
-					Transform: nodehealth.TransformNodeForCache,
-				},
+				&corev1.Node{}: nodeCacheCfg,
 				&corev1.Pod{}: {
 					Namespaces: map[string]cache.Config{cfg.diagnosticNamespace: {}},
 					Label:      diagSelector,
@@ -450,23 +484,17 @@ func registerTrackerHandlers(
 func setupControllers(
 	mgr ctrl.Manager,
 	cfg managerConfig,
-	parsed parsedConfig,
-	budget nodehealth.QuarantineBudget,
 	policyStore *nodehealth.PolicyStore,
 	notifier notify.Notifier,
 	podLogReader nodehealth.PodLogReader,
 ) {
 	if err := (&nodehealth.NodeConditionReconciler{
 		Client:                  mgr.GetClient(),
-		UnhealthyConditions:     parsed.condRules,
-		ConditionHoldDuration:   cfg.conditionHoldDuration,
+		Policies:                policyStore,
 		UnhealthyTaintKey:       cfg.unhealthyTaintKey,
-		PoolSelector:            parsed.poolSel,
-		Budget:                  budget,
-		AutoClearHealthy:        cfg.autoClearHealthy,
 		AllowControlPlane:       cfg.allowControlPlane,
 		DryRun:                  cfg.dryRun,
-		Policies:                policyStore,
+		EnableAutoVerify:        cfg.enableAutoVerify,
 		Notifier:                notifier,
 		MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
@@ -475,40 +503,20 @@ func setupControllers(
 	}
 
 	if err := (&nodehealth.NodeReportReconciler{
-		Client:                     mgr.GetClient(),
-		APIReader:                  mgr.GetAPIReader(),
-		Scheme:                     mgr.GetScheme(),
-		LogReader:                  podLogReader,
-		MinDistinctTasks:           cfg.minDistinctTasks,
-		AggregationWindow:          cfg.aggregationWindow,
-		UnhealthyConditions:        parsed.condRules,
-		UnhealthyTaintKey:          cfg.unhealthyTaintKey,
-		SuspectedTaintKey:          cfg.suspectedTaintKey,
-		PoolSelector:               parsed.poolSel,
-		AllowControlPlane:          cfg.allowControlPlane,
-		DryRun:                     cfg.dryRun,
-		ReportTTL:                  cfg.reportTTL,
-		DiagnosticCooldown:         cfg.diagnosticCooldown,
-		FlappingWindow:             cfg.flappingWindow,
-		MaxDiagnosticsPerWindow:    cfg.maxDiagnosticsPerWindow,
-		Budget:                     budget,
-		Policies:                   policyStore,
-		Notifier:                   notifier,
-		DiagnosticNamespace:        cfg.diagnosticNamespace,
-		DiagnosticImage:            cfg.diagnosticImage,
-		DiagnosticCommand:          parsed.diagCmd,
-		DiagnosticGPUCount:         int32(cfg.diagnosticGPUCount),
-		DiagnosticRuntimeClassName: strings.TrimSpace(cfg.diagnosticRuntimeClassName),
-		DiagnosticTimeoutSeconds:   cfg.diagnosticTimeoutSeconds,
-		DiagnosticShmSize:          cfg.diagnosticShmSize,
-		DiagnosticExtraResources:   parsed.extraRes,
-		DiagnosticAllowIPCLock:     cfg.diagnosticAllowIPCLock,
-		DiagnosticHostNetwork:      cfg.diagnosticHostNetwork,
-		DiagnosticImagePullSecrets: splitList(cfg.diagnosticImagePullSecrets),
-		MetricOperator:             cfg.diagnosticMetricOperator,
-		ExtraTolerationKeys:        splitList(cfg.extraTolerationKeys),
-		MinMetricValue:             cfg.minMetricValue,
-		MaxConcurrentReconciles:    cfg.maxConcurrentReconciles,
+		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		Scheme:                  mgr.GetScheme(),
+		LogReader:               podLogReader,
+		Policies:                policyStore,
+		UnhealthyTaintKey:       cfg.unhealthyTaintKey,
+		SuspectedTaintKey:       cfg.suspectedTaintKey,
+		AllowControlPlane:       cfg.allowControlPlane,
+		DiagnosticNamespace:     cfg.diagnosticNamespace,
+		ExtraTolerationKeys:     splitList(cfg.extraTolerationKeys),
+		DryRun:                  cfg.dryRun,
+		ReportTTL:               cfg.reportTTL,
+		Notifier:                notifier,
+		MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-reports")
 		os.Exit(1)
@@ -528,23 +536,12 @@ func setupControllers(
 			PodReader:               mgr.GetAPIReader(),
 			Policies:                policyStore,
 			UnhealthyTaintKey:       cfg.unhealthyTaintKey,
-			PoolSelector:            parsed.poolSel,
 			AllowControlPlane:       cfg.allowControlPlane,
 			MaxConcurrentDrains:     cfg.maxConcurrentDrains,
 			DrainTimeout:            cfg.drainTimeout,
 			SkipNamespaces:          splitList(cfg.drainSkipNamespaces),
+			Notifier:                notifier,
 			MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
-			OnDrained: func(nodeName, result, msg string) {
-				if result == "succeeded" {
-					notifier.Notify(notify.EventPayload{
-						Event:   notify.EventNodeDrained,
-						Node:    nodeName,
-						Layer:   "L3",
-						Reason:  "NodeDrained",
-						Message: msg,
-					})
-				}
-			},
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-drain")
 			os.Exit(1)
@@ -552,8 +549,40 @@ func setupControllers(
 	}
 }
 
+type cacheSyncRunnable struct {
+	cache  cache.Cache
+	synced *atomic.Bool
+}
+
+func (r cacheSyncRunnable) Start(ctx context.Context) error {
+	if r.cache.WaitForCacheSync(ctx) {
+		r.synced.Store(true)
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func (r cacheSyncRunnable) NeedLeaderElection() bool { return false }
+
+func registerCacheReadyProbe(mgr ctrl.Manager) error {
+	var cacheSynced atomic.Bool
+	if err := mgr.Add(cacheSyncRunnable{cache: mgr.GetCache(), synced: &cacheSynced}); err != nil {
+		return err
+	}
+	return mgr.AddReadyzCheck("readyz", func(_ *http.Request) error {
+		if !cacheSynced.Load() {
+			return errors.New("informer cache not yet synced")
+		}
+		return nil
+	})
+}
+
 func main() {
 	cfg := parseFlags()
+	if cfg.showVersion {
+		fmt.Println(version.String())
+		return
+	}
 	parsed, err := validateAndParseConfig(cfg)
 	if err != nil {
 		setupLog.Error(err, "Invalid manager configuration")
@@ -565,7 +594,7 @@ func main() {
 	restCfg.QPS = float32(cfg.kubeAPIQPS)
 	restCfg.Burst = cfg.kubeAPIBurst
 
-	mgr, err := ctrl.NewManager(restCfg, buildManagerOptions(cfg))
+	mgr, err := ctrl.NewManager(restCfg, buildManagerOptions(cfg, parsed.shardSel))
 	if err != nil {
 		setupLog.Error(err, "Failed to start nodehealth manager")
 		os.Exit(1)
@@ -596,6 +625,9 @@ func main() {
 		UnhealthyConditions:     parsed.condRules,
 		ConditionHoldDuration:   cfg.conditionHoldDuration,
 		AutoClearHealthy:        cfg.autoClearHealthy,
+		DrainEnabled:            cfg.enableDrain,
+		DrainTimeout:            cfg.drainTimeout,
+		DrainSkipNamespaces:     splitList(cfg.drainSkipNamespaces),
 		Budget:                  budget,
 		MinDistinctTasks:        cfg.minDistinctTasks,
 		AggregationWindow:       cfg.aggregationWindow,
@@ -610,6 +642,7 @@ func main() {
 			RuntimeClassName:    strings.TrimSpace(cfg.diagnosticRuntimeClassName),
 			CPULimit:            cfg.diagnosticCPULimit,
 			MemoryLimit:         cfg.diagnosticMemoryLimit,
+			TmpSizeLimit:        nodehealth.DefaultTmpSizeLimit,
 			ShmSize:             cfg.diagnosticShmSize,
 			ExtraResources:      parsed.extraRes,
 			AllowIPCLock:        cfg.diagnosticAllowIPCLock,
@@ -624,12 +657,13 @@ func main() {
 	policyStore.SetSecurityConfig(nodehealth.PolicySecurityConfig{
 		AllowHostNetwork:     cfg.diagnosticHostNetwork,
 		AllowIPCLock:         cfg.diagnosticAllowIPCLock,
+		EnableDrain:          cfg.enableDrain,
 		AllowedImagePrefixes: parsed.allowedImagePrefixes,
 	})
 	reportTracker := nodehealth.NewReportTracker()
 
 	registerTrackerHandlers(mgr, policyStore, reportTracker)
-	metrics.Register(mgr.GetCache(), policyStore, reportTracker, cfg.unhealthyTaintKey, cfg.suspectedTaintKey)
+	metrics.Register(policyStore, reportTracker)
 
 	kubeCfg := rest.CopyConfig(mgr.GetConfig())
 	kubeCfg.ContentType = runtime.ContentTypeProtobuf
@@ -650,23 +684,26 @@ func main() {
 		return string(raw), nil
 	}
 
-	setupControllers(mgr, cfg, parsed, budget, policyStore, notifier, podLogReader)
+	setupControllers(mgr, cfg, policyStore, notifier, podLogReader)
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	if err := registerCacheReadyProbe(mgr); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
 	}
 
 	setupLog.Info("Starting nodehealth manager",
+		"version", version.Version,
+		"commit", version.Commit,
 		"unhealthyConditions", cfg.unhealthyConditions,
 		"maxUnhealthyPercent", cfg.maxUnhealthyPercent,
 		"minDistinctTasks", cfg.minDistinctTasks,
 		"dryRun", cfg.dryRun,
-		"enableDrain", cfg.enableDrain)
+		"enableDrain", cfg.enableDrain,
+		"enableAutoVerify", cfg.enableAutoVerify)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run nodehealth manager")
 		os.Exit(1)

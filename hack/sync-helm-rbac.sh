@@ -71,9 +71,11 @@ rules:
 EOF
   printf '%s\n' "$ns_rules"
   cat <<'EOF'
+{{- if .Values.leaderElection }}
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

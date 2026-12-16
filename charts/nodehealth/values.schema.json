@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "NodeHealth Helm Values",
+  "type": "object",
+  "properties": {
+    "replicaCount": { "type": "integer", "minimum": 1 },
+    "leaderElection": { "type": "boolean" },
+    "leaderElectionID": { "type": "string", "minLength": 1 },
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" },
+        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "priorityClassName": { "type": "string" },
+    "podAnnotations": { "type": "object" },
+    "podLabels": { "type": "object" },
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "secure": { "type": "boolean" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "serviceMonitor": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "interval": { "type": "string" },
+            "scrapeTimeout": { "type": "string" },
+            "scheme": { "type": "string", "enum": ["", "http", "https"] },
+            "bearerTokenFile": { "type": "string" }
+          }
+        },
+        "prometheusRule": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        },
+        "grafanaDashboard": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "controller": {
+      "type": "object",
+      "properties": {
+        "maxUnhealthyPercent": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "maxUnhealthyMin": { "type": "integer", "minimum": 0 },
+        "autoClearHealthy": { "type": "boolean" },
+        "enableAutoVerify": { "type": "boolean" },
+        "allowControlPlane": { "type": "boolean" },
+        "dryRun": { "type": "boolean" },
+        "shardSelector": { "type": "string" },
+        "minDistinctTasks": { "type": "integer", "minimum": 1 },
+        "diagnosticGPUCount": { "type": "integer", "minimum": 0 },
+        "diagnosticTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+        "diagnosticAllowIPCLock": { "type": "boolean" },
+        "diagnosticHostNetwork": { "type": "boolean" },
+        "diagnosticMetricOperator": { "type": "string", "enum": ["gte", "lte"] },
+        "maxDiagnosticsPerWindow": { "type": "integer", "minimum": 0 },
+        "diagnosticRuntimeClassName": { "type": "string" },
+        "maxConcurrentReconciles": { "type": "integer", "minimum": 1 },
+        "kubeAPIQPS": { "type": "number", "exclusiveMinimum": 0 },
+        "kubeAPIBurst": { "type": "integer", "minimum": 1 },
+        "drain": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "maxConcurrentDrains": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "webhook": {
+          "type": "object",
+          "properties": {
+            "url": { "type": "string" },
+            "allowHTTP": { "type": "boolean" },
+            "allowPrivateIPs": { "type": "boolean" },
+            "secretName": { "type": "string" },
+            "secretKey": { "type": "string" },
+            "authHeaderSecretName": { "type": "string" },
+            "authHeaderSecretKey": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

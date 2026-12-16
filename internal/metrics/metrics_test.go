@@ -182,6 +182,7 @@ type stubNodeStats struct {
 	suspected   int
 	totalNodes  int
 	budgetLimit int
+	snapshots   []PoolSnapshot
 }
 
 func (s stubNodeStats) QuarantinedNodeCounts() (int, int) {
@@ -192,29 +193,17 @@ func (s stubNodeStats) PoolCapacity() (int, int) {
 	return s.totalNodes, s.budgetLimit
 }
 
-type stubMapReportStats struct {
+func (s stubNodeStats) PoolSnapshots() []PoolSnapshot {
+	return s.snapshots
+}
+
+type stubReportStats struct {
 	counts map[nhv1alpha1.NodeReportPhase]int
 	calls  int
 }
 
-func (s *stubMapReportStats) ReportPhaseCounts() map[nhv1alpha1.NodeReportPhase]int {
+func (s *stubReportStats) ReportPhaseCount(phase nhv1alpha1.NodeReportPhase) int {
 	s.calls++
-	return s.counts
-}
-
-type stubFastReportStats struct {
-	counts       map[nhv1alpha1.NodeReportPhase]int
-	fastCalls    int
-	fallbackCall int
-}
-
-func (s *stubFastReportStats) ReportPhaseCounts() map[nhv1alpha1.NodeReportPhase]int {
-	s.fallbackCall++
-	return s.counts
-}
-
-func (s *stubFastReportStats) ReportPhaseCount(phase nhv1alpha1.NodeReportPhase) int {
-	s.fastCalls++
 	return s.counts[phase]
 }
 
@@ -249,6 +238,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(
+		BuildInfo,
 		BudgetBlocksTotal,
 		DiagnosticsTotal,
 		QuarantineActionsTotal,
@@ -260,8 +250,20 @@ func TestRegisteredMetricNames(t *testing.T) {
 		WebhookEventsTotal,
 		WebhookDroppedTotal,
 		&Collector{
-			NodeStats: stubNodeStats{unhealthy: 1, suspected: 2, totalNodes: 10, budgetLimit: 2},
-			ReportStats: &stubFastReportStats{
+			NodeStats: stubNodeStats{
+				unhealthy:   1,
+				suspected:   2,
+				totalNodes:  10,
+				budgetLimit: 2,
+				snapshots: []PoolSnapshot{{
+					Pool:        "h100-pool",
+					TotalNodes:  10,
+					BudgetLimit: 2,
+					Unhealthy:   1,
+					Suspected:   2,
+				}},
+			},
+			ReportStats: &stubReportStats{
 				counts: map[nhv1alpha1.NodeReportPhase]int{nhv1alpha1.ReportPhasePending: 1},
 			},
 		},
@@ -288,8 +290,8 @@ func TestRegisteredMetricNames(t *testing.T) {
 	}
 }
 
-func TestCollectorFastReportStatsProvider(t *testing.T) {
-	fast := &stubFastReportStats{
+func TestCollectorPerPoolAndReportStatsProvider(t *testing.T) {
+	reports := &stubReportStats{
 		counts: map[nhv1alpha1.NodeReportPhase]int{
 			nhv1alpha1.ReportPhasePending:            2,
 			nhv1alpha1.ReportPhaseBlockedByBudget:    1,
@@ -301,19 +303,25 @@ func TestCollectorFastReportStatsProvider(t *testing.T) {
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(&Collector{
-		NodeStats:   stubNodeStats{unhealthy: 3, suspected: 1, totalNodes: 40, budgetLimit: 2},
-		ReportStats: fast,
+		NodeStats: stubNodeStats{
+			unhealthy:   3,
+			suspected:   1,
+			totalNodes:  40,
+			budgetLimit: 2,
+			snapshots: []PoolSnapshot{
+				{Pool: "h100", TotalNodes: 20, BudgetLimit: 1, Unhealthy: 2, Suspected: 0},
+				{Pool: "a100", TotalNodes: 20, BudgetLimit: 1, Unhealthy: 1, Suspected: 1},
+			},
+		},
+		ReportStats: reports,
 	})
 
 	mfs, err := reg.Gather()
 	if err != nil {
-		t.Fatalf("gather fast collector: %v", err)
+		t.Fatalf("gather collector: %v", err)
 	}
-	if fast.fastCalls != len(allReportPhases) {
-		t.Fatalf("fast ReportPhaseCount calls = %d, want %d", fast.fastCalls, len(allReportPhases))
-	}
-	if fast.fallbackCall != 0 {
-		t.Fatalf("fallback ReportPhaseCounts calls = %d, want 0", fast.fallbackCall)
+	if reports.calls != len(allReportPhases) {
+		t.Fatalf("ReportPhaseCount calls = %d, want %d", reports.calls, len(allReportPhases))
 	}
 
 	byName := make(map[string]*dto.MetricFamily, len(mfs))
@@ -333,28 +341,22 @@ func TestCollectorFastReportStatsProvider(t *testing.T) {
 			}
 		}
 	}
-	for phase, want := range fast.counts {
+	for phase, want := range reports.counts {
 		if got := gotPhases[phase]; got != float64(want) {
 			t.Errorf("nodehealth_reports{phase=%q} = %v, want %d", phase, got, want)
 		}
 	}
 
-	// Verify fallback path when ReportStats does not implement FastReportStatsProvider.
-	fallback := &stubMapReportStats{
-		counts: map[nhv1alpha1.NodeReportPhase]int{
-			nhv1alpha1.ReportPhaseDiagnosing: 7,
-		},
+	poolSizeMF := byName["nodehealth_pool_size"]
+	if poolSizeMF == nil || len(poolSizeMF.GetMetric()) != 2 {
+		t.Fatalf("expected 2 nodehealth_pool_size series, got %v", poolSizeMF)
 	}
-	regFallback := prometheus.NewRegistry()
-	regFallback.MustRegister(&Collector{ReportStats: fallback})
-	mfsFallback, err := regFallback.Gather()
-	if err != nil {
-		t.Fatalf("gather fallback collector: %v", err)
+	poolQuarantinedMF := byName["nodehealth_pool_quarantined_nodes"]
+	if poolQuarantinedMF == nil || len(poolQuarantinedMF.GetMetric()) != 4 {
+		t.Fatalf("expected 4 nodehealth_pool_quarantined_nodes series, got %v", poolQuarantinedMF)
 	}
-	if fallback.calls != 1 {
-		t.Fatalf("fallback ReportPhaseCounts calls = %d, want 1", fallback.calls)
-	}
-	if len(mfsFallback) != 1 || mfsFallback[0].GetName() != "nodehealth_reports" {
-		t.Fatalf("unexpected fallback metric families: %v", mfsFallback)
+	poolLimitMF := byName["nodehealth_pool_budget_limit"]
+	if poolLimitMF == nil || len(poolLimitMF.GetMetric()) != 2 {
+		t.Fatalf("expected 2 nodehealth_pool_budget_limit series, got %v", poolLimitMF)
 	}
 }

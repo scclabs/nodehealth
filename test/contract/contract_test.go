@@ -58,6 +58,7 @@ func run(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, "Failed to start envtest:", err)
 		return 1
 	}
+	envCfg = cfg
 	defer func() { _ = env.Stop() }()
 
 	s := runtime.NewScheme()
@@ -209,6 +210,26 @@ func TestNodeReportActionValidationAndImmutability(t *testing.T) {
 		t.Fatalf("expected Invalid error for action=Verify with skipDiagnostic=true, got %v", err)
 	}
 
+	// action: Verify with taskRef or severity=Confirmed is rejected by CEL validation.
+	badVerifyTaskRef := makeUnstructured(kindNodeReport, "action-verify-taskref", map[string]any{
+		fieldNodeName: nodeGN10,
+		fieldReason:   reasonPostRepairVerify,
+		fieldAction:   string(nhv1alpha1.ActionVerify),
+		"taskRef":     "ml/job-1",
+	})
+	if err := k8sClient.Create(ctx(t), badVerifyTaskRef); err == nil || !apierrors.IsInvalid(err) {
+		t.Fatalf("expected Invalid error for action=Verify with taskRef, got %v", err)
+	}
+	badVerifySeverity := makeUnstructured(kindNodeReport, "action-verify-confirmed", map[string]any{
+		fieldNodeName: nodeGN10,
+		fieldReason:   reasonPostRepairVerify,
+		fieldAction:   string(nhv1alpha1.ActionVerify),
+		"severity":    string(nhv1alpha1.SeverityConfirmed),
+	})
+	if err := k8sClient.Create(ctx(t), badVerifySeverity); err == nil || !apierrors.IsInvalid(err) {
+		t.Fatalf("expected Invalid error for action=Verify with severity=Confirmed, got %v", err)
+	}
+
 	// Invalid action enum value is rejected.
 	badAction := makeUnstructured(kindNodeReport, "action-invalid", map[string]any{
 		fieldNodeName: nodeGN10,
@@ -307,28 +328,41 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 		}
 	}
 
-	// Diagnostic profile with shell-free args is accepted.
+	// Diagnostic profile with shell-free args, env, metricRules, per-pool dryRun/drain is accepted.
 	argsPol := &nhv1alpha1.NodeHealthPolicy{
 		Name: "policy-with-args",
 		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			DryRun: new(true),
+			Drain: &nhv1alpha1.DrainSpec{
+				Enabled:        new(false),
+				Timeout:        &metav1.Duration{Duration: 15 * time.Minute},
+				SkipNamespaces: []string{"kube-system"},
+			},
 			Diagnostics: &nhv1alpha1.DiagnosticsSpec{
 				DefaultProfile: "nccl-args",
 				Profiles: []nhv1alpha1.DiagnosticProfile{
 					{
-						Name:             "nccl-args",
-						Image:            "nccl-bench:v1",
-						Command:          []string{"/usr/local/bin/all_reduce_perf"},
-						Args:             []string{"-b", "8M"},
-						RuntimeClassName: "nvidia",
-						CPULimit:         "4",
-						MemoryLimit:      "8Gi",
+						Name:                "nccl-args",
+						Image:               "nccl-bench:v1",
+						Command:             []string{"/usr/local/bin/all_reduce_perf"},
+						Args:                []string{"-b", "8M"},
+						AcceleratorResource: "amd.com/gpu",
+						RuntimeClassName:    "nvidia",
+						CPULimit:            "4",
+						MemoryLimit:         "8Gi",
+						TmpSizeLimit:        "256Mi",
+						Env:                 map[string]string{"NCCL_DEBUG": "INFO"},
+						MetricRules: []nhv1alpha1.MetricRule{
+							{Name: "avg-bus-bandwidth", Operator: "gte", Threshold: "300"},
+							{Name: "ecc-uncorrected", Operator: "eq", Threshold: "0"},
+						},
 					},
 				},
 			},
 		},
 	}
 	if err := k8sClient.Create(ctx(t), argsPol); err != nil {
-		t.Fatalf("expected NodeHealthPolicy with args to be accepted, got %v", err)
+		t.Fatalf("expected NodeHealthPolicy with v3 fields to be accepted, got %v", err)
 	}
 
 	// Invalid budget percentages, out-of-range priority, and invalid metricOperator enum values are rejected.
@@ -371,6 +405,33 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 							fieldName:        "bad-timeout",
 							"image":          "bench:v1",
 							"timeoutSeconds": int64(100000),
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "duplicate diagnostic profile names",
+			spec: map[string]any{
+				"diagnostics": map[string]any{
+					"profiles": []any{
+						map[string]any{fieldName: "dup", "image": "bench:v1"},
+						map[string]any{fieldName: "dup", "image": "bench:v2"},
+					},
+				},
+			},
+		},
+		{
+			name: "invalid metricRule operator",
+			spec: map[string]any{
+				"diagnostics": map[string]any{
+					"profiles": []any{
+						map[string]any{
+							fieldName: "bad-rule",
+							"image":   "bench:v1",
+							"metricRules": []any{
+								map[string]any{"name": "bw", "operator": "gt", "threshold": "100"},
+							},
 						},
 					},
 				},

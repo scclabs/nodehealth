@@ -23,13 +23,13 @@ spec:
             summary: NodeHealth quarantine budget circuit breaker triggered
             description: NodeHealth blocked one or more node quarantine attempts in the last 15 minutes because the blast-radius budget limit was reached.
         - alert: NodeHealthQuarantineBudgetNearLimit
-          expr: nodehealth_budget_limit > 0 and (sum without (state) (nodehealth_quarantined_nodes) / nodehealth_budget_limit) >= 0.8
+          expr: nodehealth_pool_budget_limit > 0 and (sum without (state) (nodehealth_pool_quarantined_nodes) / nodehealth_pool_budget_limit) >= 0.8
           for: 10m
           labels:
             severity: warning
           annotations:
-            summary: NodeHealth quarantined nodes approaching budget limit
-            description: Quarantined node count has reached at least 80% of the configured blast-radius quarantine budget limit.
+            summary: NodeHealth pool quarantined nodes approaching budget limit
+            description: Quarantined node count in pool {{`{{ $labels.pool }}`}} has reached at least 80% of the configured blast-radius quarantine budget limit.
         - alert: NodeHealthHighDiagnosticFailureRate
           expr: increase(nodehealth_diagnostics_total{verdict="confirmed_unhealthy"}[30m]) >= 3
           for: 5m
@@ -38,6 +38,22 @@ spec:
           annotations:
             summary: High rate of confirmed unhealthy nodes from diagnostics
             description: Three or more nodes failed active diagnostics and were confirmed unhealthy within the last 30 minutes.
+        - alert: NodeHealthReportStuckDiagnosing
+          expr: nodehealth_reports{phase="Diagnosing"} > 0
+          for: 45m
+          labels:
+            severity: warning
+          annotations:
+            summary: NodeHealth diagnostic report stuck in Diagnosing phase
+            description: One or more NodeReports have remained in the Diagnosing phase for over 45 minutes.
+        - alert: NodeHealthDrainTimeouts
+          expr: increase(nodehealth_drains_total{result="timeout"}[30m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: NodeHealth safe drain timed out without force-deleting Pods
+            description: One or more unhealthy nodes timed out during safe drain in the last 30 minutes and require operator attention.
         - alert: NodeHealthNodeFlapping
           expr: increase(nodehealth_node_flapping_total[1h]) > 0
           for: 5m

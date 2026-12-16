@@ -71,21 +71,24 @@ func TestControlPlaneNodeNeverQuarantinedByDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	condRec := &NodeConditionReconciler{
-		Client:              c,
+	store := newTestPolicyStore(ResolvedPolicy{
 		UnhealthyConditions: rules,
 		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		DefaultProfile:      DiagnosticProfileConfig{Image: testDiagImage},
+	}, cp)
+	condRec := &NodeConditionReconciler{
+		Client:   c,
+		Policies: store,
 	}
 	if _, err := condRec.Reconcile(context.Background(), ctrl.Request{Name: testCPNode}); err != nil {
 		t.Fatal(err)
 	}
 
 	repRec := &NodeReportReconciler{
-		Client:          c,
-		Scheme:          s,
-		Budget:          QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
-		DiagnosticImage: testDiagImage,
-		Now:             func() time.Time { return now },
+		Client:   c,
+		Scheme:   s,
+		Policies: store,
+		Now:      func() time.Time { return now },
 	}
 	if _, err := repRec.Reconcile(context.Background(), ctrl.Request{Name: testCPReport}); err != nil {
 		t.Fatal(err)
@@ -132,11 +135,12 @@ func TestOutOfPoolNodeReportBlocked(t *testing.T) {
 
 	poolSel := labels.SelectorFromSet(labels.Set{testPoolKey: testPoolGPU})
 	r := &NodeReportReconciler{
-		Client:       c,
-		Scheme:       s,
-		PoolSelector: poolSel,
-		Budget:       QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1, PoolSelector: poolSel},
-		Now:          func() time.Time { return now },
+		Client: c,
+		Scheme: s,
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			Budget: QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1, PoolSelector: poolSel},
+		}, gpuNode, cpuNode),
+		Now: func() time.Time { return now },
 	}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: "cpu-rep"}); err != nil {
 		t.Fatal(err)
@@ -170,13 +174,15 @@ func TestEmptyTaskRefCannotSpoofMultiTaskAggregation(t *testing.T) {
 		Build()
 
 	r := &NodeReportReconciler{
-		Client:           c,
-		Scheme:           s,
-		UseNodeIndex:     true,
-		MinDistinctTasks: 2,
-		Budget:           QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
-		DiagnosticImage:  testDiagImage,
-		Now:              func() time.Time { return now },
+		Client:       c,
+		Scheme:       s,
+		UseNodeIndex: true,
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			MinDistinctTasks: 2,
+			Budget:           QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+			DefaultProfile:   DiagnosticProfileConfig{Image: testDiagImage},
+		}, n1),
+		Now: func() time.Time { return now },
 	}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testAnonRep2}); err != nil {
 		t.Fatal(err)
@@ -231,10 +237,12 @@ func TestCrossNodeDiagnosticJobBindingRejected(t *testing.T) {
 	r := &NodeReportReconciler{
 		Client:              c,
 		Scheme:              s,
-		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
 		DiagnosticNamespace: defaultDiagNamespace,
-		DiagnosticImage:     testDiagImage,
-		Now:                 func() time.Time { return now },
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			Budget:         QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+			DefaultProfile: DiagnosticProfileConfig{Image: testDiagImage},
+		}, n2),
+		Now: func() time.Time { return now },
 	}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: "tamper-rep"}); err != nil {
 		t.Fatal(err)
@@ -278,10 +286,12 @@ func TestStaleCompletedJobWithOldUIDNotReused(t *testing.T) {
 	r := &NodeReportReconciler{
 		Client:              c,
 		Scheme:              s,
-		Budget:              QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
 		DiagnosticNamespace: defaultDiagNamespace,
-		DiagnosticImage:     testDiagImage,
-		Now:                 func() time.Time { return now },
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			Budget:         QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+			DefaultProfile: DiagnosticProfileConfig{Image: testDiagImage},
+		}, n1),
+		Now: func() time.Time { return now },
 	}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
 		t.Fatal(err)
@@ -305,8 +315,8 @@ func TestDiagnosticJobSecurityContextAndLongNames(t *testing.T) {
 		Name: longReport, UID: types.UID("uid-12345"),
 		Spec: nhv1alpha1.NodeReportSpec{NodeName: longNode, Reason: testNCCLReason},
 	}
-	r := &NodeReportReconciler{DiagnosticImage: testDiagImage}
-	job := r.buildDiagnosticJob(rep, defaultDiagNamespace, DiagnosticJobName(longReport))
+	r := &NodeReportReconciler{}
+	job := r.buildDiagnosticJob(rep, defaultDiagNamespace, DiagnosticJobName(longReport), DiagnosticProfileConfig{Image: testDiagImage})
 
 	for k, v := range job.Labels {
 		if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
@@ -334,7 +344,6 @@ func TestDiagnosticJobSecurityContextAndLongNames(t *testing.T) {
 }
 
 func TestPoolTrackerPreventsConcurrentBudgetBypass(t *testing.T) {
-	s := testScheme(t)
 	nodes := make([]client.Object, 20)
 	tracker := NewPoolTracker(nil, DefaultUnhealthyTaintKey, DefaultSuspectedTaintKey)
 	for i := range 20 {
@@ -342,7 +351,6 @@ func TestPoolTrackerPreventsConcurrentBudgetBypass(t *testing.T) {
 		nodes[i] = n
 		tracker.UpdateNode(n)
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nodes...).Build()
 	budget := QuarantineBudget{
 		MaxUnhealthyPercent: 5, // 5% of 20 = 1 node max
 		MinAllowed:          1,
@@ -356,7 +364,7 @@ func TestPoolTrackerPreventsConcurrentBudgetBypass(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			ok, _, err := budget.CanQuarantine(context.Background(), c, nodes[idx].(*corev1.Node))
+			ok, _, err := budget.CanQuarantine(nodes[idx].(*corev1.Node))
 			if err != nil {
 				t.Errorf("unexpected error: %v", err)
 				return
@@ -376,7 +384,7 @@ func TestPoolTrackerPreventsConcurrentBudgetBypass(t *testing.T) {
 	for i := range 20 {
 		budget.ReleaseReservation(nodes[i].GetName())
 	}
-	ok, _, err := budget.CanQuarantine(context.Background(), c, nodes[0].(*corev1.Node))
+	ok, _, err := budget.CanQuarantine(nodes[0].(*corev1.Node))
 	if err != nil || !ok {
 		t.Fatalf("expected reservation allowed after release, ok=%v err=%v", ok, err)
 	}
@@ -405,7 +413,7 @@ func TestTransformNodeForCacheAndPredicates(t *testing.T) {
 
 	// Predicate must drop heartbeat-only updates and allow condition status flips.
 	rules, _ := ParseConditionRules([]string{testXidCond + "=True"})
-	r := &NodeConditionReconciler{UnhealthyConditions: rules}
+	r := &NodeConditionReconciler{Policies: NewStaticPolicyStore(ResolvedPolicy{UnhealthyConditions: rules})}
 	pred := r.EventPredicate()
 
 	oldN := makeNode(testNode1, corev1.NodeCondition{Type: testXidCond, Status: corev1.ConditionFalse, Message: "ok"})
@@ -422,12 +430,12 @@ func TestTransformNodeForCacheAndPredicates(t *testing.T) {
 		t.Fatal("predicate must pass unhealthy NodeCondition transitions")
 	}
 
-	// ReportEventPredicate must drop pure status updates without generation change.
-	repPred := ReportEventPredicate()
+	// NodeReportReconciler.EventPredicate must drop pure status updates without generation change.
+	repPred := (&NodeReportReconciler{}).EventPredicate()
 	oldRep := &nhv1alpha1.NodeReport{Name: testRep1, Generation: 1}
 	newRep := oldRep.DeepCopy()
 	newRep.Status.Message = "still waiting"
 	if repPred.Update(event.UpdateEvent{ObjectOld: oldRep, ObjectNew: newRep}) {
-		t.Fatal("ReportEventPredicate must drop status-only self-updates")
+		t.Fatal("NodeReportReconciler.EventPredicate must drop status-only self-updates")
 	}
 }

@@ -17,8 +17,22 @@ spec:
       labels:
         app.kubernetes.io/name: nodehealth
         app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     spec:
       serviceAccountName: {{ .Values.serviceAccount.name }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -39,6 +53,9 @@ spec:
             {{- else }}
             - --metrics-bind-address=0
             {{- end }}
+            {{- if .Values.controller.shardSelector }}
+            - --shard-selector={{ .Values.controller.shardSelector }}
+            {{- end }}
             - --unhealthy-conditions={{ .Values.controller.unhealthyConditions }}
             - --unhealthy-taint-key={{ .Values.controller.unhealthyTaintKey }}
             - --suspected-taint-key={{ .Values.controller.suspectedTaintKey }}
@@ -48,6 +65,7 @@ spec:
             - --max-unhealthy-percent={{ .Values.controller.maxUnhealthyPercent }}
             - --max-unhealthy-min={{ .Values.controller.maxUnhealthyMin }}
             - --auto-clear-healthy={{ .Values.controller.autoClearHealthy }}
+            - --enable-auto-verify={{ default false .Values.controller.enableAutoVerify }}
             - --allow-control-plane={{ default false .Values.controller.allowControlPlane }}
             - --dry-run={{ default false .Values.controller.dryRun }}
             - --report-ttl={{ default "72h" .Values.controller.reportTTL }}
@@ -73,11 +91,11 @@ spec:
             - {{ printf "--allowed-diagnostic-image-prefixes=%s" .Values.controller.allowedDiagnosticImagePrefixes | quote }}
             {{- end }}
             - --diagnostic-timeout-seconds={{ .Values.controller.diagnosticTimeoutSeconds }}
-            {{- if .Values.controller.diagnosticCPULimit }}
-            - {{ printf "--diagnostic-cpu-limit=%s" .Values.controller.diagnosticCPULimit | quote }}
+            {{- if hasKey .Values.controller "diagnosticCPULimit" }}
+            - {{ printf "--diagnostic-cpu-limit=%s" (.Values.controller.diagnosticCPULimit | toString) | quote }}
             {{- end }}
-            {{- if .Values.controller.diagnosticMemoryLimit }}
-            - {{ printf "--diagnostic-memory-limit=%s" .Values.controller.diagnosticMemoryLimit | quote }}
+            {{- if hasKey .Values.controller "diagnosticMemoryLimit" }}
+            - {{ printf "--diagnostic-memory-limit=%s" (.Values.controller.diagnosticMemoryLimit | toString) | quote }}
             {{- end }}
             {{- if .Values.controller.diagnosticShmSize }}
             - --diagnostic-shm-size={{ .Values.controller.diagnosticShmSize }}
@@ -116,6 +134,9 @@ spec:
             {{- if .Values.controller.webhook.secretName }}
             - --webhook-secret-file=/etc/nodehealth/webhook/{{ default "secret" .Values.controller.webhook.secretKey }}
             {{- end }}
+            {{- if .Values.controller.webhook.authHeaderSecretName }}
+            - --webhook-auth-header-file=/etc/nodehealth/webhook-auth/{{ default "authorization" .Values.controller.webhook.authHeaderSecretKey }}
+            {{- end }}
             {{- end }}
           ports:
             - name: health
@@ -130,6 +151,11 @@ spec:
             {{- if and .Values.controller.webhook .Values.controller.webhook.url .Values.controller.webhook.secretName }}
             - name: webhook-secret
               mountPath: /etc/nodehealth/webhook
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.controller.webhook .Values.controller.webhook.url .Values.controller.webhook.authHeaderSecretName }}
+            - name: webhook-auth-secret
+              mountPath: /etc/nodehealth/webhook-auth
               readOnly: true
             {{- end }}
           livenessProbe:
@@ -158,6 +184,11 @@ spec:
         - name: webhook-secret
           secret:
             secretName: {{ .Values.controller.webhook.secretName }}
+        {{- end }}
+        {{- if and .Values.controller.webhook .Values.controller.webhook.url .Values.controller.webhook.authHeaderSecretName }}
+        - name: webhook-auth-secret
+          secret:
+            secretName: {{ .Values.controller.webhook.authHeaderSecretName }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

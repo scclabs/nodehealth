@@ -21,14 +21,12 @@ limitations under the License.
 package nodehealth
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -58,6 +56,10 @@ const (
 
 	// ExemptAnnotation exempts a node from automatic L1/L2/L3 quarantine when set to "true".
 	ExemptAnnotation = "nodehealth.scclabs.dev/exempt"
+
+	// AutoVerifyAnnotation requests an automatic post-onboarding Verify NodeReport
+	// when a node joins with the permanent unhealthy taint and --enable-auto-verify is set.
+	AutoVerifyAnnotation = "nodehealth.scclabs.dev/auto-verify"
 
 	// QuarantineReasonAnnotation records the fault reason that triggered node quarantine.
 	QuarantineReasonAnnotation = "nodehealth.scclabs.dev/quarantine-reason"
@@ -103,7 +105,15 @@ func IsExemptNode(node *corev1.Node) bool {
 	if node == nil || len(node.Annotations) == 0 {
 		return false
 	}
-	return node.Annotations[ExemptAnnotation] == "true"
+	return node.Annotations[ExemptAnnotation] == annotationValueTrue
+}
+
+// IsAutoVerifyNode reports whether node carries the onboarding auto-verify annotation set to "true".
+func IsAutoVerifyNode(node *corev1.Node) bool {
+	if node == nil || len(node.Annotations) == 0 {
+		return false
+	}
+	return node.Annotations[AutoVerifyAnnotation] == annotationValueTrue
 }
 
 // SetQuarantineAnnotations writes quarantine provenance annotations on node,
@@ -349,10 +359,11 @@ func (b QuarantineBudget) ReleaseReservation(nodeName string) {
 	}
 }
 
-// CanQuarantine checks whether quarantining targetNode stays within budget.
-// Already-quarantined nodes always pass (escalating suspected -> unhealthy does not
-// consume an additional slot).
-func (b QuarantineBudget) CanQuarantine(ctx context.Context, c client.Reader, targetNode *corev1.Node) (bool, string, error) {
+// CanQuarantine checks whether quarantining targetNode stays within budget in
+// O(1) via Tracker. Already-quarantined nodes always pass (escalating suspected
+// -> unhealthy does not consume an additional slot). Fails closed if Tracker is
+// nil rather than scanning cluster-wide Nodes.
+func (b QuarantineBudget) CanQuarantine(targetNode *corev1.Node) (bool, string, error) {
 	if targetNode == nil {
 		return false, "target node is nil", nil
 	}
@@ -362,40 +373,11 @@ func (b QuarantineBudget) CanQuarantine(ctx context.Context, c client.Reader, ta
 	if b.PoolSelector != nil && !b.PoolSelector.Matches(labels.Set(targetNode.Labels)) {
 		return false, fmt.Sprintf("node %s does not match pool selector", targetNode.Name), nil
 	}
-	if b.Tracker != nil {
-		ok, reason := b.Tracker.Reserve(targetNode, b.MaxUnhealthyPercent, b.MinAllowed)
-		return ok, reason, nil
+	if b.Tracker == nil {
+		return false, "", fmt.Errorf("quarantine budget tracker is nil; refusing to bypass blast-radius protection")
 	}
-	var list corev1.NodeList
-	var opts []client.ListOption
-	if b.PoolSelector != nil {
-		opts = append(opts, client.MatchingLabelsSelector{Selector: b.PoolSelector})
-	}
-	if err := c.List(ctx, &list, opts...); err != nil {
-		return false, "", err
-	}
-	total := len(list.Items)
-	if total == 0 {
-		if b.PoolSelector != nil {
-			return false, "no nodes match pool selector", nil
-		}
-		return true, "", nil
-	}
-	quarantined := 0
-	for i := range list.Items {
-		if b.IsQuarantined(&list.Items[i]) {
-			if list.Items[i].Name == targetNode.Name {
-				return true, "", nil
-			}
-			quarantined++
-		}
-	}
-	allowed, pct := BudgetLimit(total, b.MaxUnhealthyPercent, b.MinAllowed)
-	if quarantined >= allowed {
-		return false, fmt.Sprintf("quarantine budget reached: %d/%d pool nodes already quarantined (limit %d, %d%%)",
-			quarantined, total, allowed, pct), nil
-	}
-	return true, "", nil
+	ok, reason := b.Tracker.Reserve(targetNode, b.MaxUnhealthyPercent, b.MinAllowed)
+	return ok, reason, nil
 }
 
 // HasTaint reports whether node has a taint with the given key.

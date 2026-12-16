@@ -24,10 +24,10 @@ import (
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+	"github.com/scclabs/nodehealth/internal/version"
 )
 
 const (
@@ -41,16 +41,18 @@ const (
 )
 
 var builtinAllowedReasons = map[string]struct{}{
-	"GPUXidError":    {},
-	"RDMALinkDown":   {},
-	"GPUHealthy":     {},
-	"NCCLTimeout":    {},
-	"SlowNode":       {},
-	"HardwareFault":  {},
-	"GPUMemoryError": {},
-	"recovered":      {},
-	"verified":       {},
-	ReasonOther:      {},
+	"GPUXidError":      {},
+	"RDMALinkDown":     {},
+	"GPUHealthy":       {},
+	"NCCLTimeout":      {},
+	"SlowNode":         {},
+	"HardwareFault":    {},
+	"GPUMemoryError":   {},
+	"OnboardingVerify": {},
+	"PostRepairVerify": {},
+	"recovered":        {},
+	"verified":         {},
+	ReasonOther:        {},
 }
 
 type reasonNormalizer struct {
@@ -114,6 +116,12 @@ func RecordQuarantineAction(layer, action, reason string, dryRun bool) {
 }
 
 var (
+	// BuildInfo exposes static controller build metadata (always 1).
+	BuildInfo = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "nodehealth_build_info",
+		Help: "Build metadata for the nodehealth controller.",
+	}, []string{"version", "commit", "go_version"})
+
 	// BudgetBlocksTotal counts quarantine attempts blocked by the blast-radius circuit breaker.
 	BudgetBlocksTotal = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "nodehealth_budget_blocks_total",
@@ -178,6 +186,19 @@ var (
 	registerOnce sync.Once
 )
 
+func init() {
+	BuildInfo.WithLabelValues(version.Version, version.Commit, version.GoVersion()).Set(1)
+}
+
+// PoolSnapshot holds point-in-time counters for one managed node pool.
+type PoolSnapshot struct {
+	Pool        string
+	TotalNodes  int
+	BudgetLimit int
+	Unhealthy   int
+	Suspected   int
+}
+
 // NodeStatsProvider returns point-in-time quarantined node counts without
 // scanning the entire cluster NodeList.
 type NodeStatsProvider interface {
@@ -185,20 +206,20 @@ type NodeStatsProvider interface {
 }
 
 // PoolCapacityProvider is an optional interface that a NodeStatsProvider may
-// implement to expose pool size and quarantine budget limit metrics in O(1).
+// implement to expose aggregate pool size and quarantine budget limit metrics in O(1).
 type PoolCapacityProvider interface {
 	PoolCapacity() (totalNodes, budgetLimit int)
 }
 
-// ReportStatsProvider returns point-in-time NodeReport counts per phase
-// without scanning the entire NodeReportList.
-type ReportStatsProvider interface {
-	ReportPhaseCounts() map[nhv1alpha1.NodeReportPhase]int
+// PoolBreakdownProvider is an optional interface that a NodeStatsProvider may
+// implement to expose per-pool size, quarantined counts, and budget limits in O(P).
+type PoolBreakdownProvider interface {
+	PoolSnapshots() []PoolSnapshot
 }
 
-// FastReportStatsProvider is an optional interface that a ReportStatsProvider
-// may implement to expose per-phase counts without allocating a map.
-type FastReportStatsProvider interface {
+// ReportStatsProvider returns point-in-time NodeReport counts per phase in
+// lock-free O(1) without allocating a map.
+type ReportStatsProvider interface {
 	ReportPhaseCount(phase nhv1alpha1.NodeReportPhase) int
 }
 
@@ -208,12 +229,16 @@ func RegisteredMetricNames() []string {
 	names := []string{
 		"nodehealth_budget_blocks_total",
 		"nodehealth_budget_limit",
+		"nodehealth_build_info",
 		"nodehealth_diagnostic_duration_seconds",
 		"nodehealth_diagnostics_total",
 		"nodehealth_drain_evictions_total",
 		"nodehealth_drains_total",
 		"nodehealth_node_flapping_total",
+		"nodehealth_pool_budget_limit",
 		"nodehealth_pool_nodes_total",
+		"nodehealth_pool_quarantined_nodes",
+		"nodehealth_pool_size",
 		"nodehealth_quarantine_actions_total",
 		"nodehealth_quarantined_nodes",
 		"nodehealth_reports",
@@ -225,17 +250,13 @@ func RegisteredMetricNames() []string {
 	return names
 }
 
-// Register registers counters and the live node/report collector on the
-// controller-runtime Prometheus registry. The reader parameter is ignored and
-// retained solely for backward compatibility; Collector only reads O(1) trackers.
-func Register(
-	_ client.Reader,
-	nodeStats NodeStatsProvider,
-	reportStats ReportStatsProvider,
-	unhealthyKey, suspectedKey string,
-) {
+// Register registers counters, build metadata, and the live node/report collector
+// on the controller-runtime Prometheus registry.
+func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider) {
 	registerOnce.Do(func() {
+		BuildInfo.WithLabelValues(version.Version, version.Commit, version.GoVersion()).Set(1)
 		ctrlmetrics.Registry.MustRegister(
+			BuildInfo,
 			BudgetBlocksTotal,
 			DiagnosticsTotal,
 			QuarantineActionsTotal,
@@ -249,10 +270,8 @@ func Register(
 		)
 		if nodeStats != nil || reportStats != nil {
 			ctrlmetrics.Registry.MustRegister(&Collector{
-				NodeStats:         nodeStats,
-				ReportStats:       reportStats,
-				UnhealthyTaintKey: unhealthyKey,
-				SuspectedTaintKey: suspectedKey,
+				NodeStats:   nodeStats,
+				ReportStats: reportStats,
 			})
 		}
 	})
@@ -279,22 +298,37 @@ var (
 	)
 	poolNodesTotalDesc = prometheus.NewDesc(
 		"nodehealth_pool_nodes_total",
-		"Current total number of nodes in the managed node pool.",
+		"Current total number of nodes across managed node pools.",
 		nil, nil,
 	)
 	budgetLimitDesc = prometheus.NewDesc(
 		"nodehealth_budget_limit",
-		"Current maximum number of nodes allowed to be quarantined by the blast-radius budget.",
+		"Current aggregate maximum number of nodes allowed to be quarantined by the blast-radius budget.",
 		nil, nil,
+	)
+	poolQuarantinedNodesDesc = prometheus.NewDesc(
+		"nodehealth_pool_quarantined_nodes",
+		"Current number of quarantined nodes per managed node pool and taint state.",
+		[]string{labelPool, "state"}, nil,
+	)
+	poolSizeDesc = prometheus.NewDesc(
+		"nodehealth_pool_size",
+		"Current number of nodes in each managed node pool.",
+		[]string{labelPool}, nil,
+	)
+	poolBudgetLimitDesc = prometheus.NewDesc(
+		"nodehealth_pool_budget_limit",
+		"Current maximum number of nodes allowed to be quarantined in each managed node pool.",
+		[]string{labelPool}, nil,
 	)
 )
 
+const labelPool = "pool"
+
 // Collector emits point-in-time gauges from O(1) trackers.
 type Collector struct {
-	NodeStats         NodeStatsProvider
-	ReportStats       ReportStatsProvider
-	UnhealthyTaintKey string
-	SuspectedTaintKey string
+	NodeStats   NodeStatsProvider
+	ReportStats ReportStatsProvider
 }
 
 // Describe implements prometheus.Collector.
@@ -303,6 +337,9 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- reportsDesc
 	ch <- poolNodesTotalDesc
 	ch <- budgetLimitDesc
+	ch <- poolQuarantinedNodesDesc
+	ch <- poolSizeDesc
+	ch <- poolBudgetLimitDesc
 }
 
 // Collect implements prometheus.Collector.
@@ -316,18 +353,19 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(poolNodesTotalDesc, prometheus.GaugeValue, float64(totalNodes))
 			ch <- prometheus.MustNewConstMetric(budgetLimitDesc, prometheus.GaugeValue, float64(budgetLimit))
 		}
+		if breakdown, ok := c.NodeStats.(PoolBreakdownProvider); ok {
+			for _, ps := range breakdown.PoolSnapshots() {
+				ch <- prometheus.MustNewConstMetric(poolSizeDesc, prometheus.GaugeValue, float64(ps.TotalNodes), ps.Pool)
+				ch <- prometheus.MustNewConstMetric(poolBudgetLimitDesc, prometheus.GaugeValue, float64(ps.BudgetLimit), ps.Pool)
+				ch <- prometheus.MustNewConstMetric(poolQuarantinedNodesDesc, prometheus.GaugeValue, float64(ps.Unhealthy), ps.Pool, "unhealthy")
+				ch <- prometheus.MustNewConstMetric(poolQuarantinedNodesDesc, prometheus.GaugeValue, float64(ps.Suspected), ps.Pool, "suspected")
+			}
+		}
 	}
 
 	if c.ReportStats != nil {
-		if fast, ok := c.ReportStats.(FastReportStatsProvider); ok {
-			for _, p := range allReportPhases {
-				ch <- prometheus.MustNewConstMetric(reportsDesc, prometheus.GaugeValue, float64(fast.ReportPhaseCount(p)), string(p))
-			}
-			return
-		}
-		counts := c.ReportStats.ReportPhaseCounts()
 		for _, p := range allReportPhases {
-			ch <- prometheus.MustNewConstMetric(reportsDesc, prometheus.GaugeValue, float64(counts[p]), string(p))
+			ch <- prometheus.MustNewConstMetric(reportsDesc, prometheus.GaugeValue, float64(c.ReportStats.ReportPhaseCount(p)), string(p))
 		}
 	}
 }

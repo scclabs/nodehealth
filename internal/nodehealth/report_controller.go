@@ -29,7 +29,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -72,7 +71,7 @@ const (
 	conditionTypeReady      = "Ready"
 )
 
-// +kubebuilder:rbac:groups=nodehealth.scclabs.dev,resources=nodereports,verbs=get;list;watch;update;patch;delete
+// +kubebuilder:rbac:groups=nodehealth.scclabs.dev,resources=nodereports,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=nodehealth.scclabs.dev,resources=nodereports/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=nodehealth.scclabs.dev,resources=nodereports/finalizers,verbs=update
 // +kubebuilder:rbac:namespace=nodehealth-system,groups=batch,resources=jobs,verbs=get;list;watch;create;delete
@@ -104,60 +103,25 @@ type NodeReportReconciler struct {
 	Recorder  recorder.EventRecorder
 	LogReader PodLogReader
 
-	// Aggregation settings for Suspected reports.
-	MinDistinctTasks  int
-	AggregationWindow time.Duration
+	// Policies resolves per-pool NodeHealthPolicy overrides and CLI defaults.
+	Policies *PolicyStore
 
-	// Taint keys, pool scope, and blast-radius budget.
-	UnhealthyTaintKey string
-	SuspectedTaintKey string
-	PoolSelector      labels.Selector
-	AllowControlPlane bool
-	Budget            QuarantineBudget
-
-	// Diagnostic Job template settings.
-	DiagnosticNamespace           string
-	DiagnosticImage               string
-	DiagnosticCommand             []string
-	DiagnosticGPUCount            int32
-	DiagnosticAcceleratorResource string
-	DiagnosticRuntimeClassName    string
-	DiagnosticCPULimit            string
-	DiagnosticMemoryLimit         string
-	DiagnosticShmSize             string
-	DiagnosticExtraResources      corev1.ResourceList
-	DiagnosticAllowIPCLock        bool
-	DiagnosticHostNetwork         bool
-	DiagnosticImagePullSecrets    []string
-	DiagnosticTimeoutSeconds      int64
-	ExtraTolerationKeys           []string
-
-	// MinMetricValue asserts that the parsed benchmark metric meets this threshold
-	// when > 0. Zero skips threshold checking and treats Job exit 0 as Pass.
-	MinMetricValue float64
-
-	// MetricOperator controls threshold comparison ("gte" default, or "lte").
-	MetricOperator string
+	// Global taint keys and cluster-level runtime settings.
+	UnhealthyTaintKey   string
+	SuspectedTaintKey   string
+	AllowControlPlane   bool
+	DiagnosticNamespace string
+	ExtraTolerationKeys []string
 
 	// ReportTTL controls garbage collection of terminal NodeReports (0 = disabled).
 	ReportTTL time.Duration
 
-	// DryRun logs and records events/metrics without mutating Nodes or creating Jobs.
+	// DryRun globally enforces shadow mode without mutating Nodes or creating Jobs
+	// (cannot be overridden to false by individual NodeHealthPolicies).
 	DryRun bool
-
-	// Cooldown and flapping protection for suspected diagnostics.
-	DiagnosticCooldown      time.Duration
-	FlappingWindow          time.Duration
-	MaxDiagnosticsPerWindow int
-
-	// Policies optionally resolves per-pool NodeHealthPolicy overrides.
-	Policies *PolicyStore
 
 	// Notifier optionally dispatches asynchronous webhook notifications.
 	Notifier notify.Notifier
-
-	// UnhealthyConditions is checked by ActionVerify before uncordoning a node.
-	UnhealthyConditions []ConditionRule
 
 	// MaxConcurrentReconciles controls worker concurrency (defaults to 4 when <= 0).
 	MaxConcurrentReconciles int
@@ -180,6 +144,9 @@ type NodeReportReconciler struct {
 
 // Reconcile drives one NodeReport through aggregation, quarantine, diagnostic Job, and verdict.
 func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.Policies == nil {
+		return ctrl.Result{}, fmt.Errorf("NodeReportReconciler Policies store must not be nil")
+	}
 	var report nhv1alpha1.NodeReport
 	if err := r.Get(ctx, req.NamespacedName, &report); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -224,7 +191,7 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			"NodeExempted", msg, now, false)
 	}
 
-	eff, inPool := r.resolvePolicy(&node)
+	eff, inPool := r.Policies.ResolveForNode(&node)
 	if !inPool {
 		msg := fmt.Sprintf("Node %s does not match configured pool selector; report ignored", node.Name)
 		return ctrl.Result{}, r.finishReport(ctx, &report, beforeStatus, nhv1alpha1.ReportPhaseCleared,
@@ -280,25 +247,48 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// Step 5: Attach finalizer before tainting so deleting the report mid-diagnosis
 	// cleans up the temporary suspected taint.
-	if !controllerutil.ContainsFinalizer(&report, ReportFinalizer) {
-		controllerutil.AddFinalizer(&report, ReportFinalizer)
-		if err := r.Update(ctx, &report); err != nil {
-			eff.Budget.ReleaseReservation(node.Name)
-			return ctrl.Result{}, err
-		}
-	}
-
-	taintAdded, err := r.ensureSuspectedTaint(ctx, &node, &report, now)
-	if err != nil {
-		eff.Budget.ReleaseReservation(node.Name)
+	if err := r.prepareSuspectedQuarantine(ctx, &report, &node, eff, now); err != nil {
 		return ctrl.Result{}, err
-	}
-	if taintAdded {
-		metrics.RecordQuarantineAction("L2", "taint_suspected", report.Spec.Reason, false)
 	}
 
 	// Step 6: Deduplicated per-node diagnostic Job and verdict.
 	return r.reconcileDiagnosticJob(ctx, &report, beforeStatus, &node, eff, prof, now)
+}
+
+func (r *NodeReportReconciler) prepareSuspectedQuarantine(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	now time.Time,
+) error {
+	if !controllerutil.ContainsFinalizer(report, ReportFinalizer) {
+		controllerutil.AddFinalizer(report, ReportFinalizer)
+		if err := r.Update(ctx, report); err != nil {
+			eff.Budget.ReleaseReservation(node.Name)
+			return err
+		}
+	}
+
+	taintAdded, err := r.ensureSuspectedTaint(ctx, node, report, now)
+	if err != nil {
+		eff.Budget.ReleaseReservation(node.Name)
+		return err
+	}
+	if taintAdded {
+		metrics.RecordQuarantineAction("L2", "taint_suspected", report.Spec.Reason, false)
+		r.notify(notify.EventPayload{
+			Event:     notify.EventNodeSuspected,
+			Timestamp: now.UTC(),
+			Policy:    eff.PolicyName,
+			Node:      node.Name,
+			Layer:     "L2",
+			Reason:    report.Spec.Reason,
+			Report:    report.Name,
+			Message:   fmt.Sprintf("Applied suspected taint %s for diagnostic verification", r.suspectedKey()),
+		})
+	}
+	return nil
 }
 
 func (r *NodeReportReconciler) reconcileTerminal(ctx context.Context, report *nhv1alpha1.NodeReport) (ctrl.Result, error) {
@@ -356,6 +346,16 @@ func (r *NodeReportReconciler) reconcileSuspectedPreflight(
 			msg := fmt.Sprintf("Node %s reached flapping threshold (%d diagnostics within %s); skipping automatic quarantine",
 				node.Name, recent, eff.FlappingWindow)
 			r.event(report, corev1.EventTypeWarning, "NodeFlappingDetected", msg)
+			r.notify(notify.EventPayload{
+				Event:     notify.EventNodeFlappingDetected,
+				Timestamp: now.UTC(),
+				Policy:    eff.PolicyName,
+				Node:      node.Name,
+				Layer:     "L2",
+				Reason:    report.Spec.Reason,
+				Report:    report.Name,
+				Message:   msg,
+			})
 			log.FromContext(ctx).Info("Detected flapping Node diagnostics",
 				"node", node.Name, "report", report.Name, "recentDiagnostics", recent, "window", eff.FlappingWindow)
 			return true, ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared,
@@ -374,7 +374,7 @@ func (r *NodeReportReconciler) checkBudgetAndDryRun(
 	eff ResolvedPolicy,
 	now time.Time,
 ) (bool, ctrl.Result, error) {
-	ok, budgetReason, err := eff.Budget.CanQuarantine(ctx, r.Client, node)
+	ok, budgetReason, err := eff.Budget.CanQuarantine(node)
 	if err != nil {
 		return true, ctrl.Result{}, err
 	}
@@ -387,6 +387,7 @@ func (r *NodeReportReconciler) checkBudgetAndDryRun(
 		r.notify(notify.EventPayload{
 			Event:     notify.EventQuarantineBlockedByBudget,
 			Timestamp: now.UTC(),
+			Policy:    eff.PolicyName,
 			Node:      node.Name,
 			Layer:     "L2",
 			Reason:    report.Spec.Reason,
@@ -399,7 +400,7 @@ func (r *NodeReportReconciler) checkBudgetAndDryRun(
 		return true, ctrl.Result{RequeueAfter: budgetRetryRequeue}, nil
 	}
 
-	if r.DryRun {
+	if r.DryRun || eff.DryRun {
 		eff.Budget.ReleaseReservation(node.Name)
 		metrics.RecordQuarantineAction("L2", "taint_suspected", report.Spec.Reason, true)
 		msg := fmt.Sprintf("Dry-run: would quarantine node %s (reason=%s)", node.Name, report.Spec.Reason)
@@ -408,7 +409,7 @@ func (r *NodeReportReconciler) checkBudgetAndDryRun(
 		r.setReadyCondition(report, metav1.ConditionFalse, "DryRun", msg)
 		r.event(report, corev1.EventTypeNormal, "DryRunNodeQuarantine", msg)
 		log.FromContext(ctx).Info("Dry-run skipping quarantine mutation on Node",
-			"node", node.Name, "report", report.Name, "reason", report.Spec.Reason)
+			"node", node.Name, "report", report.Name, "reason", report.Spec.Reason, "policy", eff.PolicyName)
 		return true, ctrl.Result{}, r.updateStatusIfChanged(ctx, beforeStatus, report)
 	}
 
@@ -432,6 +433,7 @@ func (r *NodeReportReconciler) reconcileConfirmedImmediate(
 	r.notify(notify.EventPayload{
 		Event:     notify.EventNodeQuarantined,
 		Timestamp: now.UTC(),
+		Policy:    eff.PolicyName,
 		Node:      node.Name,
 		Layer:     "L3",
 		Reason:    report.Spec.Reason,
@@ -473,14 +475,14 @@ func (r *NodeReportReconciler) reconcileVerify(
 		return ctrl.Result{}, r.updateStatusIfChanged(ctx, beforeStatus, report)
 	}
 
-	if r.DryRun {
+	if r.DryRun || eff.DryRun {
 		msg := fmt.Sprintf("Dry-run: would verify quarantined node %s (reason=%s)", node.Name, report.Spec.Reason)
 		report.Status.Phase = nhv1alpha1.ReportPhasePending
 		report.Status.Message = msg
 		r.setReadyCondition(report, metav1.ConditionFalse, "DryRun", msg)
 		r.event(report, corev1.EventTypeNormal, "DryRunVerify", msg)
 		log.FromContext(ctx).Info("Dry-run skipping diagnostic verification on Node",
-			"node", node.Name, "report", report.Name, "reason", report.Spec.Reason)
+			"node", node.Name, "report", report.Name, "reason", report.Spec.Reason, "policy", eff.PolicyName)
 		return ctrl.Result{}, r.updateStatusIfChanged(ctx, beforeStatus, report)
 	}
 
@@ -514,6 +516,20 @@ func (r *NodeReportReconciler) listReportsForNode(ctx context.Context, nodeName 
 	return out, nil
 }
 
+func effectiveMinDistinctTasks(eff ResolvedPolicy) int {
+	if eff.MinDistinctTasks > 0 {
+		return eff.MinDistinctTasks
+	}
+	return defaultMinDistinctTasks
+}
+
+func effectiveAggregationWindow(eff ResolvedPolicy) time.Duration {
+	if eff.AggregationWindow > 0 {
+		return eff.AggregationWindow
+	}
+	return defaultAggregationWin
+}
+
 func (r *NodeReportReconciler) reconcileAggregation(
 	ctx context.Context,
 	report *nhv1alpha1.NodeReport,
@@ -521,7 +537,7 @@ func (r *NodeReportReconciler) reconcileAggregation(
 	eff ResolvedPolicy,
 	now time.Time,
 ) (bool, ctrl.Result, error) {
-	win := r.effectiveAggregationWindow(eff)
+	win := effectiveAggregationWindow(eff)
 	if !report.CreationTimestamp.IsZero() && now.Sub(report.CreationTimestamp.Time) > win {
 		err := r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "AggregationExpired",
 			fmt.Sprintf("Aggregation window (%s) elapsed without reaching distinct task threshold", win), now, false)
@@ -532,7 +548,7 @@ func (r *NodeReportReconciler) reconcileAggregation(
 		return true, ctrl.Result{}, err
 	}
 	report.Status.DistinctTasks = int32(distinct)
-	minTasks := r.effectiveMinDistinctTasks(eff)
+	minTasks := effectiveMinDistinctTasks(eff)
 	if distinct < minTasks {
 		report.Status.Phase = nhv1alpha1.ReportPhasePending
 		report.Status.Message = fmt.Sprintf("Waiting for %d distinct task reports (%d/%d within %s)",
@@ -670,7 +686,7 @@ func (r *NodeReportReconciler) applySettledStatus(sib, settled *nhv1alpha1.NodeR
 	sib.Status.Phase = settled.Status.Phase
 	sib.Status.Message = fmt.Sprintf("Settled with report %s: %s", settled.Name, settled.Status.Message)
 	sib.Status.DiagnosticJob = settled.Status.DiagnosticJob
-	sib.Status.Metric = settled.Status.Metric
+	sib.Status.Metric = settled.Status.Metric //nolint:staticcheck // Backward-compatible v1alpha1 mirror of Metrics[last].
 	sib.Status.Metrics = settled.Status.Metrics
 	sib.Status.CompletedAt = &metav1.Time{Time: now}
 	r.setReadyCondition(sib, metav1.ConditionTrue, reason, sib.Status.Message)
@@ -790,20 +806,6 @@ func (r *NodeReportReconciler) diagnosticNamespace() string {
 	return defaultDiagNamespace
 }
 
-func (r *NodeReportReconciler) minDistinctTasks() int {
-	if r.MinDistinctTasks > 0 {
-		return r.MinDistinctTasks
-	}
-	return defaultMinDistinctTasks
-}
-
-func (r *NodeReportReconciler) aggregationWindow() time.Duration {
-	if r.AggregationWindow > 0 {
-		return r.AggregationWindow
-	}
-	return defaultAggregationWin
-}
-
 func (r *NodeReportReconciler) now() time.Time {
 	if r.Now != nil {
 		return r.Now()
@@ -821,65 +823,6 @@ func (r *NodeReportReconciler) setReadyCondition(report *nhv1alpha1.NodeReport,
 		ObservedGeneration: report.Generation,
 		LastTransitionTime: metav1.NewTime(r.now()),
 	})
-}
-
-func (r *NodeReportReconciler) defaultProfileConfig() DiagnosticProfileConfig {
-	op := r.MetricOperator
-	if op == "" {
-		op = MetricOperatorGTE
-	}
-	accelRes := r.DiagnosticAcceleratorResource
-	if accelRes == "" {
-		accelRes = DefaultAcceleratorResource
-	}
-	return DiagnosticProfileConfig{
-		Image:               r.DiagnosticImage,
-		Command:             r.DiagnosticCommand,
-		GPUCount:            r.DiagnosticGPUCount,
-		AcceleratorResource: accelRes,
-		RuntimeClassName:    strings.TrimSpace(r.DiagnosticRuntimeClassName),
-		CPULimit:            r.DiagnosticCPULimit,
-		MemoryLimit:         r.DiagnosticMemoryLimit,
-		ShmSize:             r.DiagnosticShmSize,
-		ExtraResources:      r.DiagnosticExtraResources,
-		AllowIPCLock:        r.DiagnosticAllowIPCLock,
-		HostNetwork:         r.DiagnosticHostNetwork,
-		ImagePullSecrets:    r.DiagnosticImagePullSecrets,
-		TimeoutSeconds:      r.DiagnosticTimeoutSeconds,
-		MinMetricValue:      r.MinMetricValue,
-		MetricOperator:      op,
-	}
-}
-
-func (r *NodeReportReconciler) resolvePolicy(node *corev1.Node) (ResolvedPolicy, bool) {
-	if r.Policies != nil {
-		return r.Policies.ResolveForNode(node)
-	}
-	inPool := r.PoolSelector == nil || r.PoolSelector.Matches(labels.Set(node.Labels))
-	return ResolvedPolicy{
-		UnhealthyConditions:     r.UnhealthyConditions,
-		Budget:                  r.Budget,
-		MinDistinctTasks:        r.minDistinctTasks(),
-		AggregationWindow:       r.aggregationWindow(),
-		DiagnosticCooldown:      r.DiagnosticCooldown,
-		FlappingWindow:          r.FlappingWindow,
-		MaxDiagnosticsPerWindow: r.MaxDiagnosticsPerWindow,
-		DefaultProfile:          r.defaultProfileConfig(),
-	}, inPool
-}
-
-func (r *NodeReportReconciler) effectiveMinDistinctTasks(eff ResolvedPolicy) int {
-	if eff.MinDistinctTasks > 0 {
-		return eff.MinDistinctTasks
-	}
-	return r.minDistinctTasks()
-}
-
-func (r *NodeReportReconciler) effectiveAggregationWindow(eff ResolvedPolicy) time.Duration {
-	if eff.AggregationWindow > 0 {
-		return eff.AggregationWindow
-	}
-	return r.aggregationWindow()
 }
 
 func (r *NodeReportReconciler) notify(payload notify.EventPayload) {
@@ -927,12 +870,6 @@ func (r *NodeReportReconciler) EventPredicate() predicate.Funcs {
 		DeleteFunc:  func(event.DeleteEvent) bool { return false },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
-}
-
-// ReportEventPredicate filters out pure status self-updates on NodeReports
-// to avoid unnecessary reconcile loops.
-func ReportEventPredicate() predicate.Funcs {
-	return (&NodeReportReconciler{}).EventPredicate()
 }
 
 // DiagnosticJobPredicate triggers NodeReport reconciliation only when a
@@ -1011,6 +948,9 @@ func (r *NodeReportReconciler) mapDiagnosticJobToReports(ctx context.Context, ob
 
 // SetupWithManager registers the field index and NodeReportReconciler.
 func (r *NodeReportReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Policies == nil {
+		return fmt.Errorf("NodeReportReconciler Policies store must not be nil")
+	}
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("nodehealth-reports")
 	}

@@ -37,7 +37,7 @@ data:
           "type": "permanent",
           "condition": "GPUXidError",
           "reason": "FatalGPUXid",
-          "pattern": "NVRM: Xid \\(PCI:[^)]+\\): (31|48|63|64|74|79|94|95),"
+          "pattern": "NVRM: Xid \\(PCI:[^)]+\\): (31|48|63|64|69|74|79|92|94|95|119|120|140|149),"
         },
         {
           "type": "permanent",
