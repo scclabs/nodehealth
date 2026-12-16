@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -75,6 +76,7 @@ type DiagnosticProfileConfig struct {
 	Args                []string
 	GPUCount            int32
 	AcceleratorResource string
+	RuntimeClassName    string
 	CPULimit            string
 	MemoryLimit         string
 	ShmSize             string
@@ -757,6 +759,19 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		accelRes = DefaultAcceleratorResource
 	}
 
+	runtimeClass, err := resolveRuntimeClassName(prof.RuntimeClassName, fallback.RuntimeClassName)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+	cpuLimit, err := resolveProfileResourceLimit("cpuLimit", prof.CPULimit, fallback.CPULimit)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+	memLimit, err := resolveProfileResourceLimit("memoryLimit", prof.MemoryLimit, fallback.MemoryLimit)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+
 	return DiagnosticProfileConfig{
 		Name:                prof.Name,
 		MatchReasons:        slices.Clone(prof.MatchReasons),
@@ -765,8 +780,9 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		Args:                slices.Clone(prof.Args),
 		GPUCount:            prof.GPUCount,
 		AcceleratorResource: accelRes,
-		CPULimit:            fallback.CPULimit,
-		MemoryLimit:         fallback.MemoryLimit,
+		RuntimeClassName:    runtimeClass,
+		CPULimit:            cpuLimit,
+		MemoryLimit:         memLimit,
 		ShmSize:             prof.ShmSize,
 		ExtraResources:      extraResources,
 		AllowIPCLock:        prof.AllowIPCLock,
@@ -776,4 +792,35 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		MinMetricValue:      minVal,
 		MetricOperator:      op,
 	}, nil
+}
+
+func resolveRuntimeClassName(raw, fallback string) (string, error) {
+	rc := strings.TrimSpace(raw)
+	if rc == "" {
+		rc = strings.TrimSpace(fallback)
+	}
+	if rc != "" {
+		if errs := validation.IsDNS1123Subdomain(rc); len(errs) > 0 {
+			return "", fmt.Errorf("invalid runtimeClassName %q: %s", rc, strings.Join(errs, "; "))
+		}
+	}
+	return rc, nil
+}
+
+func resolveProfileResourceLimit(fieldName, raw, fallback string) (string, error) {
+	limit := strings.TrimSpace(raw)
+	if limit == "" {
+		return fallback, nil
+	}
+	if limit == "0" {
+		return limit, nil
+	}
+	qty, err := resource.ParseQuantity(limit)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s %q: %w", fieldName, raw, err)
+	}
+	if qty.Sign() < 0 {
+		return "", fmt.Errorf("invalid %s %q: must be non-negative", fieldName, raw)
+	}
+	return limit, nil
 }

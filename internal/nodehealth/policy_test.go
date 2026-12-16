@@ -1119,3 +1119,102 @@ func TestPolicyReconcilerSkipsStatusWhenVersionUnchanged(t *testing.T) {
 		t.Fatal("expected lastVersion entry removed after policy deletion")
 	}
 }
+
+func TestPolicyDiagnosticProfileRuntimeClassAndLimits(t *testing.T) {
+	const (
+		defaultRC      = "nvidia"
+		overrideRC     = "nvidia-cdi"
+		defaultMemLim  = "1Gi"
+		overrideMemLim = "8Gi"
+		badBenchImage  = "registry.example.com/bench:v1"
+	)
+	defaults := ResolvedPolicy{
+		Budget: QuarantineBudget{MaxUnhealthyPercent: 5, MinAllowed: 1},
+		DefaultProfile: DiagnosticProfileConfig{
+			RuntimeClassName: defaultRC,
+			CPULimit:         "2",
+			MemoryLimit:      defaultMemLim,
+		},
+	}
+	store := NewPolicyStore(defaults, nil)
+
+	pol := &nhv1alpha1.NodeHealthPolicy{
+		Name: "rtx-5090-pool",
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			Priority: 100,
+			NodeSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{testPoolKey: testPoolGPU},
+			},
+			Diagnostics: &nhv1alpha1.DiagnosticsSpec{
+				DefaultProfile: "inherit",
+				Profiles: []nhv1alpha1.DiagnosticProfile{
+					{
+						Name:  "inherit",
+						Image: "cr.example.com/nccl-tests:v1",
+					},
+					{
+						Name:             "override",
+						MatchReasons:     []string{"NCCLTimeout"},
+						Image:            "cr.example.com/nccl-tests:v1",
+						RuntimeClassName: overrideRC,
+						CPULimit:         "4",
+						MemoryLimit:      overrideMemLim,
+					},
+				},
+			},
+		},
+	}
+	if err := store.UpsertPolicy(pol); err != nil {
+		t.Fatalf("unexpected UpsertPolicy error: %v", err)
+	}
+
+	node := &corev1.Node{Name: testGPUNode1, Labels: map[string]string{testPoolKey: testPoolGPU}}
+	resolved, ok := store.ResolveForNode(node)
+	if !ok {
+		t.Fatal("expected policy to match node")
+	}
+
+	inherited := resolved.SelectDiagnosticProfile("UnknownReason")
+	if inherited.RuntimeClassName != defaultRC || inherited.CPULimit != "2" || inherited.MemoryLimit != defaultMemLim {
+		t.Fatalf("unexpected inherited profile values: rc=%q cpu=%q mem=%q",
+			inherited.RuntimeClassName, inherited.CPULimit, inherited.MemoryLimit)
+	}
+
+	overridden := resolved.SelectDiagnosticProfile("NCCLTimeout")
+	if overridden.RuntimeClassName != overrideRC || overridden.CPULimit != "4" || overridden.MemoryLimit != overrideMemLim {
+		t.Fatalf("unexpected overridden profile values: rc=%q cpu=%q mem=%q",
+			overridden.RuntimeClassName, overridden.CPULimit, overridden.MemoryLimit)
+	}
+
+	for _, tc := range []struct {
+		name string
+		prof nhv1alpha1.DiagnosticProfile
+	}{
+		{
+			name: "invalid runtimeClassName",
+			prof: nhv1alpha1.DiagnosticProfile{Name: "bad-rc", Image: badBenchImage, RuntimeClassName: "INVALID_RC"},
+		},
+		{
+			name: "invalid cpuLimit",
+			prof: nhv1alpha1.DiagnosticProfile{Name: "bad-cpu", Image: badBenchImage, CPULimit: "not-a-qty"},
+		},
+		{
+			name: "negative memoryLimit",
+			prof: nhv1alpha1.DiagnosticProfile{Name: "neg-mem", Image: badBenchImage, MemoryLimit: "-1Gi"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badPol := &nhv1alpha1.NodeHealthPolicy{
+				Name: "bad-" + tc.prof.Name,
+				Spec: nhv1alpha1.NodeHealthPolicySpec{
+					Diagnostics: &nhv1alpha1.DiagnosticsSpec{
+						Profiles: []nhv1alpha1.DiagnosticProfile{tc.prof},
+					},
+				},
+			}
+			if err := store.UpsertPolicy(badPol); err == nil {
+				t.Fatalf("expected UpsertPolicy to reject %s", tc.name)
+			}
+		})
+	}
+}

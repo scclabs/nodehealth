@@ -121,6 +121,7 @@ type NodeReportReconciler struct {
 	DiagnosticCommand             []string
 	DiagnosticGPUCount            int32
 	DiagnosticAcceleratorResource string
+	DiagnosticRuntimeClassName    string
 	DiagnosticCPULimit            string
 	DiagnosticMemoryLimit         string
 	DiagnosticShmSize             string
@@ -836,6 +837,7 @@ func (r *NodeReportReconciler) defaultProfileConfig() DiagnosticProfileConfig {
 		Command:             r.DiagnosticCommand,
 		GPUCount:            r.DiagnosticGPUCount,
 		AcceleratorResource: accelRes,
+		RuntimeClassName:    strings.TrimSpace(r.DiagnosticRuntimeClassName),
 		CPULimit:            r.DiagnosticCPULimit,
 		MemoryLimit:         r.DiagnosticMemoryLimit,
 		ShmSize:             r.DiagnosticShmSize,

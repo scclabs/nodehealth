@@ -107,6 +107,22 @@ func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
 			t.Fatalf("expected validateAndParseConfig to accept limit=%q, got: %v", valid, err)
 		}
 	}
+
+	// Verify diagnostic-runtime-class-name validation.
+	for _, invalid := range []string{"NVIDIA", "bad_runtime", "bad/runtime"} {
+		badRC := cfg
+		badRC.diagnosticRuntimeClassName = invalid
+		if _, err := validateAndParseConfig(badRC); err == nil {
+			t.Fatalf("expected validateAndParseConfig to reject diagnostic-runtime-class-name=%q", invalid)
+		}
+	}
+	for _, valid := range []string{"", "nvidia", "nvidia.cdi"} {
+		okRC := cfg
+		okRC.diagnosticRuntimeClassName = valid
+		if _, err := validateAndParseConfig(okRC); err != nil {
+			t.Fatalf("expected validateAndParseConfig to accept diagnostic-runtime-class-name=%q, got: %v", valid, err)
+		}
+	}
 }
 
 func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {

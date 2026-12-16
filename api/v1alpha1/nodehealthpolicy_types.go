@@ -104,6 +104,24 @@ type DiagnosticProfile struct {
 	// +optional
 	GPUCount int32 `json:"gpuCount,omitempty"`
 
+	// RuntimeClassName specifies the Kubernetes RuntimeClass for the diagnostic
+	// Pod (e.g. "nvidia" when the GPU runtime is not the node default).
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	RuntimeClassName string `json:"runtimeClassName,omitempty"`
+
+	// CPULimit overrides the default CPU limit for the diagnostic container
+	// (e.g. "4", or "0" to disable). Empty inherits the controller default.
+	// +kubebuilder:validation:MaxLength=32
+	// +optional
+	CPULimit string `json:"cpuLimit,omitempty"`
+
+	// MemoryLimit overrides the default memory limit for the diagnostic container
+	// (e.g. "8Gi", or "0" to disable). Empty inherits the controller default.
+	// +kubebuilder:validation:MaxLength=32
+	// +optional
+	MemoryLimit string `json:"memoryLimit,omitempty"`
+
 	// ShmSize configures an in-memory /dev/shm volume size limit (e.g. "4Gi").
 	// +kubebuilder:validation:MaxLength=32
 	// +optional

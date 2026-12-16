@@ -2013,3 +2013,56 @@ func TestFeatureB8CacheLagSingleDiagnosticJob(t *testing.T) {
 		}
 	})
 }
+
+func TestFeatureDiagnosticTmpVolumeAndRuntimeClass(t *testing.T) {
+	const testRuntimeClass = "nvidia"
+	r := &NodeReportReconciler{
+		DiagnosticNamespace:        featTestNS,
+		DiagnosticImage:            featNCCLImage,
+		DiagnosticRuntimeClassName: testRuntimeClass,
+	}
+	rep := &nhv1alpha1.NodeReport{
+		Name: testRep1,
+		UID:  types.UID("uid-tmp-rc-1"),
+		Spec: nhv1alpha1.NodeReportSpec{NodeName: testNode1, Reason: testNCCLReason},
+	}
+
+	job := r.buildDiagnosticJob(rep, featTestNS, DiagnosticJobName(rep.Name))
+	podSpec := job.Spec.Template.Spec
+
+	if podSpec.RuntimeClassName == nil || *podSpec.RuntimeClassName != testRuntimeClass {
+		t.Fatalf("expected RuntimeClassName=%q, got %v", testRuntimeClass, podSpec.RuntimeClassName)
+	}
+
+	var foundTmpVol bool
+	wantTmpSize := resource.NewQuantity(diagTmpSizeLimit, resource.BinarySI)
+	for _, v := range podSpec.Volumes {
+		if v.Name == "tmp" && v.EmptyDir != nil && v.EmptyDir.SizeLimit != nil && v.EmptyDir.SizeLimit.Equal(*wantTmpSize) {
+			foundTmpVol = true
+		}
+	}
+	if !foundTmpVol {
+		t.Fatalf("expected bounded 1Gi tmp EmptyDir volume, got %+v", podSpec.Volumes)
+	}
+
+	ctr := podSpec.Containers[0]
+	var foundTmpMount bool
+	for _, vm := range ctr.VolumeMounts {
+		if vm.Name == "tmp" && vm.MountPath == "/tmp" {
+			foundTmpMount = true
+		}
+	}
+	if !foundTmpMount {
+		t.Fatalf("expected /tmp volumeMount, got %+v", ctr.VolumeMounts)
+	}
+	if ctr.SecurityContext == nil || ctr.SecurityContext.ReadOnlyRootFilesystem == nil || !*ctr.SecurityContext.ReadOnlyRootFilesystem {
+		t.Fatalf("expected ReadOnlyRootFilesystem=true, got %+v", ctr.SecurityContext)
+	}
+
+	// Unset RuntimeClassName leaves PodSpec.RuntimeClassName nil.
+	rNoRC := &NodeReportReconciler{DiagnosticNamespace: featTestNS, DiagnosticImage: featNCCLImage}
+	jobNoRC := rNoRC.buildDiagnosticJob(rep, featTestNS, DiagnosticJobName(rep.Name))
+	if jobNoRC.Spec.Template.Spec.RuntimeClassName != nil {
+		t.Fatalf("expected nil RuntimeClassName when unset, got %q", *jobNoRC.Spec.Template.Spec.RuntimeClassName)
+	}
+}

@@ -46,7 +46,9 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `crds.install` | `true` | 是否随 Chart 安装 CRD |
 | `crds.keep` | `true` | 卸载 Chart 时保留 CRD（`helm.sh/resource-policy: keep`） |
 | `resources` | `requests: 50m/64Mi`, `limits: 300m/192Mi` | 控制器容器资源请求与上限 |
-| `nodeSelector` | `{}` | 控制器节点选择器 |
+| `nodeSelector` | `{}` | 控制器节点选择器（生产建议调度到控制面节点） |
+| `affinity` | `{}` | 控制器 Pod 亲和性 / 反亲和性规则 |
+| `topologySpreadConstraints` | `[]` | 控制器多副本拓扑分布约束 |
 | `tolerations` | 容忍 `node-role.kubernetes.io/control-plane:NoSchedule` | 控制器容忍度 |
 
 ### 监控指标、高可用与网络隔离
@@ -103,6 +105,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.diagnosticCommand` | `""` | 诊断命令（为空时默认 `all_reduce_perf -b 8M -e 256M -f 2 -g 1`） |
 | `controller.diagnosticGPUCount` | `0` | 诊断 `Job` 请求的加速器数量（`0` 表示不申请加速器） |
 | `controller.diagnosticAcceleratorResource` | `"nvidia.com/gpu"` | 加速器设备插件资源名（如 `amd.com/gpu`） |
+| `controller.diagnosticRuntimeClassName` | `""` | 可选诊断 Pod `runtimeClassName`（如 `"nvidia"`，在 GPU 运行时非节点默认运行时必需） |
 | `controller.allowedDiagnosticImagePrefixes` | `""` | 允许的诊断镜像前缀白名单（逗号分隔） |
 | `controller.diagnosticTimeoutSeconds` | `300` | 诊断 `Job` `activeDeadlineSeconds`（上限 `86400`） |
 | `controller.diagnosticCPULimit` | `"2"` | 诊断容器默认 CPU 上限（`"0"` 或空关闭） |
