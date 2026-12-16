@@ -107,6 +107,7 @@ type DrainSpec struct {
 
 	// SkipNamespaces overrides the list of namespaces skipped during safe drain.
 	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=63
 	// +optional
 	SkipNamespaces []string `json:"skipNamespaces,omitempty"`
 }
@@ -121,6 +122,7 @@ type DiagnosticProfile struct {
 
 	// MatchReasons lists NodeReport spec.reason values routed to this profile.
 	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=128
 	// +optional
 	MatchReasons []string `json:"matchReasons,omitempty"`
 
@@ -131,6 +133,7 @@ type DiagnosticProfile struct {
 
 	// Command overrides the container entrypoint/command for the diagnostic Job.
 	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MaxLength=4096
 	// +optional
 	Command []string `json:"command,omitempty"`
 
@@ -138,6 +141,7 @@ type DiagnosticProfile struct {
 	// is set or Command has more than one element, the controller executes directly
 	// without wrapping in /bin/sh -c.
 	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=1024
 	// +optional
 	Args []string `json:"args,omitempty"`
 
@@ -203,8 +207,15 @@ type DiagnosticProfile struct {
 	// +optional
 	HostNetwork bool `json:"hostNetwork,omitempty"`
 
+	// RunAsNonRoot enforces non-root execution on the diagnostic Pod when true.
+	// When the controller enforces --diagnostic-run-as-non-root=true, policies may
+	// not override this to false.
+	// +optional
+	RunAsNonRoot *bool `json:"runAsNonRoot,omitempty"`
+
 	// ImagePullSecrets lists Secret names used to pull private diagnostic images.
 	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MaxLength=253
 	// +optional
 	ImagePullSecrets []string `json:"imagePullSecrets,omitempty"`
 
@@ -272,6 +283,7 @@ type NodeHealthPolicySpec struct {
 	// UnhealthyConditions lists NodeCondition rules (e.g. "GPUXidError=True")
 	// that trigger L1 deterministic quarantine.
 	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=128
 	// +optional
 	UnhealthyConditions []string `json:"unhealthyConditions,omitempty"`
 

@@ -34,6 +34,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 )
 
@@ -964,5 +966,127 @@ func TestWebhookAuthHeaderHotReloadAndPolicyPayload(t *testing.T) {
 	}
 	if second.auth != "Bearer token-v2" || second.payload.Event != EventNodeRecovered {
 		t.Fatalf("unexpected rotated delivery: %+v", second)
+	}
+}
+
+func TestWebhookDisablesProxyByDefault(t *testing.T) {
+	noProxyNotifier, err := NewWebhookNotifier(WebhookConfig{
+		URL: testWebhookURL,
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+	tr, ok := noProxyNotifier.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", noProxyNotifier.client.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("expected Proxy to be nil by default to prevent env proxy SSRF bypass")
+	}
+
+	proxyNotifier, err := NewWebhookNotifier(WebhookConfig{
+		URL:        testWebhookURL,
+		AllowProxy: true,
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier with AllowProxy: %v", err)
+	}
+	trProxy, ok := proxyNotifier.client.Transport.(*http.Transport)
+	if !ok || trProxy.Proxy == nil {
+		t.Fatal("expected Proxy to be configured when AllowProxy=true")
+	}
+}
+
+func TestWebhookGracefulShutdownDrainsBufferedEvents(t *testing.T) {
+	received := make(chan EventPayload, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p EventPayload
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			t.Errorf("decode payload: %v", err)
+		}
+		received <- p
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	notifier, err := NewWebhookNotifier(WebhookConfig{
+		URL:                  srv.URL,
+		AllowHTTP:            true,
+		AllowPrivateIPs:      true,
+		ShutdownDrainTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	// Enqueue events before Start is called with an already-canceled context so
+	// Start immediately enters drainOnShutdown and flushes every queued event.
+	notifier.Notify(EventPayload{Event: EventNodeQuarantined, Node: "node-1"})
+	notifier.Notify(EventPayload{Event: EventNodeRecovered, Node: "node-2"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := notifier.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if len(received) != 2 {
+		t.Fatalf("expected 2 drained webhook events on shutdown, got %d", len(received))
+	}
+}
+
+func TestWebhookSymlinkSecretRotationSameMtimeAndSize(t *testing.T) {
+	dir := t.TempDir()
+	v1Dir := filepath.Join(dir, "..2026_12_16_01")
+	v2Dir := filepath.Join(dir, "..2026_12_16_02")
+	if err := os.MkdirAll(v1Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(v2Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fixedTime := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	v1File := filepath.Join(v1Dir, "secret")
+	v2File := filepath.Join(v2Dir, "secret")
+	if err := os.WriteFile(v1File, []byte("secret-aaaa\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(v2File, []byte("secret-bbbb\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Force identical mtime and identical file size across both targets.
+	if err := os.Chtimes(v1File, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(v2File, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	dataLink := filepath.Join(dir, "..data")
+	if err := os.Symlink(v1Dir, dataLink); err != nil {
+		t.Fatal(err)
+	}
+	secretPath := filepath.Join(dir, "secret")
+	if err := os.Symlink(filepath.Join("..data", "secret"), secretPath); err != nil {
+		t.Fatal(err)
+	}
+
+	rs, err := newReloadingSecret(secretPath, "signing-secret")
+	if err != nil {
+		t.Fatalf("newReloadingSecret: %v", err)
+	}
+	if got := string(rs.current(logr.Discard(), testWebhookURL)); got != "secret-aaaa" {
+		t.Fatalf("initial secret = %q, want secret-aaaa", got)
+	}
+
+	// Atomically swap ..data symlink like kubelet Secret volume projection.
+	tmpLink := filepath.Join(dir, "..data_tmp")
+	if err := os.Symlink(v2Dir, tmpLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpLink, dataLink); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := string(rs.current(logr.Discard(), testWebhookURL)); got != "secret-bbbb" {
+		t.Fatalf("rotated symlink secret = %q, want secret-bbbb", got)
 	}
 }

@@ -124,8 +124,8 @@ func (t *PoolTracker) updateNodeChanged(node *corev1.Node) bool {
 		return false
 	}
 	inPool := t.poolSelector == nil || t.poolSelector.Matches(labels.Set(node.Labels))
-	unhealthy := HasTaint(node, t.unhealthyTaintKey)
-	suspected := HasTaint(node, t.suspectedTaintKey)
+	unhealthy := inPool && HasTaint(node, t.unhealthyTaintKey)
+	suspected := inPool && HasTaint(node, t.suspectedTaintKey)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()

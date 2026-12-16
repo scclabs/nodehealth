@@ -33,6 +33,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -66,6 +67,9 @@ const (
 
 	// DefaultCircuitCooldown is the default cooldown period before the circuit breaker allows a half-open probe.
 	DefaultCircuitCooldown = 30 * time.Second
+
+	// DefaultShutdownDrainTimeout caps best-effort flushing of buffered events on shutdown.
+	DefaultShutdownDrainTimeout = 5 * time.Second
 
 	// SignatureHeader is the HTTP header carrying the HMAC-SHA256 payload signature.
 	SignatureHeader = "X-NodeHealth-Signature"
@@ -147,6 +151,15 @@ type WebhookConfig struct {
 	// Link-local (including cloud metadata 169.254.169.254), unspecified, and multicast addresses are always blocked.
 	AllowPrivateIPs bool
 
+	// AllowProxy permits honoring HTTP_PROXY/HTTPS_PROXY environment variables.
+	// Disabled by default so outbound connections always pass through the
+	// dialer's SSRF target IP validator directly.
+	AllowProxy bool
+
+	// ShutdownDrainTimeout bounds how long Start waits to flush already-queued
+	// events after ctx cancellation. Defaults to DefaultShutdownDrainTimeout (5s).
+	ShutdownDrainTimeout time.Duration
+
 	// SecretFile is an optional path to a file containing the HMAC-SHA256 signing secret.
 	SecretFile string
 
@@ -196,26 +209,30 @@ type WebhookConfig struct {
 }
 
 type reloadingSecret struct {
-	path    string
-	kind    string
-	mu      sync.RWMutex
-	value   []byte
-	modTime time.Time
+	path         string
+	kind         string
+	mu           sync.RWMutex
+	value        []byte
+	modTime      time.Time
+	size         int64
+	resolvedPath string
 }
 
 func newReloadingSecret(path, kind string) (*reloadingSecret, error) {
 	if path == "" {
 		return nil, nil
 	}
-	val, modTime, err := loadSecretFile(path, kind)
+	val, modTime, size, resolvedPath, err := loadSecretFile(path, kind)
 	if err != nil {
 		return nil, err
 	}
 	return &reloadingSecret{
-		path:    path,
-		kind:    kind,
-		value:   val,
-		modTime: modTime,
+		path:         path,
+		kind:         kind,
+		value:        val,
+		modTime:      modTime,
+		size:         size,
+		resolvedPath: resolvedPath,
 	}, nil
 }
 
@@ -234,16 +251,17 @@ func (r *reloadingSecret) current(logger logr.Logger, endpoint string) []byte {
 		r.mu.RUnlock()
 		return val
 	}
+	resolved, _ := filepath.EvalSymlinks(r.path)
 
 	r.mu.RLock()
-	unchanged := info.ModTime().Equal(r.modTime)
+	unchanged := info.ModTime().Equal(r.modTime) && info.Size() == r.size && resolved == r.resolvedPath
 	val := r.value
 	r.mu.RUnlock()
 	if unchanged {
 		return val
 	}
 
-	newVal, modTime, err := loadSecretFile(r.path, r.kind)
+	newVal, modTime, size, resolvedPath, err := loadSecretFile(r.path, r.kind)
 	if err != nil {
 		logger.Error(err, "Failed to reload webhook credential file, keeping previous value",
 			"kind", r.kind,
@@ -255,6 +273,8 @@ func (r *reloadingSecret) current(logger logr.Logger, endpoint string) []byte {
 	r.mu.Lock()
 	r.value = newVal
 	r.modTime = modTime
+	r.size = size
+	r.resolvedPath = resolvedPath
 	r.mu.Unlock()
 	logger.Info("Reloaded webhook credential file",
 		"kind", r.kind,
@@ -279,6 +299,7 @@ type WebhookNotifier struct {
 	initialBackoff          time.Duration
 	circuitFailureThreshold int
 	circuitCooldown         time.Duration
+	shutdownDrainTimeout    time.Duration
 	now                     func() time.Time
 	logger                  logr.Logger
 
@@ -347,7 +368,12 @@ func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
 		logger = log.Log.WithName("webhook-notifier")
 	}
 
-	httpClient := buildHTTPClient(cfg.HTTPClient, timeout, cfg.AllowPrivateIPs)
+	shutdownDrainTimeout := cfg.ShutdownDrainTimeout
+	if shutdownDrainTimeout <= 0 {
+		shutdownDrainTimeout = DefaultShutdownDrainTimeout
+	}
+
+	httpClient := buildHTTPClient(cfg.HTTPClient, timeout, cfg.AllowPrivateIPs, cfg.AllowProxy)
 
 	return &WebhookNotifier{
 		endpoint:                cfg.URL,
@@ -363,6 +389,7 @@ func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
 		initialBackoff:          initialBackoff,
 		circuitFailureThreshold: failureThreshold,
 		circuitCooldown:         cooldown,
+		shutdownDrainTimeout:    shutdownDrainTimeout,
 		now:                     nowFn,
 		logger:                  logger,
 	}, nil
@@ -404,15 +431,35 @@ func (w *WebhookNotifier) Notify(payload EventPayload) {
 	}
 }
 
-// Start runs the background delivery worker until ctx is canceled.
+// Start runs the background delivery worker until ctx is canceled, then performs
+// a bounded best-effort drain of any buffered events before returning.
 // It implements controller-runtime's manager.Runnable interface.
 func (w *WebhookNotifier) Start(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			w.drainOnShutdown()
 			return nil
 		case payload := <-w.queue:
-			w.handlePayload(ctx, payload)
+			w.handlePayload(ctx, payload, w.maxAttempts)
+		}
+	}
+}
+
+func (w *WebhookNotifier) drainOnShutdown() {
+	if len(w.queue) == 0 {
+		return
+	}
+	drainCtx, cancel := context.WithTimeout(context.Background(), w.shutdownDrainTimeout)
+	defer cancel()
+	for {
+		select {
+		case <-drainCtx.Done():
+			return
+		case payload := <-w.queue:
+			w.handlePayload(drainCtx, payload, 1)
+		default:
+			return
 		}
 	}
 }
@@ -424,7 +471,7 @@ func ComputeSignature(body, secret []byte) string {
 	return SignaturePrefix + hex.EncodeToString(mac.Sum(nil))
 }
 
-func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayload) {
+func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayload, maxAttempts int) {
 	now := w.now()
 	halfOpen := false
 
@@ -451,7 +498,7 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 		return
 	}
 
-	attempts := w.maxAttempts
+	attempts := maxAttempts
 	if halfOpen {
 		attempts = 1
 	}
@@ -626,26 +673,27 @@ func SanitizeURLForLog(rawURL string) string {
 	return parsed.String()
 }
 
-func loadSecretFile(path, kind string) ([]byte, time.Time, error) {
+func loadSecretFile(path, kind string) ([]byte, time.Time, int64, string, error) {
+	resolved, _ := filepath.EvalSymlinks(path)
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("read webhook %s file: %w", kind, err)
+		return nil, time.Time{}, 0, "", fmt.Errorf("read webhook %s file: %w", kind, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("stat webhook %s file: %w", kind, err)
+		return nil, time.Time{}, 0, "", fmt.Errorf("stat webhook %s file: %w", kind, err)
 	}
 	raw, err := io.ReadAll(f)
 	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("read webhook %s file: %w", kind, err)
+		return nil, time.Time{}, 0, "", fmt.Errorf("read webhook %s file: %w", kind, err)
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return nil, time.Time{}, fmt.Errorf("webhook %s file %q is empty", kind, path)
+		return nil, time.Time{}, 0, "", fmt.Errorf("webhook %s file %q is empty", kind, path)
 	}
-	return trimmed, info.ModTime(), nil
+	return trimmed, info.ModTime(), info.Size(), resolved, nil
 }
 
 func validateTargetAddress(address string, allowPrivateIPs bool) error {
@@ -670,7 +718,7 @@ func validateTargetIP(ip netip.Addr, allowPrivateIPs bool) error {
 	return nil
 }
 
-func buildHTTPClient(base *http.Client, timeout time.Duration, allowPrivateIPs bool) *http.Client {
+func buildHTTPClient(base *http.Client, timeout time.Duration, allowPrivateIPs, allowProxy bool) *http.Client {
 	var client *http.Client
 	if base != nil {
 		copied := *base
@@ -684,8 +732,12 @@ func buildHTTPClient(base *http.Client, timeout time.Duration, allowPrivateIPs b
 				return validateTargetAddress(address, allowPrivateIPs)
 			},
 		}
+		var proxyFunc func(*http.Request) (*url.URL, error)
+		if allowProxy {
+			proxyFunc = http.ProxyFromEnvironment
+		}
 		transport := &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy:                 proxyFunc,
 			DialContext:           dialer.DialContext,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          100,

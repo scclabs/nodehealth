@@ -43,7 +43,7 @@ EOF
 {{- if and .Values.controller.drain .Values.controller.drain.enabled }}
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["list"]
   - apiGroups: [""]
     resources: ["pods/eviction"]
     verbs: ["create"]

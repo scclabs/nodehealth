@@ -70,6 +70,9 @@ type managerConfig struct {
 	showVersion                    bool
 	metricsAddr                    string
 	secureMetrics                  bool
+	metricsCertDir                 string
+	metricsCertName                string
+	metricsCertKey                 string
 	enableHTTP2                    bool
 	probeAddr                      string
 	enableLeaderElection           bool
@@ -102,10 +105,16 @@ type managerConfig struct {
 	diagnosticTimeoutSeconds       int64
 	diagnosticCPULimit             string
 	diagnosticMemoryLimit          string
+	diagnosticMaxCPULimit          string
+	diagnosticMaxMemoryLimit       string
+	diagnosticMaxTmpSizeLimit      string
+	diagnosticMaxShmSize           string
 	diagnosticShmSize              string
 	diagnosticExtraResources       string
 	diagnosticAllowIPCLock         bool
 	diagnosticHostNetwork          bool
+	diagnosticRunAsNonRoot         bool
+	diagnosticRunAsUser            int64
 	diagnosticImagePullSecrets     string
 	diagnosticMetricOperator       string
 	extraTolerationKeys            string
@@ -142,6 +151,12 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"The address the metrics endpoint binds to (:8443 for HTTPS, :8080 for HTTP, or 0 to disable).")
 	fs.BoolVar(&cfg.secureMetrics, "metrics-secure", true,
 		"Serve the metrics endpoint securely via HTTPS with authentication/authorization.")
+	fs.StringVar(&cfg.metricsCertDir, "metrics-cert-dir", "",
+		"Optional directory containing TLS certificate and key files for the HTTPS metrics server.")
+	fs.StringVar(&cfg.metricsCertName, "metrics-cert-name", "tls.crt",
+		"TLS certificate filename inside --metrics-cert-dir.")
+	fs.StringVar(&cfg.metricsCertKey, "metrics-cert-key", "tls.key",
+		"TLS private key filename inside --metrics-cert-dir.")
 	fs.BoolVar(&cfg.enableHTTP2, "enable-http2", false, "Enable HTTP/2 on the metrics server.")
 	fs.StringVar(&cfg.probeAddr, "health-probe-bind-address", ":8081", "Health probe bind address.")
 	fs.BoolVar(&cfg.enableLeaderElection, "leader-elect", false, "Enable leader election.")
@@ -206,6 +221,14 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"Default CPU limit for diagnostic benchmark Jobs ('0' or empty disables).")
 	fs.StringVar(&cfg.diagnosticMemoryLimit, "diagnostic-memory-limit", "2Gi",
 		"Default memory limit for diagnostic benchmark Jobs ('0' or empty disables).")
+	fs.StringVar(&cfg.diagnosticMaxCPULimit, "diagnostic-max-cpu-limit", "16",
+		"Hard upper ceiling on diagnostic Job CPU limit across NodeHealthPolicies ('0' disables ceiling).")
+	fs.StringVar(&cfg.diagnosticMaxMemoryLimit, "diagnostic-max-memory-limit", "32Gi",
+		"Hard upper ceiling on diagnostic Job memory limit across NodeHealthPolicies ('0' disables ceiling).")
+	fs.StringVar(&cfg.diagnosticMaxTmpSizeLimit, "diagnostic-max-tmp-size-limit", "2Gi",
+		"Hard upper ceiling on diagnostic Job /tmp EmptyDir size across NodeHealthPolicies ('0' disables ceiling).")
+	fs.StringVar(&cfg.diagnosticMaxShmSize, "diagnostic-max-shm-size", "16Gi",
+		"Hard upper ceiling on diagnostic Job /dev/shm size across NodeHealthPolicies ('0' disables ceiling).")
 	fs.StringVar(&cfg.diagnosticShmSize, "diagnostic-shm-size", "",
 		"Optional /dev/shm memory EmptyDir size limit for diagnostic Jobs (e.g. '2Gi').")
 	fs.StringVar(&cfg.diagnosticExtraResources, "diagnostic-extra-resources", "",
@@ -214,6 +237,10 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"Grant IPC_LOCK capability to diagnostic Jobs for RDMA/InfiniBand benchmarks.")
 	fs.BoolVar(&cfg.diagnosticHostNetwork, "diagnostic-host-network", false,
 		"Run diagnostic Jobs with hostNetwork=true for RDMA/InfiniBand benchmarks.")
+	fs.BoolVar(&cfg.diagnosticRunAsNonRoot, "diagnostic-run-as-non-root", false,
+		"Require diagnostic Jobs to run as non-root (also enforced as a ceiling on NodeHealthPolicies).")
+	fs.Int64Var(&cfg.diagnosticRunAsUser, "diagnostic-run-as-user", 0,
+		"Optional non-zero numeric UID applied to diagnostic Jobs when --diagnostic-run-as-non-root is enabled.")
 	fs.StringVar(&cfg.diagnosticImagePullSecrets, "diagnostic-image-pull-secrets", "",
 		"Comma-separated ImagePullSecret names for diagnostic Jobs.")
 	fs.StringVar(&cfg.diagnosticMetricOperator, "diagnostic-metric-operator", nodehealth.MetricOperatorGTE,
@@ -311,11 +338,24 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 	if err != nil {
 		return parsedConfig{}, fmt.Errorf("invalid flag diagnostic-extra-resources: %w", err)
 	}
-	if err := validateOptionalQuantity("diagnostic-cpu-limit", cfg.diagnosticCPULimit); err != nil {
-		return parsedConfig{}, err
+	for _, qf := range []struct {
+		name string
+		val  string
+	}{
+		{"diagnostic-cpu-limit", cfg.diagnosticCPULimit},
+		{"diagnostic-memory-limit", cfg.diagnosticMemoryLimit},
+		{"diagnostic-max-cpu-limit", cfg.diagnosticMaxCPULimit},
+		{"diagnostic-max-memory-limit", cfg.diagnosticMaxMemoryLimit},
+		{"diagnostic-max-tmp-size-limit", cfg.diagnosticMaxTmpSizeLimit},
+		{"diagnostic-max-shm-size", cfg.diagnosticMaxShmSize},
+		{"diagnostic-shm-size", cfg.diagnosticShmSize},
+	} {
+		if err := validateOptionalQuantity(qf.name, qf.val); err != nil {
+			return parsedConfig{}, err
+		}
 	}
-	if err := validateOptionalQuantity("diagnostic-memory-limit", cfg.diagnosticMemoryLimit); err != nil {
-		return parsedConfig{}, err
+	if cfg.diagnosticRunAsUser < 0 {
+		return parsedConfig{}, fmt.Errorf("invalid flag diagnostic-run-as-user=%d: must be >= 0", cfg.diagnosticRunAsUser)
 	}
 	if rc := strings.TrimSpace(cfg.diagnosticRuntimeClassName); rc != "" {
 		if errs := validation.IsDNS1123Subdomain(rc); len(errs) > 0 {
@@ -407,6 +447,9 @@ func buildManagerOptions(cfg managerConfig, shardSel labels.Selector) ctrl.Optio
 	metricsOpts := metricsserver.Options{
 		BindAddress:   cfg.metricsAddr,
 		SecureServing: cfg.secureMetrics,
+		CertDir:       strings.TrimSpace(cfg.metricsCertDir),
+		CertName:      strings.TrimSpace(cfg.metricsCertName),
+		KeyName:       strings.TrimSpace(cfg.metricsCertKey),
 		TLSOpts:       tlsOpts,
 	}
 	if cfg.secureMetrics {
@@ -621,6 +664,11 @@ func main() {
 	if accelResource == "" {
 		accelResource = nodehealth.DefaultAcceleratorResource
 	}
+	var diagRunAsUser *int64
+	if cfg.diagnosticRunAsUser > 0 {
+		uid := cfg.diagnosticRunAsUser
+		diagRunAsUser = &uid
+	}
 	defaultPolicy := nodehealth.ResolvedPolicy{
 		UnhealthyConditions:     parsed.condRules,
 		ConditionHoldDuration:   cfg.conditionHoldDuration,
@@ -647,6 +695,8 @@ func main() {
 			ExtraResources:      parsed.extraRes,
 			AllowIPCLock:        cfg.diagnosticAllowIPCLock,
 			HostNetwork:         cfg.diagnosticHostNetwork,
+			RunAsNonRoot:        cfg.diagnosticRunAsNonRoot,
+			RunAsUser:           diagRunAsUser,
 			ImagePullSecrets:    splitList(cfg.diagnosticImagePullSecrets),
 			TimeoutSeconds:      cfg.diagnosticTimeoutSeconds,
 			MinMetricValue:      cfg.minMetricValue,
@@ -658,6 +708,11 @@ func main() {
 		AllowHostNetwork:     cfg.diagnosticHostNetwork,
 		AllowIPCLock:         cfg.diagnosticAllowIPCLock,
 		EnableDrain:          cfg.enableDrain,
+		RequireRunAsNonRoot:  cfg.diagnosticRunAsNonRoot,
+		MaxCPULimit:          strings.TrimSpace(cfg.diagnosticMaxCPULimit),
+		MaxMemoryLimit:       strings.TrimSpace(cfg.diagnosticMaxMemoryLimit),
+		MaxTmpSizeLimit:      strings.TrimSpace(cfg.diagnosticMaxTmpSizeLimit),
+		MaxShmSize:           strings.TrimSpace(cfg.diagnosticMaxShmSize),
 		AllowedImagePrefixes: parsed.allowedImagePrefixes,
 	})
 	reportTracker := nodehealth.NewReportTracker()

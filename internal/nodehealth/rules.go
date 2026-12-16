@@ -21,12 +21,14 @@ limitations under the License.
 package nodehealth
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -299,20 +301,38 @@ func ParseConditionRules(entries []string) ([]ConditionRule, error) {
 	return rules, nil
 }
 
-// MatchesUnhealthyConditionWithDetail returns the first matching unhealthy condition rule
-// together with the matched NodeCondition, if any.
+// MatchesUnhealthyConditionWithDetail returns the matching unhealthy condition
+// rule together with its NodeCondition. When multiple rules match, it selects
+// the condition with the earliest LastTransitionTime (longest active duration,
+// or a zero timestamp when transition time is unset) so a newly flipped
+// condition cannot reset or delay ConditionHoldDuration for an older fault.
 func MatchesUnhealthyConditionWithDetail(node *corev1.Node, rules []ConditionRule) (ConditionRule, corev1.NodeCondition, bool) {
 	if node == nil {
 		return ConditionRule{}, corev1.NodeCondition{}, false
 	}
+	var (
+		bestRule ConditionRule
+		bestCond corev1.NodeCondition
+		matched  bool
+	)
 	for _, rule := range rules {
 		for _, c := range node.Status.Conditions {
-			if c.Type == rule.Type && c.Status == rule.UnhealthyStatus {
-				return rule, c, true
+			if c.Type != rule.Type || c.Status != rule.UnhealthyStatus {
+				continue
+			}
+			if !matched {
+				bestRule, bestCond, matched = rule, c, true
+				continue
+			}
+			if bestCond.LastTransitionTime.IsZero() {
+				continue
+			}
+			if c.LastTransitionTime.IsZero() || c.LastTransitionTime.Time.Before(bestCond.LastTransitionTime.Time) {
+				bestRule, bestCond = rule, c
 			}
 		}
 	}
-	return ConditionRule{}, corev1.NodeCondition{}, false
+	return bestRule, bestCond, matched
 }
 
 // MatchesUnhealthyCondition returns the first matching unhealthy condition rule, if any.
@@ -408,6 +428,13 @@ func EnsureTaint(node *corev1.Node, key, value string) bool {
 		Effect: corev1.TaintEffectNoSchedule,
 	})
 	return true
+}
+
+// patchNodeOptimistic patches a Node with an optimistic resourceVersion lock so
+// concurrent mutations to Spec.Taints or Annotations fail with Conflict and
+// retry cleanly instead of silently overwriting another controller's update.
+func patchNodeOptimistic(ctx context.Context, c client.Client, orig, modified *corev1.Node) error {
+	return c.Patch(ctx, modified, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}))
 }
 
 // RemoveTaint removes all taints matching key, returning true if mutated.

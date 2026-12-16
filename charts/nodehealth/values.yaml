@@ -28,6 +28,10 @@ metrics:
   enabled: true
   secure: true
   port: 8443
+  tls:
+    secretName: ""
+    certName: "tls.crt"
+    keyName: "tls.key"
   serviceMonitor:
     enabled: false
     interval: "30s"
@@ -53,12 +57,18 @@ podDisruptionBudget:
 
 networkPolicy:
   enabled: false
+  dnsNamespace: "kube-system"
   apiServerPorts:
     - 443
     - 6443
+  apiServerCIDRs: []
+  metricsIngressFrom: []
   webhookPorts:
     - 443
   webhookCIDRs: []
+  diagnosticPodIsolation:
+    enabled: true
+    egress: []
 
 controller:
   shardSelector: ""
@@ -88,10 +98,16 @@ controller:
   diagnosticTimeoutSeconds: 300
   diagnosticCPULimit: "2"
   diagnosticMemoryLimit: "2Gi"
+  diagnosticMaxCPULimit: "16"
+  diagnosticMaxMemoryLimit: "32Gi"
+  diagnosticMaxTmpSizeLimit: "2Gi"
+  diagnosticMaxShmSize: "16Gi"
   diagnosticShmSize: ""
   diagnosticExtraResources: ""
   diagnosticAllowIPCLock: false
   diagnosticHostNetwork: false
+  diagnosticRunAsNonRoot: false
+  diagnosticRunAsUser: 0
   diagnosticImagePullSecrets: ""
   diagnosticMetricOperator: "gte"
   extraTolerationKeys: "nvidia.com/gpu"
@@ -126,10 +142,6 @@ resources:
 
 nodeSelector: {}
 affinity: {}
-topologySpreadConstraints: []
-
-affinity: {}
-
 topologySpreadConstraints: []
 
 tolerations:

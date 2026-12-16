@@ -431,7 +431,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 			removedSuspected := RemoveTaint(node, r.suspectedKey())
 			clearedAnn := ClearQuarantineAnnotations(node)
 			if removedUnhealthy || removedSuspected || clearedAnn {
-				if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+				if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 					return ctrl.Result{}, err
 				}
 			}
@@ -472,7 +472,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 		removed := RemoveTaint(node, r.suspectedKey())
 		clearedAnn := ClearQuarantineAnnotations(node)
 		RecordDiagnosticClear(node, now, eff.FlappingWindow, max(eff.MaxDiagnosticsPerWindow, 10))
-		if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+		if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 			return ctrl.Result{}, err
 		}
 		if removed || clearedAnn {
@@ -486,7 +486,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	if passed && HasTaint(node, r.unhealthyKey()) {
 		orig := node.DeepCopy()
 		if RemoveTaint(node, r.suspectedKey()) {
-			if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+			if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -661,6 +661,19 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 		runtimeClassName = &rc
 	}
 
+	podSecurityContext := &corev1.PodSecurityContext{
+		SeccompProfile: &corev1.SeccompProfile{
+			Type: corev1.SeccompProfileTypeRuntimeDefault,
+		},
+	}
+	if prof.RunAsNonRoot {
+		podSecurityContext.RunAsNonRoot = new(true)
+		if prof.RunAsUser != nil && *prof.RunAsUser > 0 {
+			uid := *prof.RunAsUser
+			podSecurityContext.RunAsUser = &uid
+		}
+	}
+
 	backoff := int32(0)
 	ttl := int32(3600)
 	jobLabels := map[string]string{
@@ -688,13 +701,11 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 				Spec: corev1.PodSpec{
 					RuntimeClassName:             runtimeClassName,
 					AutomountServiceAccountToken: new(false),
+					EnableServiceLinks:           new(false),
+					ShareProcessNamespace:        new(false),
 					HostNetwork:                  prof.HostNetwork,
 					ImagePullSecrets:             pullSecrets,
-					SecurityContext: &corev1.PodSecurityContext{
-						SeccompProfile: &corev1.SeccompProfile{
-							Type: corev1.SeccompProfileTypeRuntimeDefault,
-						},
-					},
+					SecurityContext:              podSecurityContext,
 					Affinity: &corev1.Affinity{
 						NodeAffinity: &corev1.NodeAffinity{
 							RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{

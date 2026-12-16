@@ -60,6 +60,11 @@ type PolicySecurityConfig struct {
 	AllowHostNetwork     bool
 	AllowIPCLock         bool
 	EnableDrain          bool
+	RequireRunAsNonRoot  bool
+	MaxCPULimit          string
+	MaxMemoryLimit       string
+	MaxTmpSizeLimit      string
+	MaxShmSize           string
 	AllowedImagePrefixes []string
 }
 
@@ -101,6 +106,8 @@ type DiagnosticProfileConfig struct {
 	ExtraResources      corev1.ResourceList
 	AllowIPCLock        bool
 	HostNetwork         bool
+	RunAsNonRoot        bool
+	RunAsUser           *int64
 	ImagePullSecrets    []string
 	TimeoutSeconds      int64
 	MetricRules         []CompiledMetricRule
@@ -201,9 +208,10 @@ func NewPolicyStore(defaults ResolvedPolicy, defaultTracker *PoolTracker) *Polic
 		defaults:       defaults,
 		defaultTracker: defaultTracker,
 		security: PolicySecurityConfig{
-			AllowHostNetwork: defaults.DefaultProfile.HostNetwork,
-			AllowIPCLock:     defaults.DefaultProfile.AllowIPCLock,
-			EnableDrain:      defaults.DrainEnabled,
+			AllowHostNetwork:    defaults.DefaultProfile.HostNetwork,
+			AllowIPCLock:        defaults.DefaultProfile.AllowIPCLock,
+			EnableDrain:         defaults.DrainEnabled,
+			RequireRunAsNonRoot: defaults.DefaultProfile.RunAsNonRoot,
 		},
 		byName: make(map[string]*compiledPolicy),
 	}
@@ -373,29 +381,40 @@ func (s *PolicyStore) DeletePolicy(name string) {
 	delete(s.byName, name)
 	if len(s.byName) == 0 {
 		s.nodeOwners.Clear()
-	} else {
-		s.policyVersion.Add(1)
 	}
+	s.policyVersion.Add(1)
 	s.publishSnapshotLocked()
 	s.statsVersion.Add(1)
 }
 
 // ReindexNodes re-evaluates pool membership for the provided nodes against the
 // current policy snapshot, assigning each node exclusively to its highest-priority
-// matching policy pool.
+// matching policy pool or the fallback default pool when unmatched.
 func (s *PolicyStore) ReindexNodes(nodes []corev1.Node) {
 	ver := s.policyVersion.Load()
 	snap := s.loadSnap()
+	seen := make(map[string]struct{}, len(nodes))
 	if len(snap.policies) == 0 {
+		for i := range nodes {
+			node := &nodes[i]
+			seen[node.Name] = struct{}{}
+			s.defaultTracker.UpdateNode(node)
+		}
+		s.pruneStaleNodeOwners(seen)
 		s.markIndexedVersion(ver)
+		s.statsVersion.Add(1)
 		return
 	}
 	for i := range nodes {
 		node := &nodes[i]
+		seen[node.Name] = struct{}{}
 		owner := matchPolicy(snap.policies, node)
 		ownerName := ""
 		if owner != nil {
 			ownerName = owner.name
+			s.defaultTracker.DeleteNode(node.Name)
+		} else {
+			s.defaultTracker.UpdateNode(node)
 		}
 		s.nodeOwners.Store(node.Name, ownerName)
 		for _, cp := range snap.policies {
@@ -406,8 +425,20 @@ func (s *PolicyStore) ReindexNodes(nodes []corev1.Node) {
 			}
 		}
 	}
+	s.pruneStaleNodeOwners(seen)
 	s.markIndexedVersion(ver)
 	s.statsVersion.Add(1)
+}
+
+func (s *PolicyStore) pruneStaleNodeOwners(seen map[string]struct{}) {
+	s.nodeOwners.Range(func(k, _ any) bool {
+		if name, ok := k.(string); ok {
+			if _, exists := seen[name]; !exists {
+				s.nodeOwners.Delete(name)
+			}
+		}
+		return true
+	})
 }
 
 func (s *PolicyStore) markIndexedVersion(ver uint64) {
@@ -447,34 +478,34 @@ func (s *PolicyStore) updateNodeTaintsOnly(node *corev1.Node) {
 		s.UpdateNode(node)
 		return
 	}
-	changed := s.defaultTracker.updateNodeChanged(node)
 	if cp.tracker.updateNodeChanged(node) {
-		changed = true
-	}
-	if changed {
 		s.statsVersion.Add(1)
 	}
 }
 
-// UpdateNode updates defaultTracker and every policy's PoolTracker, assigning
-// node exclusively to its highest-priority matching policy pool.
+// UpdateNode assigns node exclusively to its highest-priority matching policy
+// PoolTracker, or to defaultTracker when no policy matches.
 func (s *PolicyStore) UpdateNode(node *corev1.Node) {
 	if node == nil {
 		return
 	}
-	changed := s.defaultTracker.updateNodeChanged(node)
-
 	snap := s.loadSnap()
 	if len(snap.policies) == 0 {
-		if changed {
+		if s.defaultTracker.updateNodeChanged(node) {
 			s.statsVersion.Add(1)
 		}
 		return
 	}
 	owner := matchPolicy(snap.policies, node)
 	newOwnerName := ""
+	changed := false
 	if owner != nil {
 		newOwnerName = owner.name
+		if s.defaultTracker.deleteNodeChanged(node.Name) {
+			changed = true
+		}
+	} else if s.defaultTracker.updateNodeChanged(node) {
+		changed = true
 	}
 	if prevVal, hasPrev := s.nodeOwners.Load(node.Name); hasPrev {
 		prevOwnerName := prevVal.(string)
@@ -570,7 +601,8 @@ func (s *PolicyStore) PolicyCount() int {
 }
 
 // QuarantinedNodeCounts implements metrics.NodeStatsProvider in lock-free O(P),
-// matching PoolCapacity's active-pool scope.
+// matching PoolCapacity's active-pool scope across policies and any non-empty
+// fallback default pool.
 func (s *PolicyStore) QuarantinedNodeCounts() (unhealthy, suspected int) {
 	snap := s.loadSnap()
 	if len(snap.policies) == 0 {
@@ -578,6 +610,11 @@ func (s *PolicyStore) QuarantinedNodeCounts() (unhealthy, suspected int) {
 	}
 	for _, cp := range snap.policies {
 		u, susp := cp.tracker.QuarantinedNodeCounts()
+		unhealthy += u
+		suspected += susp
+	}
+	if s.defaultTracker.PoolSize() > 0 {
+		u, susp := s.defaultTracker.QuarantinedNodeCounts()
 		unhealthy += u
 		suspected += susp
 	}
@@ -592,6 +629,11 @@ func (s *PolicyStore) PoolCapacity() (totalNodes, budgetLimit int) {
 	}
 	for _, cp := range snap.policies {
 		n, limit := cp.tracker.PoolCapacity()
+		totalNodes += n
+		budgetLimit += limit
+	}
+	if s.defaultTracker.PoolSize() > 0 {
+		n, limit := s.defaultTracker.PoolCapacity()
 		totalNodes += n
 		budgetLimit += limit
 	}
@@ -613,12 +655,23 @@ func (s *PolicyStore) PoolSnapshots() []metrics.PoolSnapshot {
 			Suspected:   suspected,
 		}}
 	}
-	out := make([]metrics.PoolSnapshot, 0, len(snap.policies))
+	out := make([]metrics.PoolSnapshot, 0, len(snap.policies)+1)
 	for _, cp := range snap.policies {
 		total, limit := cp.tracker.PoolCapacity()
 		unhealthy, suspected := cp.tracker.QuarantinedNodeCounts()
 		out = append(out, metrics.PoolSnapshot{
 			Pool:        cp.name,
+			TotalNodes:  total,
+			BudgetLimit: limit,
+			Unhealthy:   unhealthy,
+			Suspected:   suspected,
+		})
+	}
+	if s.defaultTracker.PoolSize() > 0 {
+		total, limit := s.defaultTracker.PoolCapacity()
+		unhealthy, suspected := s.defaultTracker.QuarantinedNodeCounts()
+		out = append(out, metrics.PoolSnapshot{
+			Pool:        defaultPoolLabel,
 			TotalNodes:  total,
 			BudgetLimit: limit,
 			Unhealthy:   unhealthy,
@@ -846,10 +899,12 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 	if err != nil {
 		return DiagnosticProfileConfig{}, err
 	}
-	if strings.TrimSpace(prof.ShmSize) != "" {
-		if _, err := resolveProfileQuantity("shmSize", prof.ShmSize, ""); err != nil {
-			return DiagnosticProfileConfig{}, err
-		}
+	shmSize, err := resolveProfileQuantity("shmSize", prof.ShmSize, fallback.ShmSize)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+	if err := enforceProfileResourceCeilings(prof.Name, cpuLimit, memoryLimit, tmpSizeLimit, shmSize, extraResources, sec); err != nil {
+		return DiagnosticProfileConfig{}, err
 	}
 
 	envMap, err := compileProfileEnv(prof.Env)
@@ -889,6 +944,16 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		}
 	}
 
+	runAsNonRoot := fallback.RunAsNonRoot || sec.RequireRunAsNonRoot
+	if prof.RunAsNonRoot != nil {
+		runAsNonRoot = *prof.RunAsNonRoot
+	}
+	var runAsUser *int64
+	if fallback.RunAsUser != nil {
+		uid := *fallback.RunAsUser
+		runAsUser = &uid
+	}
+
 	return DiagnosticProfileConfig{
 		Name:                prof.Name,
 		MatchReasons:        slices.Clone(prof.MatchReasons),
@@ -901,11 +966,13 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		CPULimit:            cpuLimit,
 		MemoryLimit:         memoryLimit,
 		TmpSizeLimit:        tmpSizeLimit,
-		ShmSize:             strings.TrimSpace(prof.ShmSize),
+		ShmSize:             shmSize,
 		Env:                 envMap,
 		ExtraResources:      extraResources,
 		AllowIPCLock:        prof.AllowIPCLock,
 		HostNetwork:         prof.HostNetwork,
+		RunAsNonRoot:        runAsNonRoot,
+		RunAsUser:           runAsUser,
 		ImagePullSecrets:    slices.Clone(prof.ImagePullSecrets),
 		TimeoutSeconds:      timeout,
 		MetricRules:         metricRules,
@@ -925,6 +992,11 @@ func validateProfileSecurity(prof nhv1alpha1.DiagnosticProfile, sec PolicySecuri
 			Message: fmt.Sprintf("diagnostic profile %q requests allowIPCLock=true, which is disabled by controller security policy", prof.Name),
 		}
 	}
+	if sec.RequireRunAsNonRoot && prof.RunAsNonRoot != nil && !*prof.RunAsNonRoot {
+		return &SecurityPolicyError{
+			Message: fmt.Sprintf("diagnostic profile %q requests runAsNonRoot=false, which is forbidden by controller security policy", prof.Name),
+		}
+	}
 	if len(sec.AllowedImagePrefixes) > 0 && prof.Image != "" {
 		allowed := false
 		for _, prefix := range sec.AllowedImagePrefixes {
@@ -937,6 +1009,71 @@ func validateProfileSecurity(prof nhv1alpha1.DiagnosticProfile, sec PolicySecuri
 			return &SecurityPolicyError{
 				Message: fmt.Sprintf("diagnostic profile %q image %q does not match any allowed image prefix", prof.Name, prof.Image),
 			}
+		}
+	}
+	return nil
+}
+
+func enforceProfileResourceCeilings(
+	profileName, cpuLimit, memoryLimit, tmpSizeLimit, shmSize string,
+	extraResources corev1.ResourceList,
+	sec PolicySecurityConfig,
+) error {
+	if err := checkQuantityCeiling(profileName, "cpuLimit", cpuLimit, sec.MaxCPULimit, false); err != nil {
+		return err
+	}
+	if err := checkQuantityCeiling(profileName, "memoryLimit", memoryLimit, sec.MaxMemoryLimit, false); err != nil {
+		return err
+	}
+	if err := checkQuantityCeiling(profileName, "tmpSizeLimit", tmpSizeLimit, sec.MaxTmpSizeLimit, true); err != nil {
+		return err
+	}
+	if err := checkQuantityCeiling(profileName, "shmSize", shmSize, sec.MaxShmSize, true); err != nil {
+		return err
+	}
+	if cpuQty, ok := extraResources[corev1.ResourceCPU]; ok {
+		if err := checkQuantityCeiling(profileName, "extraResources.cpu", cpuQty.String(), sec.MaxCPULimit, false); err != nil {
+			return err
+		}
+	}
+	if memQty, ok := extraResources[corev1.ResourceMemory]; ok {
+		if err := checkQuantityCeiling(profileName, "extraResources.memory", memQty.String(), sec.MaxMemoryLimit, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkQuantityCeiling(profileName, field, requested, ceiling string, allowZero bool) error {
+	ceilStr := strings.TrimSpace(ceiling)
+	if ceilStr == "" || ceilStr == "0" {
+		return nil
+	}
+	ceilQty, err := resource.ParseQuantity(ceilStr)
+	if err != nil || ceilQty.Sign() <= 0 {
+		return nil
+	}
+	reqStr := strings.TrimSpace(requested)
+	if reqStr == "" {
+		return nil
+	}
+	if reqStr == "0" {
+		if allowZero {
+			return nil
+		}
+		return &SecurityPolicyError{
+			Message: fmt.Sprintf("diagnostic profile %q sets %s=%q, which would disable the controller resource ceiling (%s)",
+				profileName, field, requested, ceilStr),
+		}
+	}
+	reqQty, err := resource.ParseQuantity(reqStr)
+	if err != nil {
+		return err
+	}
+	if reqQty.Cmp(ceilQty) > 0 {
+		return &SecurityPolicyError{
+			Message: fmt.Sprintf("diagnostic profile %q requests %s=%s, exceeding controller ceiling %s",
+				profileName, field, reqStr, ceilStr),
 		}
 	}
 	return nil

@@ -50,6 +50,11 @@ spec:
             {{- if .Values.metrics.enabled }}
             - --metrics-bind-address=:{{ .Values.metrics.port }}
             - --metrics-secure={{ .Values.metrics.secure }}
+            {{- if and .Values.metrics.secure .Values.metrics.tls .Values.metrics.tls.secretName }}
+            - --metrics-cert-dir=/etc/nodehealth/metrics-certs
+            - --metrics-cert-name={{ default "tls.crt" .Values.metrics.tls.certName }}
+            - --metrics-cert-key={{ default "tls.key" .Values.metrics.tls.keyName }}
+            {{- end }}
             {{- else }}
             - --metrics-bind-address=0
             {{- end }}
@@ -97,6 +102,18 @@ spec:
             {{- if hasKey .Values.controller "diagnosticMemoryLimit" }}
             - {{ printf "--diagnostic-memory-limit=%s" (.Values.controller.diagnosticMemoryLimit | toString) | quote }}
             {{- end }}
+            {{- if hasKey .Values.controller "diagnosticMaxCPULimit" }}
+            - {{ printf "--diagnostic-max-cpu-limit=%s" (.Values.controller.diagnosticMaxCPULimit | toString) | quote }}
+            {{- end }}
+            {{- if hasKey .Values.controller "diagnosticMaxMemoryLimit" }}
+            - {{ printf "--diagnostic-max-memory-limit=%s" (.Values.controller.diagnosticMaxMemoryLimit | toString) | quote }}
+            {{- end }}
+            {{- if hasKey .Values.controller "diagnosticMaxTmpSizeLimit" }}
+            - {{ printf "--diagnostic-max-tmp-size-limit=%s" (.Values.controller.diagnosticMaxTmpSizeLimit | toString) | quote }}
+            {{- end }}
+            {{- if hasKey .Values.controller "diagnosticMaxShmSize" }}
+            - {{ printf "--diagnostic-max-shm-size=%s" (.Values.controller.diagnosticMaxShmSize | toString) | quote }}
+            {{- end }}
             {{- if .Values.controller.diagnosticShmSize }}
             - --diagnostic-shm-size={{ .Values.controller.diagnosticShmSize }}
             {{- end }}
@@ -105,6 +122,10 @@ spec:
             {{- end }}
             - --diagnostic-allow-ipc-lock={{ default false .Values.controller.diagnosticAllowIPCLock }}
             - --diagnostic-host-network={{ default false .Values.controller.diagnosticHostNetwork }}
+            - --diagnostic-run-as-non-root={{ default false .Values.controller.diagnosticRunAsNonRoot }}
+            {{- if .Values.controller.diagnosticRunAsUser }}
+            - --diagnostic-run-as-user={{ .Values.controller.diagnosticRunAsUser }}
+            {{- end }}
             {{- if .Values.controller.diagnosticImagePullSecrets }}
             - --diagnostic-image-pull-secrets={{ .Values.controller.diagnosticImagePullSecrets }}
             {{- end }}
@@ -148,6 +169,11 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.tls .Values.metrics.tls.secretName }}
+            - name: metrics-certs
+              mountPath: /etc/nodehealth/metrics-certs
+              readOnly: true
+            {{- end }}
             {{- if and .Values.controller.webhook .Values.controller.webhook.url .Values.controller.webhook.secretName }}
             - name: webhook-secret
               mountPath: /etc/nodehealth/webhook
@@ -180,6 +206,11 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.tls .Values.metrics.tls.secretName }}
+        - name: metrics-certs
+          secret:
+            secretName: {{ .Values.metrics.tls.secretName }}
+        {{- end }}
         {{- if and .Values.controller.webhook .Values.controller.webhook.url .Values.controller.webhook.secretName }}
         - name: webhook-secret
           secret:

@@ -168,6 +168,7 @@ spec:
                             is set or Command has more than one element, the controller executes directly
                             without wrapping in /bin/sh -c.
                           items:
+                            maxLength: 1024
                             type: string
                           maxItems: 32
                           type: array
@@ -175,6 +176,7 @@ spec:
                           description: Command overrides the container entrypoint/command
                             for the diagnostic Job.
                           items:
+                            maxLength: 4096
                             type: string
                           maxItems: 16
                           type: array
@@ -221,6 +223,7 @@ spec:
                           description: ImagePullSecrets lists Secret names used to
                             pull private diagnostic images.
                           items:
+                            maxLength: 253
                             type: string
                           maxItems: 16
                           type: array
@@ -228,6 +231,7 @@ spec:
                           description: MatchReasons lists NodeReport spec.reason values
                             routed to this profile.
                           items:
+                            maxLength: 128
                             type: string
                           maxItems: 32
                           type: array
@@ -304,6 +308,12 @@ spec:
                           maxLength: 63
                           minLength: 1
                           type: string
+                        runAsNonRoot:
+                          description: |-
+                            RunAsNonRoot enforces non-root execution on the diagnostic Pod when true.
+                            When the controller enforces --diagnostic-run-as-non-root=true, policies may
+                            not override this to false.
+                          type: boolean
                         runtimeClassName:
                           description: |-
                             RuntimeClassName specifies the Kubernetes RuntimeClass for the diagnostic
@@ -351,6 +361,7 @@ spec:
                     description: SkipNamespaces overrides the list of namespaces skipped
                       during safe drain.
                     items:
+                      maxLength: 63
                       type: string
                     maxItems: 32
                     type: array
@@ -426,6 +437,7 @@ spec:
                   UnhealthyConditions lists NodeCondition rules (e.g. "GPUXidError=True")
                   that trigger L1 deterministic quarantine.
                 items:
+                  maxLength: 128
                   type: string
                 maxItems: 32
                 type: array

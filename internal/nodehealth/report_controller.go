@@ -167,6 +167,7 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	var node corev1.Node
 	if err := r.Get(ctx, types.NamespacedName{Name: report.Spec.NodeName}, &node); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.clearActiveNodeJob(report.Spec.NodeName, "")
 			return ctrl.Result{}, r.finishReport(ctx, &report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy,
 				"NodeNotFound", fmt.Sprintf("Node %s no longer exists", report.Spec.NodeName), now, false)
 		}
@@ -225,8 +226,9 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	// Step 2: Refuse to permanently quarantine a Suspected node when no
-	// diagnostic image is configured.
-	if severity == nhv1alpha1.SeveritySuspected && prof.Image == "" {
+	// diagnostic image is configured (preserve in-flight diagnostic Jobs if a
+	// policy edit cleared the image mid-diagnosis).
+	if severity == nhv1alpha1.SeveritySuspected && prof.Image == "" && report.Status.DiagnosticJob == "" {
 		report.Status.Phase = nhv1alpha1.ReportPhasePending
 		report.Status.Message = "Diagnostic image not configured; suspected node not quarantined"
 		r.setReadyCondition(&report, metav1.ConditionFalse, "DiagnosticImageNotConfigured", report.Status.Message)
@@ -326,9 +328,14 @@ func (r *NodeReportReconciler) reconcileSuspectedPreflight(
 	eff ResolvedPolicy,
 	now time.Time,
 ) (bool, ctrl.Result, error) {
-	done, res, err := r.reconcileAggregation(ctx, report, beforeStatus, eff, now)
-	if done || err != nil {
-		return true, res, err
+	// Reports already in BlockedByBudget have passed multi-task aggregation and
+	// are waiting for quarantine budget capacity; do not expire them as
+	// AggregationExpired while waiting on budget retries.
+	if report.Status.Phase != nhv1alpha1.ReportPhaseBlockedByBudget {
+		done, res, err := r.reconcileAggregation(ctx, report, beforeStatus, eff, now)
+		if done || err != nil {
+			return true, res, err
+		}
 	}
 
 	if eff.DiagnosticCooldown > 0 {
@@ -467,7 +474,7 @@ func (r *NodeReportReconciler) reconcileVerify(
 		}
 	}
 
-	if prof.Image == "" {
+	if prof.Image == "" && report.Status.DiagnosticJob == "" {
 		report.Status.Phase = nhv1alpha1.ReportPhasePending
 		report.Status.Message = "Diagnostic image not configured; node verification deferred"
 		r.setReadyCondition(report, metav1.ConditionFalse, "DiagnosticImageNotConfigured", report.Status.Message)
@@ -575,37 +582,63 @@ func (r *NodeReportReconciler) handleDeletion(ctx context.Context, report *nhv1a
 		return nil
 	}
 	if !report.Status.Phase.IsTerminal() {
-		otherActive, err := r.hasOtherActiveDiagnosingReport(ctx, report.Spec.NodeName, report.Name)
-		if err != nil {
+		if err := r.cleanupActiveReportOnDeletion(ctx, report); err != nil {
 			return err
-		}
-		if !otherActive {
-			var node corev1.Node
-			if err := r.Get(ctx, types.NamespacedName{Name: report.Spec.NodeName}, &node); err == nil {
-				orig := node.DeepCopy()
-				if RemoveTaint(&node, r.suspectedKey()) {
-					if !HasTaint(&node, r.unhealthyKey()) {
-						ClearQuarantineAnnotations(&node)
-					}
-					if patchErr := r.Patch(ctx, &node, client.MergeFrom(orig)); patchErr != nil {
-						return patchErr
-					}
-				}
-			} else if !apierrors.IsNotFound(err) {
-				return err
-			}
-			if report.Status.DiagnosticJob != "" {
-				if ns, name, ok := strings.Cut(report.Status.DiagnosticJob, "/"); ok {
-					prop := metav1.DeletePropagationBackground
-					_ = r.Delete(ctx, &batchv1.Job{
-						Name: name, Namespace: ns,
-					}, &client.DeleteOptions{PropagationPolicy: &prop})
-					r.clearActiveNodeJob(report.Spec.NodeName, report.Status.DiagnosticJob)
-				}
-			}
 		}
 	}
 	return r.removeFinalizer(ctx, report)
+}
+
+func (r *NodeReportReconciler) cleanupActiveReportOnDeletion(ctx context.Context, report *nhv1alpha1.NodeReport) error {
+	unlock := r.lockNodeDiag(report.Spec.NodeName)
+	defer unlock()
+
+	otherActive, err := r.hasOtherActiveDiagnosingReport(ctx, report.Spec.NodeName, report.Name, report.Status.DiagnosticJob)
+	if err != nil {
+		return err
+	}
+	if otherActive {
+		return nil
+	}
+	var node corev1.Node
+	if err := r.Get(ctx, types.NamespacedName{Name: report.Spec.NodeName}, &node); err == nil {
+		orig := node.DeepCopy()
+		if RemoveTaint(&node, r.suspectedKey()) {
+			if !HasTaint(&node, r.unhealthyKey()) {
+				ClearQuarantineAnnotations(&node)
+			}
+			if patchErr := patchNodeOptimistic(ctx, r.Client, orig, &node); patchErr != nil {
+				return patchErr
+			}
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return err
+	}
+	r.deleteOwnedDiagnosticJob(ctx, report)
+	return nil
+}
+
+func (r *NodeReportReconciler) deleteOwnedDiagnosticJob(ctx context.Context, report *nhv1alpha1.NodeReport) {
+	if report.Status.DiagnosticJob == "" {
+		return
+	}
+	ns, name, ok := strings.Cut(report.Status.DiagnosticJob, "/")
+	if !ok || ns != r.diagnosticNamespace() || name == "" {
+		return
+	}
+	var job batchv1.Job
+	if err := r.getJobDirectFallback(ctx, types.NamespacedName{Namespace: ns, Name: name}, &job); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.clearActiveNodeJob(report.Spec.NodeName, report.Status.DiagnosticJob)
+		}
+		return
+	}
+	if job.Labels[ManagedByLabel] != ManagedByValue || !jobTargetsNode(&job, report.Spec.NodeName) {
+		return
+	}
+	prop := metav1.DeletePropagationBackground
+	_ = r.Delete(ctx, &job, &client.DeleteOptions{PropagationPolicy: &prop})
+	r.clearActiveNodeJob(report.Spec.NodeName, report.Status.DiagnosticJob)
 }
 
 func (r *NodeReportReconciler) removeFinalizer(ctx context.Context, report *nhv1alpha1.NodeReport) error {
@@ -616,17 +649,17 @@ func (r *NodeReportReconciler) removeFinalizer(ctx context.Context, report *nhv1
 	return r.Update(ctx, report)
 }
 
-func (r *NodeReportReconciler) hasOtherActiveDiagnosingReport(ctx context.Context, nodeName, excludeName string) (bool, error) {
+func (r *NodeReportReconciler) hasOtherActiveDiagnosingReport(ctx context.Context, nodeName, excludeName, jobRef string) (bool, error) {
 	items, err := r.listReportsForNode(ctx, nodeName)
 	if err != nil {
 		return false, err
 	}
 	for i := range items {
 		item := &items[i]
-		if item.Name == excludeName || !item.DeletionTimestamp.IsZero() {
+		if item.Name == excludeName || !item.DeletionTimestamp.IsZero() || item.Status.Phase.IsTerminal() {
 			continue
 		}
-		if item.Status.Phase == nhv1alpha1.ReportPhaseDiagnosing {
+		if item.Status.Phase == nhv1alpha1.ReportPhaseDiagnosing || (jobRef != "" && item.Status.DiagnosticJob == jobRef) {
 			return true, nil
 		}
 	}
@@ -643,7 +676,16 @@ func (r *NodeReportReconciler) ensureSuspectedTaint(ctx context.Context, node *c
 	if !taintAdded && !annChanged {
 		return false, nil
 	}
-	if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+	if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+		if apierrors.IsConflict(err) {
+			var fresh corev1.Node
+			if getErr := r.Get(ctx, types.NamespacedName{Name: node.Name}, &fresh); getErr == nil {
+				if HasTaint(&fresh, r.unhealthyKey()) || HasTaint(&fresh, r.suspectedKey()) {
+					*node = fresh
+					return false, nil
+				}
+			}
+		}
 		return false, err
 	}
 	log.FromContext(ctx).Info("Applied suspected taint on Node for diagnostic verification", "node", node.Name, "report", report.Name)
@@ -777,7 +819,7 @@ func (r *NodeReportReconciler) escalateNode(ctx context.Context, node *corev1.No
 	if !removed && !added && !annChanged {
 		return nil
 	}
-	return r.Patch(ctx, node, client.MergeFrom(orig))
+	return patchNodeOptimistic(ctx, r.Client, orig, node)
 }
 
 func (r *NodeReportReconciler) updateStatusIfChanged(
@@ -918,11 +960,17 @@ func (r *NodeReportReconciler) mapDiagnosticJobToReports(ctx context.Context, ob
 		}
 		return nil
 	}
+	jobRef := obj.GetNamespace() + "/" + obj.GetName()
+	if job, ok := obj.(*batchv1.Job); ok {
+		s, f := jobOutcome(job)
+		if !job.DeletionTimestamp.IsZero() || s || f {
+			r.clearActiveNodeJob(nodeName, jobRef)
+		}
+	}
 	items, err := r.listReportsForNode(ctx, nodeName)
 	if err != nil {
 		return nil
 	}
-	jobRef := obj.GetNamespace() + "/" + obj.GetName()
 	ownerUID := obj.GetAnnotations()[ReportUIDAnnotation]
 	var reqs []reconcile.Request
 	for i := range items {

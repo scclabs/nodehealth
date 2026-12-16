@@ -203,7 +203,7 @@ func (r *NodeConditionReconciler) reconcileUnhealthy(
 	taintChanged := EnsureTaint(node, taintKey, TaintValueTrue)
 	annChanged := SetQuarantineAnnotations(node, fmt.Sprintf("%s=%s", rule.Type, rule.UnhealthyStatus), "L1/condition", now)
 	if taintChanged || annChanged {
-		if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+		if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 			eff.Budget.ReleaseReservation(node.Name)
 			return ctrl.Result{}, err
 		}
@@ -245,7 +245,7 @@ func (r *NodeConditionReconciler) reconcileAutoClear(
 	taintChanged := RemoveTaint(node, taintKey)
 	annChanged := ClearQuarantineAnnotations(node)
 	if taintChanged || annChanged {
-		if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+		if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 			return err
 		}
 		metrics.RecordQuarantineAction("L1", "clear_taint", "recovered", false)
@@ -326,7 +326,7 @@ func (r *NodeConditionReconciler) clearAutoVerifyAnnotation(ctx context.Context,
 	}
 	orig := node.DeepCopy()
 	delete(node.Annotations, AutoVerifyAnnotation)
-	return r.Patch(ctx, node, client.MergeFrom(orig))
+	return patchNodeOptimistic(ctx, r.Client, orig, node)
 }
 
 func (r *NodeConditionReconciler) now() time.Time {

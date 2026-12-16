@@ -65,6 +65,7 @@ const (
 	defaultMaxDrains     = 2
 	defaultDrainTimeout  = 30 * time.Minute
 	drainSlotRequeue     = 15 * time.Second
+	drainSlotLease       = 2 * time.Minute
 	drainPDBRequeue      = 15 * time.Second
 	drainPollRequeue     = 10 * time.Second
 	drainPodListPageSize = 500
@@ -122,7 +123,7 @@ type NodeDrainReconciler struct {
 	Now func() time.Time
 
 	mu           sync.Mutex
-	activeDrains map[string]struct{}
+	activeDrains map[string]time.Time
 }
 
 // Reconcile safely evicts eligible Pods from a confirmed unhealthy Node.
@@ -171,6 +172,9 @@ func (r *NodeDrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	now := r.now().UTC()
 	startedAt, err := r.ensureDrainingAnnotations(ctx, &node, now)
 	if err != nil {
+		if state != DrainStateDraining {
+			r.releaseSlot(node.Name)
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -266,18 +270,25 @@ func (r *NodeDrainReconciler) isEligibleNode(node *corev1.Node) bool {
 }
 
 func (r *NodeDrainReconciler) acquireSlot(nodeName string) bool {
+	now := r.now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.activeDrains == nil {
-		r.activeDrains = make(map[string]struct{})
+		r.activeDrains = make(map[string]time.Time)
+	}
+	for n, lastSeen := range r.activeDrains {
+		if now.Sub(lastSeen) > drainSlotLease {
+			delete(r.activeDrains, n)
+		}
 	}
 	if _, ok := r.activeDrains[nodeName]; ok {
+		r.activeDrains[nodeName] = now
 		return true
 	}
 	if len(r.activeDrains) >= r.maxConcurrentDrains() {
 		return false
 	}
-	r.activeDrains[nodeName] = struct{}{}
+	r.activeDrains[nodeName] = now
 	return true
 }
 
@@ -294,7 +305,7 @@ func (r *NodeDrainReconciler) clearDrainAnnotations(ctx context.Context, node *c
 	orig := node.DeepCopy()
 	delete(node.Annotations, DrainStateAnnotation)
 	delete(node.Annotations, DrainStartedAtAnnotation)
-	if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+	if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 		return err
 	}
 	log.FromContext(ctx).Info("Cleared drain annotations on Node after unhealthy taint removed", "node", node.Name)
@@ -330,7 +341,7 @@ func (r *NodeDrainReconciler) ensureDrainingAnnotations(ctx context.Context, nod
 	}
 	node.Annotations[DrainStateAnnotation] = DrainStateDraining
 	node.Annotations[DrainStartedAtAnnotation] = startedAt.Format(time.RFC3339)
-	if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+	if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 		return time.Time{}, err
 	}
 	log.FromContext(ctx).Info("Started draining unhealthy Node",
@@ -566,6 +577,7 @@ func (r *NodeDrainReconciler) EventPredicate() predicate.Funcs {
 			if !ok {
 				return false
 			}
+			r.releaseSlot(node.Name)
 			return HasTaint(node, unhealthyKey) || node.Annotations[DrainStateAnnotation] == DrainStateDraining
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
