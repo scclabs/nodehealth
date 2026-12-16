@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
@@ -177,6 +178,9 @@ func (r *NodeHealthPolicyReconciler) now() time.Time {
 func (r *NodeHealthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&nhv1alpha1.NodeHealthPolicy{}).
+		WithOptions(controller.Options{
+			RateLimiter: DefaultControllerRateLimiter(),
+		}).
 		Named("nodehealth-policies").
 		Complete(r)
 }

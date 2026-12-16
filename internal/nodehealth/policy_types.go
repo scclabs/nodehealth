@@ -147,6 +147,17 @@ type compiledPolicy struct {
 }
 
 type policySnapshot struct {
-	policies []*compiledPolicy
-	byName   map[string]*compiledPolicy
+	version           uint64
+	policies          []*compiledPolicy
+	byName            map[string]*compiledPolicy
+	watchedLabelKeys  []string
+	watchAllLabels    bool
+	watchedConditions []corev1.NodeConditionType
+}
+
+type ownerCacheEntry struct {
+	policyName     string
+	matchesDefault bool
+	snapVersion    uint64
+	labelHash      uint64
 }

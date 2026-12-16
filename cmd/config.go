@@ -45,6 +45,8 @@ type managerConfig struct {
 	enableLeaderElection           bool
 	leaderElectionID               string
 	shardSelectorStr               string
+	shardID                        int
+	shardCount                     int
 	unhealthyConditions            string
 	unhealthyTaintKey              string
 	suspectedTaintKey              string
@@ -107,6 +109,7 @@ type parsedConfig struct {
 	condRules            []nodehealth.ConditionRule
 	poolSel              labels.Selector
 	shardSel             labels.Selector
+	shard                nodehealth.ShardConfig
 	extraRes             corev1.ResourceList
 	diagCmd              []string
 	allowedImagePrefixes []string
@@ -132,6 +135,10 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 	fs.StringVar(&cfg.shardSelectorStr, "shard-selector", "",
 		"Optional Node label selector restricting the Informer cache to one horizontal shard "+
 			"(e.g. 'topology.kubernetes.io/zone=az-a').")
+	fs.IntVar(&cfg.shardID, "shard-id", 0,
+		"Zero-based deterministic hash shard index (0 <= shard-id < shard-count).")
+	fs.IntVar(&cfg.shardCount, "shard-count", 1,
+		"Total number of deterministic hash shards (1 disables hash sharding; >1 enables active-active sharding).")
 	fs.StringVar(&cfg.unhealthyConditions, "unhealthy-conditions", "GPUXidError=True,RDMALinkDown=True,GPUHealthy=False",
 		"Comma-separated deterministic NodeConditions that trigger permanent quarantine.")
 	fs.StringVar(&cfg.unhealthyTaintKey, "unhealthy-taint-key", nodehealth.DefaultUnhealthyTaintKey,
@@ -301,6 +308,11 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 		}
 	}
 
+	shardCfg := nodehealth.ShardConfig{ID: cfg.shardID, Count: cfg.shardCount}
+	if err := shardCfg.Validate(); err != nil {
+		return parsedConfig{}, fmt.Errorf("invalid shard flags: %w", err)
+	}
+
 	extraRes, err := nodehealth.ParseResourceMap(splitList(cfg.diagnosticExtraResources))
 	if err != nil {
 		return parsedConfig{}, fmt.Errorf("invalid flag diagnostic-extra-resources: %w", err)
@@ -347,6 +359,7 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 		condRules:            condRules,
 		poolSel:              poolSel,
 		shardSel:             shardSel,
+		shard:                shardCfg,
 		extraRes:             extraRes,
 		diagCmd:              diagCmd,
 		allowedImagePrefixes: allowedPrefixes,

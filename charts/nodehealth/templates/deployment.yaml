@@ -61,6 +61,8 @@ spec:
             {{- if .Values.controller.shardSelector }}
             - --shard-selector={{ .Values.controller.shardSelector }}
             {{- end }}
+            - --shard-id={{ default 0 .Values.controller.shardID }}
+            - --shard-count={{ default 1 .Values.controller.shardCount }}
             - --unhealthy-conditions={{ .Values.controller.unhealthyConditions }}
             - --unhealthy-taint-key={{ .Values.controller.unhealthyTaintKey }}
             - --suspected-taint-key={{ .Values.controller.suspectedTaintKey }}

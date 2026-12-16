@@ -72,6 +72,8 @@ networkPolicy:
 
 controller:
   shardSelector: ""
+  shardID: 0
+  shardCount: 1
   unhealthyConditions: "GPUXidError=True,RDMALinkDown=True,GPUHealthy=False"
   unhealthyTaintKey: "scclabs.dev/node-unhealthy"
   suspectedTaintKey: "scclabs.dev/node-suspected"

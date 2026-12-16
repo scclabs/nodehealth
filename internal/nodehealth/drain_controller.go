@@ -92,6 +92,9 @@ type NodeDrainReconciler struct {
 	// NodeHealthPolicy CRs and CLI defaults.
 	Policies *PolicyStore
 
+	// Shard restricts draining to nodes hashing to this shard when Count > 1.
+	Shard ShardConfig
+
 	// UnhealthyTaintKey defaults to DefaultUnhealthyTaintKey.
 	UnhealthyTaintKey string
 
@@ -130,6 +133,9 @@ type NodeDrainReconciler struct {
 func (r *NodeDrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if r.Policies == nil {
 		return ctrl.Result{}, fmt.Errorf("NodeDrainReconciler Policies store must not be nil")
+	}
+	if !r.Shard.OwnsNode(req.Name) {
+		return ctrl.Result{}, nil
 	}
 	logger := log.FromContext(ctx)
 
@@ -248,7 +254,7 @@ func (r *NodeDrainReconciler) podReader() client.Reader {
 }
 
 func (r *NodeDrainReconciler) resolveDrainPolicy(node *corev1.Node) (ResolvedPolicy, bool) {
-	if node == nil || r.Policies == nil {
+	if node == nil || r.Policies == nil || !r.Shard.OwnsNode(node.Name) {
 		return ResolvedPolicy{}, false
 	}
 	if !r.AllowControlPlane && IsControlPlaneNode(node) {
@@ -534,7 +540,7 @@ func (r *NodeDrainReconciler) EventPredicate() predicate.Funcs {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			node, ok := e.Object.(*corev1.Node)
-			if !ok {
+			if !ok || !r.Shard.OwnsNode(node.Name) {
 				return false
 			}
 			if HasTaint(node, unhealthyKey) {
@@ -549,7 +555,7 @@ func (r *NodeDrainReconciler) EventPredicate() predicate.Funcs {
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldNode, ok1 := e.ObjectOld.(*corev1.Node)
 			newNode, ok2 := e.ObjectNew.(*corev1.Node)
-			if !ok1 || !ok2 {
+			if !ok1 || !ok2 || !r.Shard.OwnsNode(newNode.Name) {
 				return false
 			}
 			oldHas := HasTaint(oldNode, unhealthyKey)
@@ -574,7 +580,7 @@ func (r *NodeDrainReconciler) EventPredicate() predicate.Funcs {
 		},
 		DeleteFunc: func(e event.DeleteEvent) bool {
 			node, ok := e.Object.(*corev1.Node)
-			if !ok {
+			if !ok || !r.Shard.OwnsNode(node.Name) {
 				return false
 			}
 			r.releaseSlot(node.Name)
@@ -599,7 +605,10 @@ func (r *NodeDrainReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Node{}).
 		WithEventFilter(r.EventPredicate()).
-		WithOptions(controller.Options{MaxConcurrentReconciles: maxConc}).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: maxConc,
+			RateLimiter:             DefaultControllerRateLimiter(),
+		}).
 		Named("nodehealth-drain").
 		Complete(r)
 }

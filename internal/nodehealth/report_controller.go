@@ -106,6 +106,9 @@ type NodeReportReconciler struct {
 	// Policies resolves per-pool NodeHealthPolicy overrides and CLI defaults.
 	Policies *PolicyStore
 
+	// Shard restricts reconciliation to reports targeting nodes owned by this shard.
+	Shard ShardConfig
+
 	// Global taint keys and cluster-level runtime settings.
 	UnhealthyTaintKey   string
 	SuspectedTaintKey   string
@@ -150,6 +153,9 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	var report nhv1alpha1.NodeReport
 	if err := r.Get(ctx, req.NamespacedName, &report); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !r.Shard.OwnsNode(report.Spec.NodeName) {
+		return ctrl.Result{}, nil
 	}
 
 	if !report.DeletionTimestamp.IsZero() {
@@ -484,7 +490,7 @@ func (r *NodeReportReconciler) EventPredicate() predicate.Funcs {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			rep, ok := e.Object.(*nhv1alpha1.NodeReport)
-			if !ok {
+			if !ok || !r.Shard.OwnsNode(rep.Spec.NodeName) {
 				return false
 			}
 			if r.ReportTTL > 0 && rep.Status.Phase.IsTerminal() {
@@ -495,7 +501,7 @@ func (r *NodeReportReconciler) EventPredicate() predicate.Funcs {
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldRep, ok1 := e.ObjectOld.(*nhv1alpha1.NodeReport)
 			newRep, ok2 := e.ObjectNew.(*nhv1alpha1.NodeReport)
-			if !ok1 || !ok2 {
+			if !ok1 || !ok2 || !r.Shard.OwnsNode(newRep.Spec.NodeName) {
 				return false
 			}
 			if oldRep.Generation != newRep.Generation || oldRep.DeletionTimestamp.IsZero() != newRep.DeletionTimestamp.IsZero() {
@@ -547,10 +553,16 @@ func DiagnosticJobPredicate() predicate.Funcs {
 // race the owning report's settleSiblingReports and launch a duplicate Job.
 func (r *NodeReportReconciler) mapDiagnosticJobToReports(ctx context.Context, obj client.Object) []reconcile.Request {
 	nodeName := obj.GetAnnotations()[NodeNameAnnotation]
+	if nodeName != "" && !r.Shard.OwnsNode(nodeName) {
+		return nil
+	}
 	if nodeName == "" {
 		nodeName = obj.GetLabels()[NodeLabel]
 	}
 	reportLabel := obj.GetLabels()[ReportLabel]
+	if nodeName != "" && !r.Shard.OwnsNode(nodeName) {
+		return nil
+	}
 	if nodeName == "" {
 		if reportLabel != "" {
 			return []reconcile.Request{{Name: reportLabel}}
@@ -617,7 +629,10 @@ func (r *NodeReportReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&nhv1alpha1.NodeReport{}, builder.WithPredicates(r.EventPredicate())).
 		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.mapDiagnosticJobToReports),
 			builder.WithPredicates(DiagnosticJobPredicate())).
-		WithOptions(controller.Options{MaxConcurrentReconciles: maxConc}).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: maxConc,
+			RateLimiter:             DefaultControllerRateLimiter(),
+		}).
 		Named("nodehealth-reports").
 		Complete(r)
 }

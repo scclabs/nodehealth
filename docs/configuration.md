@@ -129,9 +129,9 @@ kubectl nodehealth report gpu-node-01 --reason NCCLTimeout --task-ref ml/job-a
 
 控制器针对大规模集群（万级至十万级节点）内置了多层内存与锁争用优化：
 
-- **节点与 Pod 缓存裁剪**：Informer Transform 自动裁剪 Node 的 `Images`、`VolumesAttached`、`VolumesInUse`、`Addresses`、`Capacity`、`Allocatable`、`NodeInfo`、`ManagedFields`、`last-applied-configuration` 及非 `nodehealth.scclabs.dev/` 注解；Pod 缓存严格收敛至诊断命名空间内带 `nodehealth.scclabs.dev/managed-by` 标签的诊断 Pod 并裁剪容器明细。
-- **事件 Predicate 与无锁快路径**：`NodeConditionReconciler`、`NodeReportReconciler`、`NodeDrainReconciler` 与 `PolicyStore` 入口均配备心跳剪枝与回环过滤，稳态 kubelet 心跳在无锁快路径中直接丢弃。
-- **并发、水平分片与 API 限流参数**：可按集群规模调整 `--max-concurrent-reconciles`（默认 `4`）、`--kube-api-qps`（默认 `50`）、`--kube-api-burst`（默认 `100`）；超十万节点或跨可用区场景可配置 `--shard-selector`（如 `topology.kubernetes.io/zone=az-a`）配合独立 `--leader-election-id` 在 Informer 源头进行水平分片。
+- **节点与 Pod 缓存裁剪**：Informer Transform 自动裁剪 Node 的 `Images`、`VolumesAttached`、`VolumesInUse`、`Addresses`、`Capacity`、`Allocatable`、`NodeInfo`、`ManagedFields`、`last-applied-configuration`、高频噪声标签 `nvidia.com/gfd.timestamp` 及非 `nodehealth.scclabs.dev/` 注解；Pod 缓存严格收敛至诊断命名空间内带 `nodehealth.scclabs.dev/managed-by` 标签的诊断 Pod 并裁剪容器明细。
+- **GFD 噪声免疫与 O(1) 路由**：`PolicyStore` 仅对比策略与默认选择器引用的标签键与被监控的 `NodeCondition` 类型（无视 `nvidia.com/gfd.timestamp` 等 50+ 无关标签刷新与非监控条件抖动），并通过版本化标签哈希缓存实现 O(1) 策略解析、单锁批量 `ReindexNodes` 及 4 合 1 紧凑 `uint8` 位图 `PoolTracker`。
+- **并发、水平分片、退避限流与抖动 GC**：可按集群规模调整 `--max-concurrent-reconciles`（默认 `4`）、`--kube-api-qps`（默认 `50`）、`--kube-api-burst`（默认 `100`）；所有控制器均内置指数退避 `RateLimiter`（`100ms` ~ `5m`），终态 `NodeReport` GC 叠加 0–5% 确定性哈希抖动防止集中打满 etcd；超十万至百万节点场景可配置 `--shard-selector`（按拓扑标签分片）或 `--shard-id` / `--shard-count`（基于 FNV-1a 的确定性多主水平分片，自动隔离各分片选主锁）。
 
 ## 相关文档
 

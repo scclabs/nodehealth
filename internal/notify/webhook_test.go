@@ -309,7 +309,9 @@ func TestWebhookEventFiltering(t *testing.T) {
 	}()
 	defer func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("Start returned unexpected error: %v", err)
+		}
 	}()
 
 	notifier.Notify(EventPayload{Event: EventNodeDrained, Node: "n1"})
@@ -370,7 +372,9 @@ func TestWebhookRetryOn5xxAndSuccess(t *testing.T) {
 	}()
 	defer func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("Start returned unexpected error: %v", err)
+		}
 	}()
 
 	notifier.Notify(EventPayload{
@@ -429,7 +433,9 @@ func TestWebhookRedirectRejected(t *testing.T) {
 	}()
 	defer func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("Start returned unexpected error: %v", err)
+		}
 	}()
 
 	notifier.Notify(EventPayload{
@@ -501,7 +507,9 @@ func TestWebhookQueueFullDropsNonBlocking(t *testing.T) {
 	}()
 	defer func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("Start returned unexpected error: %v", err)
+		}
 	}()
 
 	for i := range 2 {
@@ -569,7 +577,9 @@ func TestWebhookCircuitBreakerOpensAndRecovers(t *testing.T) {
 	}()
 	defer func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("Start returned unexpected error: %v", err)
+		}
 	}()
 
 	waitResult := func(want string) {
@@ -671,7 +681,9 @@ func TestWebhookSSRFProtection(t *testing.T) {
 		}()
 		defer func() {
 			cancel()
-			<-done
+			if err := <-done; err != nil {
+				t.Errorf("Start returned unexpected error: %v", err)
+			}
 		}()
 
 		notifier.Notify(EventPayload{
@@ -793,7 +805,9 @@ func TestWebhookSecretHotReload(t *testing.T) {
 	}()
 	defer func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("Start returned unexpected error: %v", err)
+		}
 	}()
 
 	// First delivery uses initial secret.
@@ -926,7 +940,9 @@ func TestWebhookAuthHeaderHotReloadAndPolicyPayload(t *testing.T) {
 	go func() { done <- notifier.Start(ctx) }()
 	defer func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("Start returned unexpected error: %v", err)
+		}
 	}()
 
 	const testPolicyH100 = "h100"

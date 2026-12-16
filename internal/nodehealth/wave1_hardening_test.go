@@ -166,9 +166,14 @@ func TestB14HandleDeletionValidatesJobOwnershipAndSharedSibling(t *testing.T) {
 	})
 }
 
+const (
+	testGPUUnhealthyRule  = "GPUUnhealthy=True"
+	testRoCEUnhealthyRule = "RoCELinkUnhealthy=True"
+)
+
 func TestB15MatchesUnhealthyConditionPicksLongestDuration(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-	rules, err := ParseConditionRules([]string{"GPUUnhealthy=True", "RoCELinkUnhealthy=True"})
+	rules, err := ParseConditionRules([]string{testGPUUnhealthyRule, testRoCEUnhealthyRule})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,7 +19,6 @@ package nodehealth
 import (
 	"context"
 	"fmt"
-	"maps"
 	"strconv"
 	"sync"
 	"time"
@@ -53,6 +52,9 @@ type NodeConditionReconciler struct {
 
 	// Policies resolves per-pool NodeHealthPolicy overrides and CLI defaults.
 	Policies *PolicyStore
+
+	// Shard restricts reconciliation to nodes hashing to this shard when Count > 1.
+	Shard ShardConfig
 
 	// UnhealthyTaintKey defaults to DefaultUnhealthyTaintKey.
 	UnhealthyTaintKey string
@@ -88,6 +90,9 @@ type NodeConditionReconciler struct {
 func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if r.Policies == nil {
 		return ctrl.Result{}, fmt.Errorf("NodeConditionReconciler Policies store must not be nil")
+	}
+	if !r.Shard.OwnsNode(req.Name) {
+		return ctrl.Result{}, nil
 	}
 	logger := log.FromContext(ctx)
 
@@ -358,7 +363,7 @@ func (r *NodeConditionReconciler) event(node *corev1.Node, eventType, reason, ms
 }
 
 func (r *NodeConditionReconciler) matchesPoolAndScope(node *corev1.Node) bool {
-	if node == nil || r.Policies == nil {
+	if node == nil || r.Policies == nil || !r.Shard.OwnsNode(node.Name) {
 		return false
 	}
 	if !r.AllowControlPlane && IsControlPlaneNode(node) {
@@ -368,40 +373,9 @@ func (r *NodeConditionReconciler) matchesPoolAndScope(node *corev1.Node) bool {
 	return matched
 }
 
-func conditionsStatusEqual(oldConds, newConds []corev1.NodeCondition) bool {
-	if len(oldConds) != len(newConds) {
-		return false
-	}
-	for i := range newConds {
-		if oldConds[i].Type == newConds[i].Type {
-			if oldConds[i].Status != newConds[i].Status {
-				return false
-			}
-			continue
-		}
-		matched := false
-		for j := range oldConds {
-			if oldConds[j].Type == newConds[i].Type {
-				if oldConds[j].Status != newConds[i].Status {
-					return false
-				}
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-	}
-	return true
-}
-
-func anyConditionStatusChanged(oldNode, newNode *corev1.Node) bool {
-	return !conditionsStatusEqual(oldNode.Status.Conditions, newNode.Status.Conditions)
-}
-
-// EventPredicate filters out steady-state Node heartbeats, irrelevant condition
-// updates, deletions, and out-of-pool nodes to avoid reconcile storms at 100k scale.
+// EventPredicate filters out steady-state Node heartbeats, GFD timestamp label
+// noise, unwatched condition updates, deletions, and out-of-pool/out-of-shard
+// nodes to avoid reconcile storms at 100k+ scale.
 func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 	taintKey := r.unhealthyKey()
 	return predicate.Funcs{
@@ -423,23 +397,25 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldNode, ok1 := e.ObjectOld.(*corev1.Node)
 			newNode, ok2 := e.ObjectNew.(*corev1.Node)
-			if !ok1 || !ok2 {
+			if !ok1 || !ok2 || !r.Shard.OwnsNode(newNode.Name) {
 				return false
 			}
-			if conditionsStatusEqual(oldNode.Status.Conditions, newNode.Status.Conditions) &&
+			condsEqual := r.Policies.RelevantConditionsEqual(oldNode.Status.Conditions, newNode.Status.Conditions)
+			labelsEqual := r.Policies.RelevantLabelsEqual(oldNode.Labels, newNode.Labels)
+			if condsEqual &&
 				HasTaint(oldNode, taintKey) == HasTaint(newNode, taintKey) &&
 				IsExemptNode(oldNode) == IsExemptNode(newNode) &&
 				IsAutoVerifyNode(oldNode) == IsAutoVerifyNode(newNode) &&
-				maps.Equal(oldNode.Labels, newNode.Labels) {
+				labelsEqual {
 				return false
 			}
 			if !r.matchesPoolAndScope(newNode) {
 				return false
 			}
-			if !r.matchesPoolAndScope(oldNode) {
+			if !labelsEqual && !r.matchesPoolAndScope(oldNode) {
 				return true
 			}
-			if anyConditionStatusChanged(oldNode, newNode) {
+			if !condsEqual {
 				return true
 			}
 			if IsExemptNode(oldNode) != IsExemptNode(newNode) {
@@ -475,7 +451,10 @@ func (r *NodeConditionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Node{}).
 		WithEventFilter(r.EventPredicate()).
-		WithOptions(controller.Options{MaxConcurrentReconciles: maxConc}).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: maxConc,
+			RateLimiter:             DefaultControllerRateLimiter(),
+		}).
 		Named("nodehealth-conditions").
 		Complete(r)
 }

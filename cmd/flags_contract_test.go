@@ -154,6 +154,22 @@ func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
 	if _, err := validateAndParseConfig(badUID); err == nil {
 		t.Fatal("expected validateAndParseConfig to reject negative diagnostic-run-as-user")
 	}
+
+	// Verify shard-id and shard-count validation.
+	for _, sc := range []struct {
+		id, count int
+	}{
+		{0, 0},
+		{-1, 2},
+		{2, 2},
+	} {
+		badShard := cfg
+		badShard.shardID = sc.id
+		badShard.shardCount = sc.count
+		if _, err := validateAndParseConfig(badShard); err == nil {
+			t.Fatalf("expected validateAndParseConfig to reject shard-id=%d shard-count=%d", sc.id, sc.count)
+		}
+	}
 }
 
 func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
@@ -165,6 +181,8 @@ func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
 	cfg.leaderElectionID = "custom-lock.scclabs.dev"
 	cfg.diagnosticNamespace = "custom-diag-ns"
 	cfg.shardSelectorStr = "topology.kubernetes.io/zone=az-a"
+	cfg.shardID = 2
+	cfg.shardCount = 4
 	cfg.metricsCertDir = "/etc/nodehealth/metrics-certs"
 
 	parsed, err := validateAndParseConfig(cfg)
@@ -176,8 +194,8 @@ func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
 	}
 
 	opts := buildManagerOptions(cfg, parsed.shardSel)
-	if opts.LeaderElectionID != "custom-lock.scclabs.dev" {
-		t.Fatalf("expected LeaderElectionID=%q, got %q", "custom-lock.scclabs.dev", opts.LeaderElectionID)
+	if opts.LeaderElectionID != "custom-lock.scclabs.dev-shard-2" {
+		t.Fatalf("expected LeaderElectionID=%q, got %q", "custom-lock.scclabs.dev-shard-2", opts.LeaderElectionID)
 	}
 	if opts.Metrics.CertDir != "/etc/nodehealth/metrics-certs" {
 		t.Fatalf("expected Metrics.CertDir=/etc/nodehealth/metrics-certs, got %q", opts.Metrics.CertDir)

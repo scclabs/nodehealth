@@ -86,7 +86,7 @@ func makeHeavyNodes(n int) []client.Object {
 					{Type: corev1.NodeDiskPressure, Status: corev1.ConditionFalse, Message: "kubelet has no disk pressure"},
 					{Type: corev1.NodePIDPressure, Status: corev1.ConditionFalse, Message: "kubelet has sufficient PID available"},
 					{Type: testXidCond, Status: corev1.ConditionFalse, Message: "No fatal GPU Xid error detected"},
-					{Type: "RDMALinkDown", Status: corev1.ConditionFalse, Message: "RDMA link is healthy"},
+					{Type: benchRDMACondType, Status: corev1.ConditionFalse, Message: "RDMA link is healthy"},
 				},
 				Addresses: []corev1.NodeAddress{
 					{Type: corev1.NodeInternalIP, Address: fmt.Sprintf("10.0.%d.%d", i/256, i%256)},
@@ -312,6 +312,8 @@ func BenchmarkNodeCacheCopy(b *testing.B) {
 const (
 	benchPoolLabelKey = "node-pool"
 	benchRDMACond     = "RDMALinkDown=True"
+	benchRDMACondType = "RDMALinkDown"
+	benchScaleNodes   = 100000
 )
 
 func makeBenchPolicies(b *testing.B, count int) *PolicyStore {
@@ -345,9 +347,9 @@ func makeBenchPolicies(b *testing.B, count int) *PolicyStore {
 	return store
 }
 
-func makeLightPoolNodes(n, pools int) []*corev1.Node {
-	nodes := make([]*corev1.Node, n)
-	for i := range n {
+func makeLightPoolNodes(pools int) []*corev1.Node {
+	nodes := make([]*corev1.Node, benchScaleNodes)
+	for i := range benchScaleNodes {
 		name := fmt.Sprintf("gpu-node-%06d", i)
 		nodes[i] = &corev1.Node{
 			Name: name,
@@ -359,7 +361,7 @@ func makeLightPoolNodes(n, pools int) []*corev1.Node {
 				Conditions: []corev1.NodeCondition{
 					{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
 					{Type: testXidCond, Status: corev1.ConditionFalse},
-					{Type: "RDMALinkDown", Status: corev1.ConditionFalse},
+					{Type: benchRDMACondType, Status: corev1.ConditionFalse},
 				},
 			},
 		}
@@ -368,16 +370,13 @@ func makeLightPoolNodes(n, pools int) []*corev1.Node {
 }
 
 func BenchmarkNodeHeartbeatPredicate100k(b *testing.B) {
-	const (
-		numPolicies = 50
-		numNodes    = 100000
-	)
+	const numPolicies = 50
 	store := makeBenchPolicies(b, numPolicies)
-	nodes := makeLightPoolNodes(numNodes, numPolicies)
+	nodes := makeLightPoolNodes(numPolicies)
 	r := &NodeConditionReconciler{Policies: store}
 	pred := r.EventPredicate()
 
-	oldNode := nodes[numNodes/2]
+	oldNode := nodes[benchScaleNodes/2]
 	newNode := oldNode.DeepCopy()
 	newNode.Status.Conditions[0].LastHeartbeatTime = metav1.Now()
 	upd := event.UpdateEvent{ObjectOld: oldNode, ObjectNew: newNode}
@@ -392,15 +391,12 @@ func BenchmarkNodeHeartbeatPredicate100k(b *testing.B) {
 }
 
 func BenchmarkPolicyStoreHeartbeat100k(b *testing.B) {
-	const (
-		numPolicies = 50
-		numNodes    = 100000
-	)
+	const numPolicies = 50
 	store := makeBenchPolicies(b, numPolicies)
-	nodes := makeLightPoolNodes(numNodes, numPolicies)
+	nodes := makeLightPoolNodes(numPolicies)
 	handler := store.NodeEventHandler()
 
-	oldNode := nodes[numNodes/2]
+	oldNode := nodes[benchScaleNodes/2]
 	handler.OnAdd(oldNode, false)
 	newNode := oldNode.DeepCopy()
 	newNode.Status.Conditions[0].LastHeartbeatTime = metav1.Now()
@@ -413,25 +409,25 @@ func BenchmarkPolicyStoreHeartbeat100k(b *testing.B) {
 }
 
 func BenchmarkPolicyStoreResolve100k(b *testing.B) {
-	const (
-		numPolicies = 20
-		numNodes    = 100000
-	)
-	store := makeBenchPolicies(b, numPolicies)
-	nodes := makeLightPoolNodes(numNodes, numPolicies)
-	for _, n := range nodes {
-		store.UpdateNode(n)
-	}
+	for _, numPolicies := range []int{20, 100} {
+		b.Run(fmt.Sprintf("%d_policies", numPolicies), func(b *testing.B) {
+			store := makeBenchPolicies(b, numPolicies)
+			nodes := makeLightPoolNodes(numPolicies)
+			for _, n := range nodes {
+				store.UpdateNode(n)
+			}
 
-	b.ReportAllocs()
-	b.ResetTimer()
-	idx := 0
-	for b.Loop() {
-		pol, matched := store.ResolveForNode(nodes[idx%numNodes])
-		if !matched || pol.PolicyName == "" {
-			b.Fatalf("expected matched policy for node %d, got matched=%v name=%q", idx%numNodes, matched, pol.PolicyName)
-		}
-		idx++
+			b.ReportAllocs()
+			b.ResetTimer()
+			idx := 0
+			for b.Loop() {
+				pol, matched := store.ResolveForNode(nodes[idx%benchScaleNodes])
+				if !matched || pol.PolicyName == "" {
+					b.Fatalf("expected matched policy for node %d, got matched=%v name=%q", idx%benchScaleNodes, matched, pol.PolicyName)
+				}
+				idx++
+			}
+		})
 	}
 }
 
@@ -449,6 +445,82 @@ func BenchmarkParseAllDiagnosticMetrics(b *testing.B) {
 		ms := ParseAllDiagnosticMetrics(payload)
 		if len(ms) != 1 || ms[0].Value != "185.5" {
 			b.Fatalf("unexpected parse: %+v", ms)
+		}
+	}
+}
+
+func BenchmarkGFDTimestampNoise100k(b *testing.B) {
+	const numPolicies = 50
+	store := makeBenchPolicies(b, numPolicies)
+	oldNode := &corev1.Node{
+		Name:   "gpu-node-050000",
+		Labels: makeRealisticGPULabels("pool-25", 1700000001),
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+				{Type: corev1.NodeDiskPressure, Status: corev1.ConditionFalse},
+				{Type: testXidCond, Status: corev1.ConditionFalse},
+				{Type: benchRDMACondType, Status: corev1.ConditionFalse},
+			},
+		},
+	}
+	newNode := oldNode.DeepCopy()
+	newNode.Labels[gfdTimestampLabel] = "1700000061"
+	newNode.Status.Conditions[0].LastHeartbeatTime = metav1.Now()
+
+	b.Run("node_condition_predicate", func(b *testing.B) {
+		r := &NodeConditionReconciler{Policies: store}
+		pred := r.EventPredicate()
+		upd := event.UpdateEvent{ObjectOld: oldNode, ObjectNew: newNode}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if pred.Update(upd) {
+				b.Fatal("expected GFD timestamp noise filtered out")
+			}
+		}
+	})
+
+	b.Run("policy_store_handler", func(b *testing.B) {
+		handler := store.NodeEventHandler()
+		handler.OnAdd(oldNode, false)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			handler.OnUpdate(oldNode, newNode)
+		}
+	})
+}
+
+func BenchmarkReindexNodes100k(b *testing.B) {
+	const numPolicies = 100
+	store := makeBenchPolicies(b, numPolicies)
+	rawNodes := makeLightPoolNodes(numPolicies)
+	nodeSlice := make([]corev1.Node, benchScaleNodes)
+	for i, n := range rawNodes {
+		nodeSlice[i] = *n
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		store.ReindexNodes(nodeSlice)
+	}
+}
+
+func BenchmarkPoolTrackerMemory100k(b *testing.B) {
+	nodes := makeLightPoolNodes(10)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		tracker := NewPoolTracker(nil, DefaultUnhealthyTaintKey, DefaultSuspectedTaintKey)
+		batch := make(map[string]uint8, benchScaleNodes)
+		for _, n := range nodes {
+			batch[n.Name] = nodeFlagInPool
+		}
+		tracker.ReplaceNodes(batch)
+		if tracker.PoolSize() != benchScaleNodes {
+			b.Fatalf("expected %d nodes, got %d", benchScaleNodes, tracker.PoolSize())
 		}
 	}
 }

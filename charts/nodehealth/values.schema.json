@@ -88,6 +88,8 @@
         "allowControlPlane": { "type": "boolean" },
         "dryRun": { "type": "boolean" },
         "shardSelector": { "type": "string" },
+        "shardID": { "type": "integer", "minimum": 0 },
+        "shardCount": { "type": "integer", "minimum": 1 },
         "minDistinctTasks": { "type": "integer", "minimum": 1 },
         "diagnosticGPUCount": { "type": "integer", "minimum": 0 },
         "diagnosticTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },

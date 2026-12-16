@@ -37,12 +37,30 @@ var (
 	_ metrics.ReportStatsProvider   = (*ReportTracker)(nil)
 )
 
-const defaultReservationTTL = 15 * time.Second
+const (
+	defaultReservationTTL = 15 * time.Second
+
+	nodeFlagInPool    uint8 = 1 << 0
+	nodeFlagUnhealthy uint8 = 1 << 1
+	nodeFlagSuspected uint8 = 1 << 2
+	nodeFlagAnyTaint  uint8 = nodeFlagUnhealthy | nodeFlagSuspected
+)
+
+func computeNodeBits(node *corev1.Node, unhealthyKey, suspectedKey string) uint8 {
+	bits := nodeFlagInPool
+	if HasTaint(node, unhealthyKey) {
+		bits |= nodeFlagUnhealthy
+	}
+	if HasTaint(node, suspectedKey) {
+		bits |= nodeFlagSuspected
+	}
+	return bits
+}
 
 // PoolTracker maintains an O(1) in-memory view of pool membership, quarantined
-// nodes, and short-lived optimistic reservations so QuarantineBudget checks and
-// Prometheus scrapes never perform full-cluster NodeList scans and never exceed
-// the blast-radius budget during informer cache propagation lag.
+// nodes, and short-lived optimistic reservations using a compact single-map
+// uint8 bitmap so QuarantineBudget checks and Prometheus scrapes never perform
+// full-cluster NodeList scans and minimize heap & GC overhead at 100k+ scale.
 type PoolTracker struct {
 	mu                sync.Mutex
 	poolSelector      labels.Selector
@@ -58,11 +76,13 @@ type PoolTracker struct {
 	unhealthyCount      atomic.Int64
 	suspectedCount      atomic.Int64
 
-	poolNodes       map[string]struct{}
-	poolQuarantined map[string]struct{}
-	unhealthySet    map[string]struct{}
-	suspectedSet    map[string]struct{}
-	reservations    map[string]time.Time
+	// nodes maps in-pool node names to a 3-bit state mask (inPool|unhealthy|suspected).
+	// Out-of-pool nodes are never stored, bounding memory strictly to pool size.
+	nodes        map[string]uint8
+	nQuarantined int64
+	nUnhealthy   int64
+	nSuspected   int64
+	reservations map[string]time.Time
 }
 
 // NewPoolTracker constructs a PoolTracker for the given pool selector and taint keys.
@@ -73,10 +93,7 @@ func NewPoolTracker(poolSelector labels.Selector, unhealthyKey, suspectedKey str
 		suspectedTaintKey: ResolveTaintKey(suspectedKey, DefaultSuspectedTaintKey),
 		reservationTTL:    defaultReservationTTL,
 		nowFn:             time.Now,
-		poolNodes:         make(map[string]struct{}),
-		poolQuarantined:   make(map[string]struct{}),
-		unhealthySet:      make(map[string]struct{}),
-		suspectedSet:      make(map[string]struct{}),
+		nodes:             make(map[string]uint8),
 		reservations:      make(map[string]time.Time),
 	}
 	t.maxUnhealthyPercent.Store(5)
@@ -124,68 +141,39 @@ func (t *PoolTracker) updateNodeChanged(node *corev1.Node) bool {
 		return false
 	}
 	inPool := t.poolSelector == nil || t.poolSelector.Matches(labels.Set(node.Labels))
-	unhealthy := inPool && HasTaint(node, t.unhealthyTaintKey)
-	suspected := inPool && HasTaint(node, t.suspectedTaintKey)
+	var nextBits uint8
+	if inPool {
+		nextBits = computeNodeBits(node, t.unhealthyTaintKey, t.suspectedTaintKey)
+	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	changed := false
-	_, wasInPool := t.poolNodes[node.Name]
-	if inPool {
-		if !wasInPool {
-			t.poolNodes[node.Name] = struct{}{}
-			changed = true
+	prevBits, existed := t.nodes[node.Name]
+	if nextBits == 0 {
+		delete(t.reservations, node.Name)
+		if !existed {
+			return false
 		}
-	} else if wasInPool {
-		delete(t.poolNodes, node.Name)
-		changed = true
+		delete(t.nodes, node.Name)
+		t.applyDeltaLocked(prevBits, 0)
+		t.syncCountersLocked()
+		return true
 	}
 
-	_, wasUnhealthy := t.unhealthySet[node.Name]
-	if unhealthy {
-		if !wasUnhealthy {
-			t.unhealthySet[node.Name] = struct{}{}
-			changed = true
-		}
-	} else if wasUnhealthy {
-		delete(t.unhealthySet, node.Name)
-		changed = true
-	}
-
-	_, wasSuspected := t.suspectedSet[node.Name]
-	if suspected {
-		if !wasSuspected {
-			t.suspectedSet[node.Name] = struct{}{}
-			changed = true
-		}
-	} else if wasSuspected {
-		delete(t.suspectedSet, node.Name)
-		changed = true
-	}
-
-	quarantined := inPool && (unhealthy || suspected)
-	_, wasQuarantined := t.poolQuarantined[node.Name]
-	if quarantined {
-		if !wasQuarantined {
-			t.poolQuarantined[node.Name] = struct{}{}
-			changed = true
-		}
-	} else if wasQuarantined {
-		delete(t.poolQuarantined, node.Name)
-		changed = true
-	}
-
-	if unhealthy || suspected {
+	if nextBits&nodeFlagAnyTaint != 0 {
 		delete(t.reservations, node.Name)
 	}
-	if changed {
-		t.syncCountersLocked()
+	if existed && prevBits == nextBits {
+		return false
 	}
-	return changed
+	t.nodes[node.Name] = nextBits
+	t.applyDeltaLocked(prevBits, nextBits)
+	t.syncCountersLocked()
+	return true
 }
 
-// DeleteNode removes a deleted Node from all tracked sets.
+// DeleteNode removes a deleted Node from the tracker.
 func (t *PoolTracker) DeleteNode(name string) {
 	t.deleteNodeChanged(name)
 }
@@ -194,35 +182,90 @@ func (t *PoolTracker) deleteNodeChanged(name string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	changed := false
-	if _, ok := t.poolNodes[name]; ok {
-		delete(t.poolNodes, name)
-		changed = true
-	}
-	if _, ok := t.poolQuarantined[name]; ok {
-		delete(t.poolQuarantined, name)
-		changed = true
-	}
-	if _, ok := t.unhealthySet[name]; ok {
-		delete(t.unhealthySet, name)
-		changed = true
-	}
-	if _, ok := t.suspectedSet[name]; ok {
-		delete(t.suspectedSet, name)
-		changed = true
-	}
 	delete(t.reservations, name)
-	if changed {
-		t.syncCountersLocked()
+	prevBits, existed := t.nodes[name]
+	if !existed {
+		return false
 	}
-	return changed
+	delete(t.nodes, name)
+	t.applyDeltaLocked(prevBits, 0)
+	t.syncCountersLocked()
+	return true
+}
+
+// ReplaceNodes atomically replaces the pool's tracked node bitmap under a
+// single mutex acquisition while preserving active optimistic reservations for
+// nodes that remain in the pool and are not yet tainted.
+func (t *PoolTracker) ReplaceNodes(next map[string]uint8) {
+	if next == nil {
+		next = make(map[string]uint8)
+	}
+	var nQ, nU, nS int64
+	for _, bits := range next {
+		if bits&nodeFlagUnhealthy != 0 {
+			nU++
+		}
+		if bits&nodeFlagSuspected != 0 {
+			nS++
+		}
+		if bits&nodeFlagAnyTaint != 0 {
+			nQ++
+		}
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.nodes = next
+	t.nQuarantined = nQ
+	t.nUnhealthy = nU
+	t.nSuspected = nS
+	for name := range t.reservations {
+		bits, ok := t.nodes[name]
+		if !ok || bits&nodeFlagAnyTaint != 0 {
+			delete(t.reservations, name)
+		}
+	}
+	t.syncCountersLocked()
+}
+
+func (t *PoolTracker) applyDeltaLocked(prev, next uint8) {
+	prevU := prev&nodeFlagUnhealthy != 0
+	nextU := next&nodeFlagUnhealthy != 0
+	if prevU != nextU {
+		if nextU {
+			t.nUnhealthy++
+		} else {
+			t.nUnhealthy--
+		}
+	}
+
+	prevS := prev&nodeFlagSuspected != 0
+	nextS := next&nodeFlagSuspected != 0
+	if prevS != nextS {
+		if nextS {
+			t.nSuspected++
+		} else {
+			t.nSuspected--
+		}
+	}
+
+	prevQ := prev&nodeFlagAnyTaint != 0
+	nextQ := next&nodeFlagAnyTaint != 0
+	if prevQ != nextQ {
+		if nextQ {
+			t.nQuarantined++
+		} else {
+			t.nQuarantined--
+		}
+	}
 }
 
 func (t *PoolTracker) syncCountersLocked() {
-	t.poolCount.Store(int64(len(t.poolNodes)))
-	t.quarantinedCount.Store(int64(len(t.poolQuarantined)))
-	t.unhealthyCount.Store(int64(len(t.unhealthySet)))
-	t.suspectedCount.Store(int64(len(t.suspectedSet)))
+	t.poolCount.Store(int64(len(t.nodes)))
+	t.quarantinedCount.Store(t.nQuarantined)
+	t.unhealthyCount.Store(t.nUnhealthy)
+	t.suspectedCount.Store(t.nSuspected)
 }
 
 // QuarantinedNodeCounts implements metrics.NodeStatsProvider in lock-free O(1).
@@ -255,7 +298,7 @@ func (t *PoolTracker) PoolSnapshots() []metrics.PoolSnapshot {
 	total, limit := t.PoolCapacity()
 	unhealthy, suspected := t.QuarantinedNodeCounts()
 	return []metrics.PoolSnapshot{{
-		Pool:        "default",
+		Pool:        defaultPoolLabel,
 		TotalNodes:  total,
 		BudgetLimit: limit,
 		Unhealthy:   unhealthy,
@@ -290,8 +333,9 @@ func (t *PoolTracker) Reserve(targetNode *corev1.Node, maxUnhealthyPercent, minA
 	}
 
 	// Ensure targetNode is represented in pool size if informer hasn't delivered it yet.
-	total := len(t.poolNodes)
-	if _, ok := t.poolNodes[targetNode.Name]; !ok {
+	total := len(t.nodes)
+	targetBits, tracked := t.nodes[targetNode.Name]
+	if !tracked {
 		total++
 	}
 	if total == 0 {
@@ -301,12 +345,12 @@ func (t *PoolTracker) Reserve(targetNode *corev1.Node, maxUnhealthyPercent, minA
 	// If targetNode is already recorded as quarantined in the tracker (e.g. a
 	// concurrent reconcile already tainted it while caller holds a stale copy),
 	// allow without consuming an additional budget slot.
-	if _, already := t.poolQuarantined[targetNode.Name]; already {
+	if targetBits&nodeFlagAnyTaint != 0 {
 		return true, ""
 	}
 
 	// Count quarantined pool nodes + active non-overlapping reservations.
-	quarantined := len(t.poolQuarantined)
+	quarantined := int(t.nQuarantined)
 	if len(t.reservations) > 0 {
 		// If targetNode already holds an active reservation, refresh TTL and allow.
 		if _, reserved := t.reservations[targetNode.Name]; reserved {
@@ -314,7 +358,7 @@ func (t *PoolTracker) Reserve(targetNode *corev1.Node, maxUnhealthyPercent, minA
 			return true, ""
 		}
 		for name := range t.reservations {
-			if _, already := t.poolQuarantined[name]; !already {
+			if bits := t.nodes[name]; bits&nodeFlagAnyTaint == 0 {
 				quarantined++
 			}
 		}

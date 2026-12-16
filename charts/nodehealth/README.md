@@ -94,6 +94,8 @@ helm uninstall nodehealth --namespace nodehealth-system
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `controller.shardSelector` | `""` | 可选 Node 标签分片选择器（在 Informer 源头实现水平分片） |
+| `controller.shardID` | `0` | 确定性哈希水平分片编号（`0 <= shardID < shardCount`） |
+| `controller.shardCount` | `1` | 确定性哈希水平分片总数（`1` 关闭；`>1` 启用多主 Active-Active 分片，自动按 `<leaderElectionID>-shard-<id>` 隔离选主锁） |
 | `controller.unhealthyConditions` | `"GPUXidError=True,RDMALinkDown=True,GPUHealthy=False"` | 触发 L1 确定性隔离的 `NodeCondition` 规则 |
 | `controller.unhealthyTaintKey` | `"scclabs.dev/node-unhealthy"` | 确诊故障节点污点键（`NoSchedule`） |
 | `controller.suspectedTaintKey` | `"scclabs.dev/node-suspected"` | 疑似故障节点临时污点键（`NoSchedule`） |

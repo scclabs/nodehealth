@@ -50,13 +50,20 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 		--set controller.diagnosticMemoryLimit="" \
 		--set controller.drain.enabled=true \
 		--set controller.diagnosticRuntimeClassName=nvidia \
+		--set controller.diagnosticRunAsNonRoot=true \
+		--set controller.diagnosticRunAsUser=1000 \
 		--set controller.enableAutoVerify=true \
 		--set controller.shardSelector="topology.kubernetes.io/zone=az-a" \
+		--set controller.shardID=0 \
+		--set controller.shardCount=2 \
 		--set controller.webhook.url="https://hooks.example.com/nodehealth" \
+		--set controller.webhook.allowProxy=true \
 		--set controller.webhook.secretName="webhook-secret" \
 		--set controller.webhook.authHeaderSecretName="webhook-auth" \
 		--set networkPolicy.enabled=true \
+		--set networkPolicy.diagnosticPodIsolation.enabled=true \
 		--set podDisruptionBudget.enabled=true \
+		--set metrics.tls.secretName="metrics-tls" \
 		--set metrics.serviceMonitor.enabled=true \
 		--set metrics.prometheusRule.enabled=true \
 		--set metrics.grafanaDashboard.enabled=true >/dev/null
@@ -121,7 +128,7 @@ ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
 
 CONTROLLER_TOOLS_VERSION ?= v0.22.0
-GOLANGCI_LINT_VERSION ?= v2.13.1
+GOLANGCI_LINT_VERSION ?= v2.16.0
 
 ENVTEST_VERSION ?= $(shell v='$(call gomodver,sigs.k8s.io/controller-runtime)'; \
   [ -n "$$v" ] || { echo "Set ENVTEST_VERSION manually" >&2; exit 1; }; \

@@ -114,6 +114,9 @@ func buildManagerOptions(cfg managerConfig, shardSel labels.Selector) ctrl.Optio
 	if leaderElectionID == "" {
 		leaderElectionID = "nodehealth.scclabs.dev"
 	}
+	if cfg.shardCount > 1 {
+		leaderElectionID = fmt.Sprintf("%s-shard-%d", leaderElectionID, cfg.shardID)
+	}
 
 	nodeCacheCfg := cache.ByObject{
 		Transform: nodehealth.TransformNodeForCache,
@@ -178,6 +181,7 @@ func registerTrackerHandlers(
 func setupControllers(
 	mgr ctrl.Manager,
 	cfg managerConfig,
+	shard nodehealth.ShardConfig,
 	policyStore *nodehealth.PolicyStore,
 	notifier notify.Notifier,
 	podLogReader nodehealth.PodLogReader,
@@ -185,6 +189,7 @@ func setupControllers(
 	if err := (&nodehealth.NodeConditionReconciler{
 		Client:                  mgr.GetClient(),
 		Policies:                policyStore,
+		Shard:                   shard,
 		UnhealthyTaintKey:       cfg.unhealthyTaintKey,
 		AllowControlPlane:       cfg.allowControlPlane,
 		DryRun:                  cfg.dryRun,
@@ -202,6 +207,7 @@ func setupControllers(
 		Scheme:                  mgr.GetScheme(),
 		LogReader:               podLogReader,
 		Policies:                policyStore,
+		Shard:                   shard,
 		UnhealthyTaintKey:       cfg.unhealthyTaintKey,
 		SuspectedTaintKey:       cfg.suspectedTaintKey,
 		AllowControlPlane:       cfg.allowControlPlane,
@@ -229,6 +235,7 @@ func setupControllers(
 			Client:                  mgr.GetClient(),
 			PodReader:               mgr.GetAPIReader(),
 			Policies:                policyStore,
+			Shard:                   shard,
 			UnhealthyTaintKey:       cfg.unhealthyTaintKey,
 			AllowControlPlane:       cfg.allowControlPlane,
 			MaxConcurrentDrains:     cfg.maxConcurrentDrains,
@@ -355,6 +362,7 @@ func main() {
 		},
 	}
 	policyStore := nodehealth.NewPolicyStore(defaultPolicy, poolTracker)
+	policyStore.SetShard(parsed.shard)
 	policyStore.SetSecurityConfig(nodehealth.PolicySecurityConfig{
 		AllowHostNetwork:     cfg.diagnosticHostNetwork,
 		AllowIPCLock:         cfg.diagnosticAllowIPCLock,
@@ -390,7 +398,7 @@ func main() {
 		return string(raw), nil
 	}
 
-	setupControllers(mgr, cfg, policyStore, notifier, podLogReader)
+	setupControllers(mgr, cfg, parsed.shard, policyStore, notifier, podLogReader)
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")
@@ -404,6 +412,8 @@ func main() {
 	setupLog.Info("Starting nodehealth manager",
 		"version", version.Version,
 		"commit", version.Commit,
+		"shardID", parsed.shard.ID,
+		"shardCount", parsed.shard.Count,
 		"unhealthyConditions", cfg.unhealthyConditions,
 		"maxUnhealthyPercent", cfg.maxUnhealthyPercent,
 		"minDistinctTasks", cfg.minDistinctTasks,

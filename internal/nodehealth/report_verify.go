@@ -56,7 +56,22 @@ func (r *NodeReportReconciler) reconcileTerminal(ctx context.Context, report *nh
 			"report", report.Name, "phase", report.Status.Phase)
 		return ctrl.Result{}, nil
 	}
-	return ctrl.Result{RequeueAfter: base.Add(r.ReportTTL).Sub(now)}, nil
+	rem := base.Add(r.ReportTTL).Sub(now)
+	return ctrl.Result{RequeueAfter: rem + reportGCJitter(report.Name, r.ReportTTL)}, nil
+}
+
+// reportGCJitter adds deterministic 0-5% jitter (capped at 5m) based on the
+// report name so large bursts of reports created during an incident storm do
+// not expire and flood etcd in the same second.
+func reportGCJitter(reportName string, ttl time.Duration) time.Duration {
+	if ttl < time.Minute {
+		return 0
+	}
+	maxJitter := min(ttl/20, 5*time.Minute)
+	if maxJitter <= 0 {
+		return 0
+	}
+	return time.Duration(uint64(fnv32a(reportName)) % uint64(maxJitter))
 }
 
 func (r *NodeReportReconciler) reconcileVerify(
