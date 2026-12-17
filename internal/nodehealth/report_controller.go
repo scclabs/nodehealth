@@ -309,11 +309,18 @@ func (r *NodeReportReconciler) prepareSuspectedQuarantine(
 	now time.Time,
 ) error {
 	if !controllerutil.ContainsFinalizer(report, ReportFinalizer) {
+		// r.Update decodes the server response into report. With the status
+		// subresource enabled that response carries the previously persisted
+		// status, which would discard aggregation fields (e.g. distinctTasks)
+		// computed earlier in this reconcile. Restore them so the subsequent
+		// status update persists the fresh values.
+		savedStatus := report.Status.DeepCopy()
 		controllerutil.AddFinalizer(report, ReportFinalizer)
 		if err := r.Update(ctx, report); err != nil {
 			eff.Budget.ReleaseReservation(node.Name)
 			return err
 		}
+		report.Status = *savedStatus
 	}
 
 	taintAdded, err := r.ensureSuspectedTaint(ctx, node, report, now)
@@ -685,6 +692,9 @@ func (r *NodeReportReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&nhv1alpha1.NodeReport{}, builder.WithPredicates(r.EventPredicate())).
+		Watches(&nhv1alpha1.NodeReport{},
+			handler.EnqueueRequestsFromMapFunc(r.mapNodeReportToPendingSiblings),
+			builder.WithPredicates(NodeReportSiblingRefreshPredicate())).
 		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.mapDiagnosticJobToReports),
 			builder.WithPredicates(DiagnosticJobPredicate())).
 		WithOptions(controller.Options{
