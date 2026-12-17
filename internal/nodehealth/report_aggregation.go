@@ -28,7 +28,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 	"github.com/scclabs/nodehealth/internal/metrics"
@@ -183,6 +186,71 @@ func (r *NodeReportReconciler) listReportsForNode(ctx context.Context, nodeName 
 		}
 	}
 	return out, nil
+}
+
+// siblingPendingReportRequests returns one reconcile.Request per distinct
+// Pending sibling report name, excluding sourceName so the triggering report is
+// not re-enqueued by its own watch event.
+func siblingPendingReportRequests(items []nhv1alpha1.NodeReport, sourceName string) []reconcile.Request {
+	seen := make(map[string]struct{}, len(items))
+	var reqs []reconcile.Request
+	for i := range items {
+		item := &items[i]
+		if item.Name == sourceName || item.Spec.Action == nhv1alpha1.ActionVerify ||
+			item.Status.Phase != nhv1alpha1.ReportPhasePending || !item.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if _, dup := seen[item.Name]; dup {
+			continue
+		}
+		seen[item.Name] = struct{}{}
+		reqs = append(reqs, reconcile.Request{Name: item.Name})
+	}
+	return reqs
+}
+
+// mapNodeReportToPendingSiblings enqueues Pending sibling NodeReports on the
+// same node whenever a new report arrives (or a report spec changes), so their
+// status.distinctTasks refreshes promptly instead of waiting for RequeueAfter.
+// It reuses the spec.nodeName field index via listReportsForNode.
+func (r *NodeReportReconciler) mapNodeReportToPendingSiblings(
+	ctx context.Context,
+	obj client.Object,
+) []reconcile.Request {
+	rep, ok := obj.(*nhv1alpha1.NodeReport)
+	if !ok || rep.Spec.NodeName == "" || !r.Shard.OwnsNode(rep.Spec.NodeName) {
+		return nil
+	}
+	items, err := r.listReportsForNode(ctx, rep.Spec.NodeName)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Failed to list sibling NodeReports for aggregation refresh",
+			"node", rep.Spec.NodeName, "report", rep.Name)
+		return nil
+	}
+	return siblingPendingReportRequests(items, rep.Name)
+}
+
+// NodeReportSiblingRefreshPredicate admits only report creates and spec updates
+// so pure status self-updates never trigger sibling re-enqueues (no requeue storms).
+func NodeReportSiblingRefreshPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			rep, ok := e.Object.(*nhv1alpha1.NodeReport)
+			return ok && rep.Spec.NodeName != "" && !rep.Status.Phase.IsTerminal()
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldRep, ok1 := e.ObjectOld.(*nhv1alpha1.NodeReport)
+			newRep, ok2 := e.ObjectNew.(*nhv1alpha1.NodeReport)
+			if !ok1 || !ok2 || newRep.Spec.NodeName == "" {
+				return false
+			}
+			return oldRep.Generation != newRep.Generation &&
+				oldRep.Spec.NodeName == newRep.Spec.NodeName &&
+				!newRep.Status.Phase.IsTerminal()
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 }
 
 func effectiveMinDistinctTasks(eff ResolvedPolicy) int {
