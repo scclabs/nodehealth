@@ -717,6 +717,91 @@ func (s *PolicyStore) PolicyPoolStats(policyName string) (poolNodes, quarantined
 	return total, cp.tracker.PoolQuarantinedCount(), limit
 }
 
+// HasPolicy reports whether a compiled NodeHealthPolicy with name is loaded.
+func (s *PolicyStore) HasPolicy(name string) bool {
+	_, ok := s.loadSnap().byName[name]
+	return ok
+}
+
+// OwnedNodeNames returns the names of nodes currently assigned to policyName,
+// combining its PoolTracker membership with the sharded owner cache.
+func (s *PolicyStore) OwnedNodeNames(policyName string) []string {
+	seen := make(map[string]struct{})
+	if cp, ok := s.loadSnap().byName[policyName]; ok {
+		for _, name := range cp.tracker.NodeNames() {
+			seen[name] = struct{}{}
+		}
+	}
+	for i := range s.ownerShards {
+		sh := &s.ownerShards[i]
+		sh.mu.RLock()
+		for name, entry := range sh.m {
+			if entry.policyName == policyName {
+				seen[name] = struct{}{}
+			}
+		}
+		sh.mu.RUnlock()
+	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	return names
+}
+
+// AllTrackedNodeNames returns the union of every tracker's node names and the
+// owner cache, used as a fallback when no Node informer store is attached.
+func (s *PolicyStore) AllTrackedNodeNames() []string {
+	seen := make(map[string]struct{})
+	add := func(names []string) {
+		for _, name := range names {
+			seen[name] = struct{}{}
+		}
+	}
+	add(s.defaultTracker.NodeNames())
+	for _, cp := range s.loadSnap().policies {
+		add(cp.tracker.NodeNames())
+	}
+	for i := range s.ownerShards {
+		sh := &s.ownerShards[i]
+		sh.mu.RLock()
+		for name := range sh.m {
+			seen[name] = struct{}{}
+		}
+		sh.mu.RUnlock()
+	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	return names
+}
+
+// NodeStoreMatchingNames returns names of Nodes in the attached informer store
+// whose labels match sel. It performs no API calls and returns false when no
+// Node store is attached.
+func (s *PolicyStore) NodeStoreMatchingNames(sel labels.Selector) ([]string, bool) {
+	storePtr := s.nodeStore.Load()
+	if storePtr == nil || *storePtr == nil {
+		return nil, false
+	}
+	if sel == nil {
+		sel = labels.Everything()
+	}
+	objs := (*storePtr).List()
+	names := make([]string, 0, len(objs))
+	for _, obj := range objs {
+		node, ok := obj.(*corev1.Node)
+		if !ok || node == nil {
+			continue
+		}
+		if sel.Matches(labels.Set(node.Labels)) {
+			names = append(names, node.Name)
+		}
+	}
+	return names, true
+}
+
 // PolicyCount returns the number of compiled NodeHealthPolicies currently loaded
 // in lock-free O(1).
 func (s *PolicyStore) PolicyCount() int {

@@ -173,6 +173,17 @@ func (t *PoolTracker) updateNodeChanged(node *corev1.Node) bool {
 	return true
 }
 
+// NodeNames returns a snapshot of the tracked node names in this pool.
+func (t *PoolTracker) NodeNames() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	names := make([]string, 0, len(t.nodes))
+	for name := range t.nodes {
+		names = append(names, name)
+	}
+	return names
+}
+
 // DeleteNode removes a deleted Node from the tracker.
 func (t *PoolTracker) DeleteNode(name string) {
 	t.deleteNodeChanged(name)

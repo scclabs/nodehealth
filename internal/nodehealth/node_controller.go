@@ -25,13 +25,18 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/recorder"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
@@ -436,6 +441,134 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 	}
 }
 
+// PolicyEventPredicate admits NodeHealthPolicy create/delete events and
+// spec-changing updates only, ignoring status-only refresh writes.
+func (r *NodeConditionReconciler) PolicyEventPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			if e.IsInInitialList {
+				// Avoid an O(N) selector fan-out for every existing policy at startup.
+				return false
+			}
+			_, ok := e.Object.(*nhv1alpha1.NodeHealthPolicy)
+			return ok
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPol, ok1 := e.ObjectOld.(*nhv1alpha1.NodeHealthPolicy)
+			newPol, ok2 := e.ObjectNew.(*nhv1alpha1.NodeHealthPolicy)
+			return ok1 && ok2 && oldPol.Generation != newPol.Generation
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			_, ok := e.Object.(*nhv1alpha1.NodeHealthPolicy)
+			return ok
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// policyNodeSelector converts a NodeHealthPolicy's nodeSelector into a labels
+// selector. A nil selector means all nodes; an invalid selector is rejected by
+// compile and returns nil so callers skip label matching.
+func policyNodeSelector(pol *nhv1alpha1.NodeHealthPolicy) labels.Selector {
+	if pol == nil {
+		return nil
+	}
+	if pol.Spec.NodeSelector == nil {
+		return labels.Everything()
+	}
+	sel, err := metav1.LabelSelectorAsSelector(pol.Spec.NodeSelector)
+	if err != nil {
+		return nil
+	}
+	return sel
+}
+
+func selectorStringsEqual(a, b labels.Selector) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.String() == b.String()
+}
+
+// mapPolicyToNodeRequests syncs PolicyStore with the live NodeHealthPolicy and
+// returns reconcile requests for Nodes affected by the change within this
+// shard. It reuses PolicyStore node indexes (owner cache, per-policy trackers,
+// and the cached Node informer store) without listing Nodes from the API server.
+func (r *NodeConditionReconciler) mapPolicyToNodeRequests(ctx context.Context, obj client.Object) []reconcile.Request {
+	pol, ok := obj.(*nhv1alpha1.NodeHealthPolicy)
+	if !ok || pol == nil || r.Policies == nil {
+		return nil
+	}
+	logger := log.FromContext(ctx)
+	affected := make(map[string]struct{})
+	addOwned := func() {
+		for _, name := range r.Policies.OwnedNodeNames(pol.Name) {
+			affected[name] = struct{}{}
+		}
+	}
+	addOwned()
+	wasLoaded := r.Policies.HasPolicy(pol.Name)
+	eventSelector := policyNodeSelector(pol)
+
+	var live nhv1alpha1.NodeHealthPolicy
+	err := r.Get(ctx, types.NamespacedName{Name: pol.Name}, &live)
+	deleted := false
+	var liveSelector labels.Selector
+	switch {
+	case apierrors.IsNotFound(err):
+		deleted = true
+		r.Policies.DeletePolicy(pol.Name)
+	case err != nil:
+		logger.Error(err, "Failed to get NodeHealthPolicy for node requeue", "policy", pol.Name)
+		return r.requestsForNodes(affected)
+	default:
+		if _, err := r.Policies.UpsertPolicyChanged(&live); err != nil {
+			logger.Error(err, "Failed to compile NodeHealthPolicy for node requeue", "policy", live.Name)
+		}
+		liveSelector = policyNodeSelector(&live)
+	}
+	addOwned()
+
+	switch {
+	case deleted:
+		r.addSelectorTargets(affected, eventSelector)
+	case !wasLoaded || live.Spec.Priority != pol.Spec.Priority ||
+		!selectorStringsEqual(liveSelector, eventSelector):
+		r.addSelectorTargets(affected, liveSelector)
+		if !selectorStringsEqual(liveSelector, eventSelector) {
+			r.addSelectorTargets(affected, eventSelector)
+		}
+	}
+	return r.requestsForNodes(affected)
+}
+
+// addSelectorTargets adds cached Nodes matching sel, falling back to PolicyStore
+// tracked membership when no Node informer store is attached.
+func (r *NodeConditionReconciler) addSelectorTargets(affected map[string]struct{}, sel labels.Selector) {
+	if sel == nil {
+		return
+	}
+	if names, ok := r.Policies.NodeStoreMatchingNames(sel); ok {
+		for _, name := range names {
+			affected[name] = struct{}{}
+		}
+		return
+	}
+	for _, name := range r.Policies.AllTrackedNodeNames() {
+		affected[name] = struct{}{}
+	}
+}
+
+func (r *NodeConditionReconciler) requestsForNodes(affected map[string]struct{}) []reconcile.Request {
+	reqs := make([]reconcile.Request, 0, len(affected))
+	for name := range affected {
+		if r.Shard.OwnsNode(name) {
+			reqs = append(reqs, reconcile.Request{Name: name})
+		}
+	}
+	return reqs
+}
+
 // SetupWithManager registers the NodeConditionReconciler.
 func (r *NodeConditionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Policies == nil {
@@ -449,8 +582,10 @@ func (r *NodeConditionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		maxConc = 4
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&corev1.Node{}).
-		WithEventFilter(r.EventPredicate()).
+		For(&corev1.Node{}, builder.WithPredicates(r.EventPredicate())).
+		Watches(&nhv1alpha1.NodeHealthPolicy{},
+			handler.EnqueueRequestsFromMapFunc(r.mapPolicyToNodeRequests),
+			builder.WithPredicates(r.PolicyEventPredicate())).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: maxConc,
 			RateLimiter:             DefaultControllerRateLimiter(),
