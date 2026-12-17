@@ -69,13 +69,12 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	if isVerify {
 		if passed {
 			orig := node.DeepCopy()
-			removedUnhealthy := RemoveTaint(node, r.unhealthyKey())
-			removedSuspected := RemoveTaint(node, r.suspectedKey())
-			clearedAnn := ClearQuarantineAnnotations(node)
-			if removedUnhealthy || removedSuspected || clearedAnn {
-				if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
-					return ctrl.Result{}, err
-				}
+			RemoveTaint(node, r.unhealthyKey())
+			RemoveTaint(node, r.suspectedKey())
+			ClearQuarantineAnnotations(node)
+			RecordDiagnosticClear(node, now, eff.FlappingWindow, max(eff.MaxDiagnosticsPerWindow, 10))
+			if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+				return ctrl.Result{}, err
 			}
 			metrics.RecordQuarantineAction("L3", "clear_taint", report.Spec.Reason, false)
 			metrics.DiagnosticsTotal.WithLabelValues("cleared").Inc()

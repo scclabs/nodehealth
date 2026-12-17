@@ -897,6 +897,99 @@ func TestFeatureF4ActionVerify(t *testing.T) {
 	})
 }
 
+func TestVerifyPassRecordsLastClearedAtAndArmsCooldown(t *testing.T) {
+	fixedNow := time.Date(2026, 4, 2, 10, 0, 0, 0, time.UTC)
+	s := testScheme(t)
+	node := makeNode(testNode1, corev1.NodeCondition{Type: testXidCond, Status: corev1.ConditionFalse})
+	EnsureTaint(node, DefaultUnhealthyTaintKey, TaintValueTrue)
+	SetQuarantineAnnotations(node, testXidCond+"=True", featL1Source, fixedNow.Add(-time.Hour))
+	jobName := DiagnosticJobName(featVerifyRep)
+	job := featCompletedJob(jobName, testNode1, true)
+	rep := &nhv1alpha1.NodeReport{
+		Name: featVerifyRep,
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: testNode1,
+			Action:   nhv1alpha1.ActionVerify,
+			Reason:   featVerifyReason,
+		},
+		Status: nhv1alpha1.NodeReportStatus{
+			Phase:         nhv1alpha1.ReportPhaseDiagnosing,
+			DiagnosticJob: featTestNS + "/" + jobName,
+		},
+	}
+	const susRep = "verify-cooldown-sus-1"
+	suspected := &nhv1alpha1.NodeReport{
+		Name:              susRep,
+		CreationTimestamp: metav1.NewTime(fixedNow),
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: testNode1,
+			Severity: nhv1alpha1.SeveritySuspected,
+			TaskRef:  featTaskA,
+			Reason:   testNCCLReason,
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(node, job, rep, suspected).
+		WithStatusSubresource(rep, suspected).Build()
+	rules, err := ParseConditionRules([]string{testXidCond + "=True"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	curTime := fixedNow
+	r := &NodeReportReconciler{
+		Client:              c,
+		Scheme:              s,
+		DiagnosticNamespace: featTestNS,
+		Policies: newTestPolicyStore(ResolvedPolicy{
+			UnhealthyConditions: rules,
+			MinDistinctTasks:    1,
+			DiagnosticCooldown:  30 * time.Minute,
+			AggregationWindow:   time.Hour,
+			DefaultProfile:      DiagnosticProfileConfig{Image: testDiagImage},
+		}, node),
+		Now: func() time.Time { return curTime },
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: featVerifyRep}); err != nil {
+		t.Fatal(err)
+	}
+	var gotRep nhv1alpha1.NodeReport
+	if err := c.Get(context.Background(), types.NamespacedName{Name: featVerifyRep}, &gotRep); err != nil {
+		t.Fatal(err)
+	}
+	if gotRep.Status.Phase != nhv1alpha1.ReportPhaseCleared {
+		t.Fatalf("expected Cleared after ActionVerify pass, got %s", gotRep.Status.Phase)
+	}
+	var gotNode corev1.Node
+	if err := c.Get(context.Background(), types.NamespacedName{Name: testNode1}, &gotNode); err != nil {
+		t.Fatal(err)
+	}
+	wantCleared := fixedNow.Format(time.RFC3339)
+	if got := gotNode.Annotations[LastClearedAtAnnotation]; got != wantCleared {
+		t.Fatalf("expected %s=%q after ActionVerify pass, got %q", LastClearedAtAnnotation, wantCleared, got)
+	}
+	if !strings.Contains(gotNode.Annotations[DiagHistoryAnnotation], wantCleared) {
+		t.Fatalf("expected %s to contain %q after ActionVerify pass, got %q",
+			DiagHistoryAnnotation, wantCleared, gotNode.Annotations[DiagHistoryAnnotation])
+	}
+
+	// A Suspected report arriving inside the cooldown window must be skipped.
+	curTime = fixedNow.Add(5 * time.Minute)
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: susRep}); err != nil {
+		t.Fatal(err)
+	}
+	var gotSus nhv1alpha1.NodeReport
+	if err := c.Get(context.Background(), types.NamespacedName{Name: susRep}, &gotSus); err != nil {
+		t.Fatal(err)
+	}
+	if gotSus.Status.Phase != nhv1alpha1.ReportPhaseCleared {
+		t.Fatalf("expected Suspected report in cooldown to settle Cleared, got %s", gotSus.Status.Phase)
+	}
+	cond := meta.FindStatusCondition(gotSus.Status.Conditions, featReadyCond)
+	if cond == nil || cond.Reason != "InCooldown" {
+		t.Fatalf("expected Ready condition reason InCooldown, got %+v", cond)
+	}
+}
+
 func TestFeatureF5HoldDurationCooldownAndFlapping(t *testing.T) {
 	baseNow := time.Date(2026, 4, 3, 10, 0, 0, 0, time.UTC)
 
