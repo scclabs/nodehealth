@@ -41,18 +41,22 @@ const (
 )
 
 var builtinAllowedReasons = map[string]struct{}{
-	"GPUXidError":      {},
-	"RDMALinkDown":     {},
-	"GPUHealthy":       {},
-	"NCCLTimeout":      {},
-	"SlowNode":         {},
-	"HardwareFault":    {},
-	"GPUMemoryError":   {},
-	"OnboardingVerify": {},
-	"PostRepairVerify": {},
-	"recovered":        {},
-	"verified":         {},
-	ReasonOther:        {},
+	"GPUXidError":                  {},
+	"RDMALinkDown":                 {},
+	"GPUHealthy":                   {},
+	"NCCLTimeout":                  {},
+	"SlowNode":                     {},
+	"HardwareFault":                {},
+	"GPUMemoryError":               {},
+	"OnboardingVerify":             {},
+	"PostRepairVerify":             {},
+	"SuspectedNodeFault":           {},
+	"SuspectedHardwareOrCommFault": {},
+	"StartupTimeout":               {},
+	"UserExcludedNode":             {},
+	"recovered":                    {},
+	"verified":                     {},
+	ReasonOther:                    {},
 }
 
 type reasonNormalizer struct {
@@ -183,6 +187,12 @@ var (
 		Help: "Total number of webhook notification events dropped due to queue saturation.",
 	}, []string{"event"})
 
+	// EventBridgeEventsTotal counts SuspectedNodeFault Kubernetes Events processed by the event bridge.
+	EventBridgeEventsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nodehealth_event_bridge_events_total",
+		Help: "Total number of SuspectedNodeFault Kubernetes Events processed by the event bridge by result and reason.",
+	}, []string{labelResult, "reason"})
+
 	registerOnce sync.Once
 )
 
@@ -252,6 +262,7 @@ func RegisteredMetricNames() []string {
 		"nodehealth_diagnostics_total",
 		"nodehealth_drain_evictions_total",
 		"nodehealth_drains_total",
+		"nodehealth_event_bridge_events_total",
 		"nodehealth_node_flapping_total",
 		"nodehealth_policies_invalid",
 		"nodehealth_pool_budget_limit",
@@ -305,6 +316,7 @@ func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider, opts
 			DrainEvictionsTotal,
 			WebhookEventsTotal,
 			WebhookDroppedTotal,
+			EventBridgeEventsTotal,
 		)
 		collector := &Collector{
 			NodeStats:   nodeStats,

@@ -44,6 +44,7 @@
 | `nodehealth_node_flapping_total` | Counter | — | 触发节点诊断震荡熔断的总次数 |
 | `nodehealth_drains_total` | Counter | `result` | 安全驱逐执行结果计数 |
 | `nodehealth_drain_evictions_total` | Counter | `result` | 安全驱逐过程中 Pod Eviction 结果计数 |
+| `nodehealth_event_bridge_events_total` | Counter | `result,reason` | `SuspectedNodeFault` 事件桥接器处理结果计数（`created\|deduplicated\|skipped\|error`） |
 | `nodehealth_webhook_events_total` | Counter | `event,result` | Webhook 告警事件投递结果计数 |
 | `nodehealth_webhook_dropped_total` | Counter | `event` | 因异步队列饱和而被丢弃的 Webhook 事件计数 |
 

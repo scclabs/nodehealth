@@ -31,6 +31,8 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -130,6 +132,28 @@ func buildManagerOptions(cfg managerConfig, shardSel labels.Selector, shard node
 		nodeCacheCfg.Label = shardSel
 	}
 
+	byObject := map[client.Object]cache.ByObject{
+		&corev1.Node{}: nodeCacheCfg,
+		&nhv1alpha1.NodeReport{}: {
+			Transform: nodehealth.NewShardAwareReportTransform(shard),
+		},
+		&corev1.Pod{}: {
+			Namespaces: map[string]cache.Config{cfg.diagnosticNamespace: {}},
+			Label:      diagSelector,
+			Transform:  nodehealth.TransformPodForCache,
+		},
+		&batchv1.Job{}: {
+			Namespaces: map[string]cache.Config{cfg.diagnosticNamespace: {}},
+			Label:      diagSelector,
+		},
+	}
+	if cfg.enableEventBridge {
+		byObject[&eventsv1.Event{}] = cache.ByObject{
+			Field:     fields.OneTermEqualSelector("reason", nodehealth.SuspectedNodeFaultEventReason),
+			Transform: nodehealth.NewShardAwareEventTransform(shard),
+		}
+	}
+
 	return ctrl.Options{
 		Scheme:                        scheme,
 		Metrics:                       metricsOpts,
@@ -140,21 +164,7 @@ func buildManagerOptions(cfg managerConfig, shardSel labels.Selector, shard node
 		GracefulShutdownTimeout:       new(defaultGracefulShutdownTimeout),
 		Cache: cache.Options{
 			DefaultTransform: nodehealth.TransformStripHeavyMetadata,
-			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Node{}: nodeCacheCfg,
-				&nhv1alpha1.NodeReport{}: {
-					Transform: nodehealth.NewShardAwareReportTransform(shard),
-				},
-				&corev1.Pod{}: {
-					Namespaces: map[string]cache.Config{cfg.diagnosticNamespace: {}},
-					Label:      diagSelector,
-					Transform:  nodehealth.TransformPodForCache,
-				},
-				&batchv1.Job{}: {
-					Namespaces: map[string]cache.Config{cfg.diagnosticNamespace: {}},
-					Label:      diagSelector,
-				},
-			},
+			ByObject:         byObject,
 		},
 	}
 }
@@ -243,6 +253,25 @@ func setupControllers(
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-policies")
 		os.Exit(1)
+	}
+
+	if cfg.enableEventBridge {
+		if err := (&nodehealth.EventBridgeReconciler{
+			Client:                  mgr.GetClient(),
+			Policies:                policyStore,
+			Shard:                   shard,
+			UnhealthyTaintKey:       cfg.unhealthyTaintKey,
+			AllowControlPlane:       cfg.allowControlPlane,
+			AllowedControllers:      splitList(cfg.eventBridgeAllowedControllers),
+			AllowedKinds:            splitList(cfg.eventBridgeAllowedKinds),
+			AllowedNamespaces:       splitList(cfg.eventBridgeAllowedNamespaces),
+			MaxEventAge:             cfg.eventBridgeMaxAge,
+			MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
+			UseNodeIndex:            true,
+		}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-event-bridge")
+			os.Exit(1)
+		}
 	}
 
 	if cfg.enableDrain {
@@ -446,7 +475,8 @@ func main() {
 		"minDistinctTasks", cfg.minDistinctTasks,
 		"dryRun", cfg.dryRun,
 		"enableDrain", cfg.enableDrain,
-		"enableAutoVerify", cfg.enableAutoVerify)
+		"enableAutoVerify", cfg.enableAutoVerify,
+		"enableEventBridge", cfg.enableEventBridge)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run nodehealth manager")
 		os.Exit(1)

@@ -102,13 +102,16 @@ Webhook 的 HTTPS 强制校验与 SSRF IP 阻断机制见 [安全与隔离架构
 
 ---
 
-## 外部组件集成（NPD）
+## 外部组件集成（NPD 与 `SuspectedNodeFault` 事件桥接）
 
-NodeHealth 与 `node-problem-detector`（NPD）、DCGM、告警系统及外部调度器完全解耦，不内嵌任何外部 Chart 或组件：
+NodeHealth 与 `node-problem-detector`（NPD）、DCGM、训练/推理工作负载算子、告警系统及外部调度器完全解耦，不内嵌任何外部 Chart 或组件：
 
-- 独立部署官方 NPD Chart，并参考 [docs/integrations/npd-rules-example.yaml](integrations/npd-rules-example.yaml) 加载 GPU Xid / RDMA 断链等内核日志监控规则。
-- 任意可写入标准 `NodeCondition` 的检测器（如 DCGM Exporter / GPU Operator 健康检查）只需将条件名与状态写入 `--unhealthy-conditions`（或 `NodeHealthPolicy.spec.unhealthyConditions`）即可接入 L1 快路。
-- 如需定期复检已隔离节点或采样压测，参考 [docs/integrations/scheduled-verify-cronjob-example.yaml](integrations/scheduled-verify-cronjob-example.yaml) 使用独立 `CronJob` 提交 `NodeReport`。
+- **L1 内核事件（NPD / DCGM）**：独立部署官方 NPD Chart，并参考 [docs/integrations/npd-rules-example.yaml](integrations/npd-rules-example.yaml) 加载 GPU Xid / RDMA 断链等内核日志监控规则；任意可写入标准 `NodeCondition` 的检测器只需将条件名与状态写入 `--unhealthy-conditions`（或 `NodeHealthPolicy.spec.unhealthyConditions`）即可接入 L1 快路。
+- **L2 疑似故障事件桥接（`SuspectedNodeFault`）**：默认开启（`--enable-event-bridge=true` / `controller.eventBridge.enabled=true`），使用服务端 `FieldSelector`（`reason=SuspectedNodeFault`）仅监听匹配的 `events.k8s.io/v1` Warning Event，自动将其归一化翻译为 `severity: Suspected`、`action: Report` 的 `NodeReport` 进入 L2 交叉聚合与 L3 压测闭环：
+  - **节点识别**：优先读取 `related`（`kind: Node`），其次兼容直接挂载在节点上的 `regarding`（`kind: Node`，此时不提取 `taskRef` 防止绕过 `minDistinctTasks`）。
+  - **字段提取**：`taskRef` 自动取 `regarding.namespace/regarding.name`，`source` 取 `reportingController`；若 `note` 采用 `node=<n> source=<s> reason=<r> ...: <detail>` 结构化前缀（如 `scclabs/training`），自动提取 `reason=<r>` 作为 `NodeReport.spec.reason`（便于配合 `DiagnosticProfile.matchReasons` 路由压测），否则回退为 `SuspectedNodeFault`。
+  - **去重与防护**：按 Event UID 生成确定性报告名并在同节点同 `taskRef` 存在活跃报告时自动去重；跳过不存在、控制面、豁免、池外及已确诊不健康节点；支持 `--event-bridge-allowed-controllers`、`--event-bridge-allowed-kinds`、`--event-bridge-allowed-namespaces` 白名单与 `--event-bridge-max-age`（默认 `30m`）过滤。
+- **周期复检 CronJob**：如需定期复检已隔离节点或采样压测，参考 [docs/integrations/scheduled-verify-cronjob-example.yaml](integrations/scheduled-verify-cronjob-example.yaml) 使用独立 `CronJob` 提交 `NodeReport`。
 
 ---
 

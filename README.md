@@ -1,13 +1,13 @@
 # NodeHealth
 
-Kubernetes 集群级 GPU/RDMA 节点故障隔离、灰故障交叉聚合与主动压测自愈算子（API Group：`nodehealth.scclabs.dev/v1alpha1`）。通过标准 Kubernetes `NodeCondition` / `Taint` / `NodeReport` / Webhook 协议与 NPD、DCGM、告警系统及外部调度器完全解耦。
+Kubernetes 集群级 GPU/RDMA 节点故障隔离、灰故障交叉聚合与主动压测自愈算子（API Group：`nodehealth.scclabs.dev/v1alpha1`）。通过标准 Kubernetes `NodeCondition` / `Taint` / `SuspectedNodeFault` Event / `NodeReport` / Webhook 协议与 NPD、DCGM、工作负载算子（如 Training）、告警系统及外部调度器完全解耦。
 
 ## 核心能力
 
 | 层级 | 输入信号 | 处理机制 | 输出动作 |
 | --- | --- | --- | --- |
 | **L1 确定性快路** | NPD / DCGM `NodeCondition`（默认 `GPUXidError=True,RDMALinkDown=True,GPUHealthy=False`） | 经 `QuarantineBudget`（默认池内上限 `5%`，保底 `1` 台）熔断校验 | 直接施加永久污点 `scclabs.dev/node-unhealthy:NoSchedule` |
-| **L2 疑似聚合层** | 工作负载算子或用户提交的 `Suspected` `NodeReport` | 时间窗（默认 `30m`）内满 `minDistinctTasks`（默认 `2`）个不同 `taskRef` 交叉上报 | 施加临时污点 `scclabs.dev/node-suspected:NoSchedule`（仅拦新调度，不杀在途任务） |
+| **L2 疑似聚合层** | 工作负载算子发出的 `SuspectedNodeFault` K8s Warning Event（经内置事件桥接）或直接提交的 `Suspected` `NodeReport` | 时间窗（默认 `30m`）内满 `minDistinctTasks`（默认 `2`）个不同 `taskRef` 交叉上报 | 施加临时污点 `scclabs.dev/node-suspected:NoSchedule`（仅拦新调度，不杀在途任务） |
 | **L3 主动压测层** | 达聚合阈值的节点（或未跳过诊断的 `Confirmed` 上报） | 通过 `NodeAffinity` 排队等待本机 GPU 空闲后运行独占诊断 `Job`（如 `nccl-tests`）并校验 `minMetricValue` | 通过则移除临时污点恢复调度（`Cleared`）；失败则升级为 `scclabs.dev/node-unhealthy` |
 
 ## 快速安装

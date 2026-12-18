@@ -261,6 +261,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 	DrainEvictionsTotal.WithLabelValues("evicted").Add(0)
 	WebhookEventsTotal.WithLabelValues("quarantined", "ok").Add(0)
 	WebhookDroppedTotal.WithLabelValues("quarantined").Add(0)
+	EventBridgeEventsTotal.WithLabelValues("created", "created").Add(0)
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(
@@ -275,6 +276,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 		DrainEvictionsTotal,
 		WebhookEventsTotal,
 		WebhookDroppedTotal,
+		EventBridgeEventsTotal,
 		&Collector{
 			NodeStats: stubNodeStats{
 				unhealthy:       1,
