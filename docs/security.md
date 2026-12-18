@@ -13,7 +13,7 @@ Helm Chart 默认创建的权限严格区分集群级与命名空间级作用域
   - `events`（`""` 与 `events.k8s.io`）：`create`、`patch`
   - `nodereports`（含 `status`、`finalizers`）：完整读写、`create`（用于 `--enable-auto-verify`）与 `delete`（用于终态 TTL 自动回收）
   - `nodehealthpolicies`：仅只读（`get`、`list`、`watch`）及 `status` 更新
-- **按需授予的驱逐与选主权限**：仅在显式开启 `controller.drain.enabled=true` 时，才向 `ClusterRole` 追加集群级 `pods`（仅 `list`，严格最小权限）与 `pods/eviction`（`create`）权限；仅在 `leaderElection=true` 时，才向命名空间 `Role` 授予 `coordination.k8s.io/leases` 权限。
+- **按需授予的驱逐、事件桥接与选主权限**：仅在显式开启 `controller.drain.enabled=true` 时，才向 `ClusterRole` 追加集群级 `pods`（仅 `list`，严格最小权限）与 `pods/eviction`（`create`）权限；仅在开启 `controller.eventBridge.enabled=true`（默认开启）时，才向 `ClusterRole` 追加 `events.k8s.io/events` 的 `get`、`list`、`watch` 只读权限（Informer 强制绑定服务端 `FieldSelector: reason=SuspectedNodeFault`）；仅在 `leaderElection=true` 时，才向命名空间 `Role` 授予 `coordination.k8s.io/leases` 权限。
 - **`Role`（严格收敛至控制器部署命名空间）**：
   - `batch/jobs`（`create`、`delete`、`get`、`list`、`watch`）
   - `pods`（`get`、`list`、`watch`）与 `pods/log`（`get`）
@@ -27,6 +27,7 @@ Helm Chart 默认创建的权限严格区分集群级与命名空间级作用域
 - **O(1) 计数、乐观预留、线性重索引与乐观锁 Patch 防并发覆盖**：`PoolTracker` 通过 Informer 维护 O(1) 节点池与隔离计数，在执行 `Node` `Patch` 前写入并发互斥的乐观预留，消除 Informer 传播延迟导致的并发超额封锁；策略变更触发的重索引与单节点事件通过读写锁线性化，彻底消除重索引覆盖并发污点的竞态；所有对 `Node` 污点与注解的写入均强制采用 `MergeFromWithOptimisticLock` 乐观锁，并发冲突自动重试而非静默覆盖其他控制器的修改。
 - **控制面保护与双污点强校验**：默认拒绝隔离带有 `node-role.kubernetes.io/control-plane` 或 `node-role.kubernetes.io/master` 标签的节点（仅当显式配置 `--allow-control-plane` / `controller.allowControlPlane=true` 时覆盖），启动期强制校验 `unhealthy-taint-key != suspected-taint-key`、合法 `poolSelector` 与非负时长。
 - **双污点严格分层与 Dry-Run 全链路保护**：`scclabs.dev/node-suspected` 仅拦截新调度、严禁触发驱逐；`scclabs.dev/node-unhealthy` 表示确诊硬件故障；开启全局 `--dry-run=true` 或单池 `spec.dryRun=true` 时，L1/L2/L3 与 Safe Drain 全链路均不修改污点、不创建诊断 `Job` 且不驱逐任何 Pod。
+- **`SuspectedNodeFault` 事件桥接零信任边界**：Event 属于低信任度信号，桥接器硬编码仅生成 `severity: Suspected`、`action: Report`、`skipDiagnostic: false` 的 `NodeReport`，永不直接升格为 `Confirmed` 或跳过诊断；写入前先校验目标 `Node` 真实存在且位于受管节点池、非控制面、非豁免、未确诊隔离，并对同节点同 `taskRef` 自动去重及限制单节点活跃报告上限以阻断 etcd 洪泛；多租户集群可进一步配置 `--event-bridge-allowed-controllers` / `--event-bridge-allowed-kinds` / `--event-bridge-allowed-namespaces` 白名单，或设置 `--enable-event-bridge=false` 完全关闭。
 
 ---
 

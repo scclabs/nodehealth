@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
@@ -172,4 +173,49 @@ func TransformPodForCache(obj any) (any, error) {
 	phase := pod.Status.Phase
 	pod.Status = corev1.PodStatus{Phase: phase}
 	return pod, nil
+}
+
+// TransformEventForCache strips unused metadata from cached events.k8s.io/v1
+// Events while preserving fields required by EventBridgeReconciler.
+func TransformEventForCache(obj any) (any, error) {
+	if _, err := TransformStripHeavyMetadata(obj); err != nil {
+		return obj, err
+	}
+	ev, ok := obj.(*eventsv1.Event)
+	if !ok {
+		return obj, nil
+	}
+	ev.Labels = nil
+	ev.Annotations = nil
+	ev.Finalizers = nil
+	ev.OwnerReferences = nil
+	return ev, nil
+}
+
+// NewShardAwareEventTransform returns an Informer cache transform that strips
+// unused metadata on owned SuspectedNodeFault Events and minimizes foreign-shard
+// Events down to a minimal ObjectMeta shell when hash sharding is enabled.
+func NewShardAwareEventTransform(shard ShardConfig) func(any) (any, error) {
+	if !shard.Enabled() {
+		return TransformEventForCache
+	}
+	return func(obj any) (any, error) {
+		ev, ok := obj.(*eventsv1.Event)
+		if !ok {
+			return TransformStripHeavyMetadata(obj)
+		}
+		if nodeName, ok := extractEventTargetNode(ev); !ok || shard.OwnsNode(nodeName) {
+			return TransformEventForCache(ev)
+		}
+		ev.Labels = nil
+		ev.Annotations = nil
+		ev.ManagedFields = nil
+		ev.Finalizers = nil
+		ev.OwnerReferences = nil
+		ev.Note = ""
+		ev.Regarding = corev1.ObjectReference{}
+		ev.Related = nil
+		ev.Series = nil
+		return ev, nil
+	}
 }

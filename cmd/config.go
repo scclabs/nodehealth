@@ -94,6 +94,11 @@ type managerConfig struct {
 	maxConcurrentDrains            int
 	drainTimeout                   time.Duration
 	drainSkipNamespaces            string
+	enableEventBridge              bool
+	eventBridgeAllowedControllers  string
+	eventBridgeAllowedKinds        string
+	eventBridgeAllowedNamespaces   string
+	eventBridgeMaxAge              time.Duration
 	webhookURL                     string
 	webhookAllowHTTP               bool
 	webhookAllowPrivateIPs         bool
@@ -235,6 +240,17 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"Timeout per node for safe drain before marking DrainTimeout without force-deleting pods.")
 	fs.StringVar(&cfg.drainSkipNamespaces, "drain-skip-namespaces", "kube-system,nodehealth-system",
 		"Comma-separated namespaces skipped during safe drain.")
+	fs.BoolVar(&cfg.enableEventBridge, "enable-event-bridge", true,
+		"Enable the SuspectedNodeFault Kubernetes Event bridge that translates Warning Events into Suspected NodeReports.")
+	fs.StringVar(&cfg.eventBridgeAllowedControllers, "event-bridge-allowed-controllers", "",
+		"Optional comma-separated allowlist of Event reportingController values admitted by the event bridge "+
+			"(empty allows any).")
+	fs.StringVar(&cfg.eventBridgeAllowedKinds, "event-bridge-allowed-kinds", "",
+		"Optional comma-separated allowlist of Event regarding.kind values admitted by the event bridge (empty allows any).")
+	fs.StringVar(&cfg.eventBridgeAllowedNamespaces, "event-bridge-allowed-namespaces", "",
+		"Optional comma-separated allowlist of Event namespaces admitted by the event bridge (empty allows any).")
+	fs.DurationVar(&cfg.eventBridgeMaxAge, "event-bridge-max-age", nodehealth.DefaultEventBridgeMaxAge,
+		"Maximum age of SuspectedNodeFault Events ingested by the event bridge (0 disables age filtering).")
 	fs.StringVar(&cfg.webhookURL, "webhook-url", "",
 		"Optional webhook endpoint URL for asynchronous quarantine and drain notifications.")
 	fs.BoolVar(&cfg.webhookAllowHTTP, "webhook-allow-http", false,
@@ -365,6 +381,7 @@ func validateNumericAndDurationFlags(cfg managerConfig) error {
 		{"condition-hold-duration", cfg.conditionHoldDuration, false},
 		{"diagnostic-cooldown", cfg.diagnosticCooldown, false},
 		{"flapping-window", cfg.flappingWindow, false},
+		{"event-bridge-max-age", cfg.eventBridgeMaxAge, false},
 		{"aggregation-window", cfg.aggregationWindow, true},
 		{"drain-timeout", cfg.drainTimeout, true},
 		{"webhook-timeout", cfg.webhookTimeout, true},
@@ -393,6 +410,12 @@ func validateNumericAndDurationFlags(cfg managerConfig) error {
 	}
 	if cfg.kubeAPIQPS <= 0 || cfg.kubeAPIBurst <= 0 {
 		return fmt.Errorf("invalid flags: kube-api-qps and kube-api-burst must be > 0")
+	}
+	for _, ns := range splitList(cfg.eventBridgeAllowedNamespaces) {
+		if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
+			return fmt.Errorf(
+				"invalid flag event-bridge-allowed-namespaces entry %q: %s", ns, strings.Join(errs, "; "))
+		}
 	}
 	return nil
 }

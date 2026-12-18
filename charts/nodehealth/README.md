@@ -154,6 +154,11 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.drain.maxConcurrentDrains` | `2` | 并发驱逐节点上限 |
 | `controller.drain.timeout` | `"30m"` | 单节点驱逐超时时间（超时不强杀 Pod） |
 | `controller.drain.skipNamespaces` | `"kube-system,nodehealth-system"` | 驱逐时跳过的命名空间列表 |
+| `controller.eventBridge.enabled` | `true` | 是否启用 `SuspectedNodeFault` K8s Warning Event 桥接器（自动翻译为 `Suspected` `NodeReport`；关闭时不授予 `events.k8s.io/events` 的 `get/list/watch` 权限） |
+| `controller.eventBridge.allowedControllers` | `""` | 可选允许接入的 Event `reportingController` 白名单（逗号分隔，如 `"training"`，留空不限制） |
+| `controller.eventBridge.allowedKinds` | `""` | 可选允许接入的 Event `regarding.kind` 白名单（逗号分隔，如 `"TrainTask,Pod"`，留空不限制） |
+| `controller.eventBridge.allowedNamespaces` | `""` | 可选允许接入的 Event / `regarding` 命名空间白名单（逗号分隔，留空不限制） |
+| `controller.eventBridge.maxAge` | `"30m"` | 事件桥接器接纳的历史 Event 最大年龄（`"0"` 关闭时间过滤） |
 | `controller.webhook.url` | `""` | 外部告警 Webhook URL（默认要求 `https://`） |
 | `controller.webhook.allowHTTP` | `false` | 是否放行明文 `http://` Webhook |
 | `controller.webhook.allowPrivateIPs` | `false` | 是否放行私网/回环/CGNAT IP（链路本地、广播、NAT64 与多云元数据 IP 始终阻断） |

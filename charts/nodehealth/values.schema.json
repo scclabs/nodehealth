@@ -186,6 +186,17 @@
             "skipNamespaces": { "type": "string" }
           }
         },
+        "eventBridge": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "allowedControllers": { "type": "string" },
+            "allowedKinds": { "type": "string" },
+            "allowedNamespaces": { "type": "string" },
+            "maxAge": { "type": "string" }
+          }
+        },
         "webhook": {
           "type": "object",
           "additionalProperties": false,

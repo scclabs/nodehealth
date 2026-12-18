@@ -45,10 +45,17 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 	helm lint $(CHART_DIR)
 	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system >/dev/null
 	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
+		--set controller.eventBridge.enabled=false >/dev/null
+	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
 		--set leaderElection=false \
 		--set controller.diagnosticCPULimit="" \
 		--set controller.diagnosticMemoryLimit="" \
 		--set controller.drain.enabled=true \
+		--set controller.eventBridge.enabled=true \
+		--set controller.eventBridge.allowedControllers="training" \
+		--set controller.eventBridge.allowedKinds="TrainTask" \
+		--set controller.eventBridge.allowedNamespaces="ml" \
+		--set controller.eventBridge.maxAge="15m" \
 		--set controller.diagnosticRuntimeClassName=nvidia \
 		--set controller.diagnosticRunAsNonRoot=true \
 		--set controller.diagnosticRunAsUser=1000 \

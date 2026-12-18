@@ -26,11 +26,13 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 	"github.com/scclabs/nodehealth/internal/metrics"
+	"github.com/scclabs/nodehealth/internal/nodehealth"
 )
 
 func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
@@ -192,6 +194,28 @@ func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
 	}
 }
 
+func TestEventBridgeFlagValidation(t *testing.T) {
+	fs := flag.NewFlagSet("nodehealth", flag.ContinueOnError)
+	var cfg managerConfig
+	registerFlags(fs, &cfg)
+
+	badAgeCfg := cfg
+	badAgeCfg.eventBridgeMaxAge = -1
+	if _, err := validateAndParseConfig(badAgeCfg); err == nil {
+		t.Fatal("expected validateAndParseConfig to reject negative event-bridge-max-age")
+	}
+	badNSCfg := cfg
+	badNSCfg.eventBridgeAllowedNamespaces = "ml,INVALID_NS"
+	if _, err := validateAndParseConfig(badNSCfg); err == nil {
+		t.Fatal("expected validateAndParseConfig to reject invalid event-bridge-allowed-namespaces entry")
+	}
+	goodBridgeCfg := cfg
+	goodBridgeCfg.eventBridgeAllowedNamespaces = "ml,training-prod"
+	if _, err := validateAndParseConfig(goodBridgeCfg); err != nil {
+		t.Fatalf("expected validateAndParseConfig to accept valid event-bridge-allowed-namespaces, got: %v", err)
+	}
+}
+
 func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
 	fs := flag.NewFlagSet("nodehealth", flag.ContinueOnError)
 	var cfg managerConfig
@@ -226,6 +250,7 @@ func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
 
 	var nodeCfg *cache.ByObject
 	var podCfg *cache.ByObject
+	var eventCfg *cache.ByObject
 	for obj, byObj := range opts.Cache.ByObject {
 		switch obj.(type) {
 		case *corev1.Node:
@@ -234,6 +259,9 @@ func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
 		case *corev1.Pod:
 			c := byObj
 			podCfg = &c
+		case *eventsv1.Event:
+			c := byObj
+			eventCfg = &c
 		}
 	}
 	if nodeCfg == nil || nodeCfg.Label == nil ||
@@ -249,6 +277,20 @@ func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
 	}
 	if podCfg.Label == nil || podCfg.Label.Empty() {
 		t.Fatalf("expected Pod cache to retain managed-by label selector even when enableDrain=true")
+	}
+	if eventCfg == nil || eventCfg.Field == nil ||
+		eventCfg.Field.String() != "reason="+nodehealth.SuspectedNodeFaultEventReason {
+		t.Fatalf("expected Event cache FieldSelector reason=%s when enableEventBridge=true, got %+v",
+			nodehealth.SuspectedNodeFaultEventReason, eventCfg)
+	}
+
+	disabledCfg := cfg
+	disabledCfg.enableEventBridge = false
+	disabledOpts := buildManagerOptions(disabledCfg, parsed.shardSel, parsed.shard)
+	for obj := range disabledOpts.Cache.ByObject {
+		if _, isEvent := obj.(*eventsv1.Event); isEvent {
+			t.Fatal("expected Event cache to be omitted when enableEventBridge=false")
+		}
 	}
 }
 

@@ -147,6 +147,21 @@ spec:
             - --drain-timeout={{ default "30m" .Values.controller.drain.timeout }}
             - --drain-skip-namespaces={{ default "kube-system,nodehealth-system" .Values.controller.drain.skipNamespaces }}
             {{- end }}
+            {{- if and .Values.controller.eventBridge .Values.controller.eventBridge.enabled }}
+            - --enable-event-bridge=true
+            - --event-bridge-max-age={{ default "30m" .Values.controller.eventBridge.maxAge }}
+            {{- if .Values.controller.eventBridge.allowedControllers }}
+            - --event-bridge-allowed-controllers={{ .Values.controller.eventBridge.allowedControllers }}
+            {{- end }}
+            {{- if .Values.controller.eventBridge.allowedKinds }}
+            - --event-bridge-allowed-kinds={{ .Values.controller.eventBridge.allowedKinds }}
+            {{- end }}
+            {{- if .Values.controller.eventBridge.allowedNamespaces }}
+            - --event-bridge-allowed-namespaces={{ .Values.controller.eventBridge.allowedNamespaces }}
+            {{- end }}
+            {{- else }}
+            - --enable-event-bridge=false
+            {{- end }}
             {{- if and .Values.controller.webhook .Values.controller.webhook.url }}
             - {{ printf "--webhook-url=%s" .Values.controller.webhook.url | quote }}
             - --webhook-allow-http={{ default false .Values.controller.webhook.allowHTTP }}

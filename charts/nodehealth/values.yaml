@@ -123,6 +123,12 @@ controller:
     maxConcurrentDrains: 2
     timeout: "30m"
     skipNamespaces: "kube-system,nodehealth-system"
+  eventBridge:
+    enabled: true
+    allowedControllers: ""
+    allowedKinds: ""
+    allowedNamespaces: ""
+    maxAge: "30m"
   webhook:
     url: ""
     allowHTTP: false
