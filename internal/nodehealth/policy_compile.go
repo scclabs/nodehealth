@@ -387,6 +387,7 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		MemoryLimit:           memoryLimit,
 		TmpSizeLimit:          tmpSizeLimit,
 		ShmSize:               shmSize,
+		StorageTestPath:       prof.StorageTestPath,
 		Env:                   envMap,
 		ExtraResources:        extraResources,
 		AllowIPCLock:          prof.AllowIPCLock,
@@ -462,6 +463,17 @@ func validateProfileSecurity(prof nhv1alpha1.DiagnosticProfile, sec PolicySecuri
 		if !MatchesAllowedImagePrefix(prof.Image, sec.AllowedImagePrefixes) {
 			return &SecurityPolicyError{
 				Message: fmt.Sprintf("diagnostic profile %q image %q does not match any allowed image prefix", prof.Name, prof.Image),
+			}
+		}
+	}
+	if prof.StorageTestPath != "" {
+		if err := ValidateDiagnosticHostPath(prof.StorageTestPath); err != nil {
+			return err
+		}
+		if !MatchesAllowedHostPathPrefix(prof.StorageTestPath, sec.AllowedHostPathPrefixes) {
+			return &SecurityPolicyError{
+				Message: fmt.Sprintf("diagnostic profile %q storageTestPath %q is not permitted by controller allowed hostPath prefixes",
+					prof.Name, prof.StorageTestPath),
 			}
 		}
 	}

@@ -158,6 +158,7 @@
         "diagnosticAcceleratorResource": { "type": "string" },
         "diagnosticRuntimeClassName": { "type": "string" },
         "allowedDiagnosticImagePrefixes": { "type": "string" },
+        "allowedDiagnosticHostPathPrefixes": { "type": "string" },
         "diagnosticStartTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
         "diagnosticImagePullGraceSeconds": { "type": "integer", "minimum": 0, "maximum": 3600 },
         "diagnosticTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },

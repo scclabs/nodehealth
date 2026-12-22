@@ -218,6 +218,36 @@ func (r *NodeReportReconciler) applyPatrolDiagnosticVerdict(
 	return r.escalatePatrolFailure(ctx, report, beforeStatus, node, eff, "ThresholdFailed", evalMsg, metric, job, now)
 }
 
+// collectDiagnosticMetricsBestEffort reads diagnostic Pod logs on a best-effort
+// basis to preserve partial benchmark metrics even when a Job fails or times out.
+func (r *NodeReportReconciler) collectDiagnosticMetricsBestEffort(
+	ctx context.Context,
+	namespace, jobName string,
+	pods []corev1.Pod,
+) (*nhv1alpha1.DiagnosticMetric, []nhv1alpha1.DiagnosticMetric) {
+	if r.LogReader == nil {
+		return nil, nil
+	}
+	if len(pods) == 0 {
+		var listErr error
+		pods, listErr = r.listDiagnosticPodsForJob(ctx, namespace, jobName)
+		if listErr != nil || len(pods) == 0 {
+			return nil, nil
+		}
+	}
+	podName := selectDiagnosticPod(pods)
+	raw, logErr := r.LogReader(ctx, namespace, podName, diagnosticContainerName)
+	if logErr != nil || raw == "" {
+		return nil, nil
+	}
+	allMetrics := ParseAllDiagnosticMetrics(raw)
+	if len(allMetrics) == 0 {
+		return nil, nil
+	}
+	m := allMetrics[len(allMetrics)-1]
+	return &m, allMetrics
+}
+
 func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 	ctx context.Context,
 	namespace, jobName string,

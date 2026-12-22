@@ -73,6 +73,86 @@ func resolveDiagnosticJobDeadline(action nhv1alpha1.NodeReportAction, prof Diagn
 	return execTimeout
 }
 
+const diagStoragePathEnvVar = "DIAG_STORAGE_PATH"
+
+func buildDiagnosticVolumes(prof DiagnosticProfileConfig) ([]corev1.Volume, []corev1.VolumeMount) {
+	var volumes []corev1.Volume
+	var volumeMounts []corev1.VolumeMount
+	tmpSize := strings.TrimSpace(prof.TmpSizeLimit)
+	if tmpSize == "" {
+		tmpSize = DefaultTmpSizeLimit
+	}
+	if tmpSize != "0" {
+		if tmpQty, err := resource.ParseQuantity(tmpSize); err == nil && tmpQty.Sign() > 0 {
+			volumes = append(volumes, corev1.Volume{
+				Name: "tmp",
+				EmptyDir: &corev1.EmptyDirVolumeSource{
+					SizeLimit: &tmpQty,
+				},
+			})
+			volumeMounts = append(volumeMounts, corev1.VolumeMount{
+				Name:      "tmp",
+				MountPath: "/tmp",
+			})
+		}
+	}
+	if prof.ShmSize != "" {
+		if shmQty, err := resource.ParseQuantity(prof.ShmSize); err == nil && shmQty.Sign() > 0 {
+			volumes = append(volumes, corev1.Volume{
+				Name: "dshm",
+				EmptyDir: &corev1.EmptyDirVolumeSource{
+					Medium:    corev1.StorageMediumMemory,
+					SizeLimit: &shmQty,
+				},
+			})
+			volumeMounts = append(volumeMounts, corev1.VolumeMount{
+				Name:      "dshm",
+				MountPath: "/dev/shm",
+			})
+		}
+	}
+	if prof.StorageTestPath != "" {
+		volumes = append(volumes, corev1.Volume{
+			Name: "storage-test",
+			HostPath: &corev1.HostPathVolumeSource{
+				Path: prof.StorageTestPath,
+				Type: new(corev1.HostPathDirectory),
+			},
+		})
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{
+			Name:      "storage-test",
+			MountPath: prof.StorageTestPath,
+		})
+	}
+	return volumes, volumeMounts
+}
+
+func buildDiagnosticEnv(prof DiagnosticProfileConfig) []corev1.EnvVar {
+	var envVars []corev1.EnvVar
+	hasDiagStoragePathEnv := false
+	if len(prof.Env) > 0 {
+		keys := make([]string, 0, len(prof.Env))
+		for k := range prof.Env {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		envVars = make([]corev1.EnvVar, 0, len(keys)+1)
+		for _, k := range keys {
+			if k == diagStoragePathEnvVar {
+				hasDiagStoragePathEnv = true
+			}
+			envVars = append(envVars, corev1.EnvVar{Name: k, Value: prof.Env[k]})
+		}
+	}
+	if prof.StorageTestPath != "" && !hasDiagStoragePathEnv {
+		envVars = append(envVars, corev1.EnvVar{
+			Name:  diagStoragePathEnvVar,
+			Value: prof.StorageTestPath,
+		})
+	}
+	return envVars
+}
+
 // buildDiagnosticJob renders a Job pinned to the target Node via required
 // NodeAffinity (rather than PodSpec.NodeName) so kube-scheduler queues the Pod
 // cleanly until existing workloads finish releasing GPUs.
@@ -119,54 +199,8 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 	}
 	applyDiagnosticResourceLimits(&resources, prof)
 
-	var volumes []corev1.Volume
-	var volumeMounts []corev1.VolumeMount
-	tmpSize := strings.TrimSpace(prof.TmpSizeLimit)
-	if tmpSize == "" {
-		tmpSize = DefaultTmpSizeLimit
-	}
-	if tmpSize != "0" {
-		if tmpQty, err := resource.ParseQuantity(tmpSize); err == nil && tmpQty.Sign() > 0 {
-			volumes = append(volumes, corev1.Volume{
-				Name: "tmp",
-				EmptyDir: &corev1.EmptyDirVolumeSource{
-					SizeLimit: &tmpQty,
-				},
-			})
-			volumeMounts = append(volumeMounts, corev1.VolumeMount{
-				Name:      "tmp",
-				MountPath: "/tmp",
-			})
-		}
-	}
-	if prof.ShmSize != "" {
-		if shmQty, err := resource.ParseQuantity(prof.ShmSize); err == nil && shmQty.Sign() > 0 {
-			volumes = append(volumes, corev1.Volume{
-				Name: "dshm",
-				EmptyDir: &corev1.EmptyDirVolumeSource{
-					Medium:    corev1.StorageMediumMemory,
-					SizeLimit: &shmQty,
-				},
-			})
-			volumeMounts = append(volumeMounts, corev1.VolumeMount{
-				Name:      "dshm",
-				MountPath: "/dev/shm",
-			})
-		}
-	}
-
-	var envVars []corev1.EnvVar
-	if len(prof.Env) > 0 {
-		keys := make([]string, 0, len(prof.Env))
-		for k := range prof.Env {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		envVars = make([]corev1.EnvVar, 0, len(keys))
-		for _, k := range keys {
-			envVars = append(envVars, corev1.EnvVar{Name: k, Value: prof.Env[k]})
-		}
-	}
+	volumes, volumeMounts := buildDiagnosticVolumes(prof)
+	envVars := buildDiagnosticEnv(prof)
 
 	capabilities := &corev1.Capabilities{
 		Drop: []corev1.Capability{"ALL"},

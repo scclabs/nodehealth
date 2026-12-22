@@ -243,6 +243,29 @@ func TestSuspectedBudgetFlagValidation(t *testing.T) {
 	}
 }
 
+func TestAllowedDiagnosticHostPathPrefixValidation(t *testing.T) {
+	fs := flag.NewFlagSet("nodehealth", flag.ContinueOnError)
+	var cfg managerConfig
+	registerFlags(fs, &cfg)
+
+	for _, invalidHP := range []string{"/", "mnt/diag", "/mnt/../etc", "/mnt//diag"} {
+		badHP := cfg
+		badHP.allowedDiagnosticHostPathPrefixes = invalidHP
+		if _, err := validateAndParseConfig(badHP); err == nil {
+			t.Fatalf("expected validateAndParseConfig to reject allowed-diagnostic-hostpath-prefixes=%q", invalidHP)
+		}
+	}
+	goodHP := cfg
+	goodHP.allowedDiagnosticHostPathPrefixes = "/mnt/diag,/var/lib/bench/"
+	parsedHP, err := validateAndParseConfig(goodHP)
+	if err != nil {
+		t.Fatalf("expected validateAndParseConfig to accept valid hostPath prefixes, got: %v", err)
+	}
+	if len(parsedHP.allowedHostPathPrefixes) != 2 {
+		t.Fatalf("expected 2 allowed hostPath prefixes, got %d", len(parsedHP.allowedHostPathPrefixes))
+	}
+}
+
 func TestEventBridgeFlagValidation(t *testing.T) {
 	fs := flag.NewFlagSet("nodehealth", flag.ContinueOnError)
 	var cfg managerConfig

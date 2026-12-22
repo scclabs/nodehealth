@@ -211,6 +211,14 @@ type DiagnosticProfile struct {
 	// +optional
 	ShmSize string `json:"shmSize,omitempty"`
 
+	// StorageTestPath optionally specifies a clean absolute host directory mounted
+	// into the diagnostic container (HostPathDirectory) for storage I/O benchmarks
+	// such as fio. Requires matching the controller's
+	// --allowed-diagnostic-hostpath-prefixes allowlist (disabled by default).
+	// +kubebuilder:validation:MaxLength=256
+	// +optional
+	StorageTestPath string `json:"storageTestPath,omitempty"`
+
 	// Env specifies literal key-value environment variables injected into the
 	// diagnostic container (e.g. NCCL_IB_HCA, NCCL_DEBUG, UCX_NET_DEVICES).
 	// +kubebuilder:validation:MaxProperties=32

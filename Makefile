@@ -62,6 +62,7 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 		--set controller.eventBridge.allowedNamespaces="ml" \
 		--set controller.eventBridge.maxAge="15m" \
 		--set controller.diagnosticRuntimeClassName=nvidia \
+		--set controller.allowedDiagnosticHostPathPrefixes="/mnt/diag-storage" \
 		--set controller.diagnosticRunAsNonRoot=true \
 		--set controller.diagnosticRunAsUser=1000 \
 		--set controller.enableAutoVerify=true \

@@ -35,96 +35,98 @@ import (
 )
 
 type managerConfig struct {
-	showVersion                     bool
-	metricsAddr                     string
-	secureMetrics                   bool
-	metricsCertDir                  string
-	metricsCertName                 string
-	metricsCertKey                  string
-	enableHTTP2                     bool
-	probeAddr                       string
-	enableLeaderElection            bool
-	leaderElectionID                string
-	shardSelectorStr                string
-	shardID                         int
-	shardCount                      int
-	unhealthyConditions             string
-	unhealthyTaintKey               string
-	suspectedTaintKey               string
-	poolSelectorStr                 string
-	maxUnhealthyPercent             int
-	maxUnhealthyMin                 int
-	maxSuspectedPercent             int
-	maxSuspectedMin                 int
-	autoClearHealthy                bool
-	enableAutoVerify                bool
-	allowControlPlane               bool
-	dryRun                          bool
-	reportTTL                       time.Duration
-	conditionHoldDuration           time.Duration
-	diagnosticCooldown              time.Duration
-	flappingWindow                  time.Duration
-	maxDiagnosticsPerWindow         int
-	minDistinctTasks                int
-	aggregationWindow               time.Duration
-	requireDistinctNamespaces       bool
-	diagnosticNamespace             string
-	diagnosticImage                 string
-	diagnosticCommand               string
-	diagnosticGPUCount              int
-	diagnosticAcceleratorResource   string
-	diagnosticRuntimeClassName      string
-	allowedDiagnosticImagePrefixes  string
-	diagnosticStartTimeoutSeconds   int64
-	diagnosticImagePullGraceSeconds int64
-	diagnosticTimeoutSeconds        int64
-	diagnosticCPULimit              string
-	diagnosticMemoryLimit           string
-	diagnosticMaxCPULimit           string
-	diagnosticMaxMemoryLimit        string
-	diagnosticMaxTmpSizeLimit       string
-	diagnosticMaxShmSize            string
-	diagnosticShmSize               string
-	diagnosticExtraResources        string
-	diagnosticAllowIPCLock          bool
-	diagnosticHostNetwork           bool
-	diagnosticRunAsNonRoot          bool
-	diagnosticRunAsUser             int64
-	diagnosticImagePullSecrets      string
-	diagnosticMetricOperator        string
-	extraTolerationKeys             string
-	minMetricValue                  float64
-	clusterName                     string
-	enableDrain                     bool
-	maxConcurrentDrains             int
-	drainTimeout                    time.Duration
-	drainSkipNamespaces             string
-	enableEventBridge               bool
-	eventBridgeAllowedControllers   string
-	eventBridgeAllowedKinds         string
-	eventBridgeAllowedNamespaces    string
-	eventBridgeMaxAge               time.Duration
-	webhookURL                      string
-	webhookAllowHTTP                bool
-	webhookAllowPrivateIPs          bool
-	webhookAllowProxy               bool
-	webhookSecretFile               string
-	webhookAuthHeaderFile           string
-	webhookEvents                   string
-	webhookTimeout                  time.Duration
-	maxConcurrentReconciles         int
-	kubeAPIQPS                      float64
-	kubeAPIBurst                    int
+	showVersion                       bool
+	metricsAddr                       string
+	secureMetrics                     bool
+	metricsCertDir                    string
+	metricsCertName                   string
+	metricsCertKey                    string
+	enableHTTP2                       bool
+	probeAddr                         string
+	enableLeaderElection              bool
+	leaderElectionID                  string
+	shardSelectorStr                  string
+	shardID                           int
+	shardCount                        int
+	unhealthyConditions               string
+	unhealthyTaintKey                 string
+	suspectedTaintKey                 string
+	poolSelectorStr                   string
+	maxUnhealthyPercent               int
+	maxUnhealthyMin                   int
+	maxSuspectedPercent               int
+	maxSuspectedMin                   int
+	autoClearHealthy                  bool
+	enableAutoVerify                  bool
+	allowControlPlane                 bool
+	dryRun                            bool
+	reportTTL                         time.Duration
+	conditionHoldDuration             time.Duration
+	diagnosticCooldown                time.Duration
+	flappingWindow                    time.Duration
+	maxDiagnosticsPerWindow           int
+	minDistinctTasks                  int
+	aggregationWindow                 time.Duration
+	requireDistinctNamespaces         bool
+	diagnosticNamespace               string
+	diagnosticImage                   string
+	diagnosticCommand                 string
+	diagnosticGPUCount                int
+	diagnosticAcceleratorResource     string
+	diagnosticRuntimeClassName        string
+	allowedDiagnosticImagePrefixes    string
+	allowedDiagnosticHostPathPrefixes string
+	diagnosticStartTimeoutSeconds     int64
+	diagnosticImagePullGraceSeconds   int64
+	diagnosticTimeoutSeconds          int64
+	diagnosticCPULimit                string
+	diagnosticMemoryLimit             string
+	diagnosticMaxCPULimit             string
+	diagnosticMaxMemoryLimit          string
+	diagnosticMaxTmpSizeLimit         string
+	diagnosticMaxShmSize              string
+	diagnosticShmSize                 string
+	diagnosticExtraResources          string
+	diagnosticAllowIPCLock            bool
+	diagnosticHostNetwork             bool
+	diagnosticRunAsNonRoot            bool
+	diagnosticRunAsUser               int64
+	diagnosticImagePullSecrets        string
+	diagnosticMetricOperator          string
+	extraTolerationKeys               string
+	minMetricValue                    float64
+	clusterName                       string
+	enableDrain                       bool
+	maxConcurrentDrains               int
+	drainTimeout                      time.Duration
+	drainSkipNamespaces               string
+	enableEventBridge                 bool
+	eventBridgeAllowedControllers     string
+	eventBridgeAllowedKinds           string
+	eventBridgeAllowedNamespaces      string
+	eventBridgeMaxAge                 time.Duration
+	webhookURL                        string
+	webhookAllowHTTP                  bool
+	webhookAllowPrivateIPs            bool
+	webhookAllowProxy                 bool
+	webhookSecretFile                 string
+	webhookAuthHeaderFile             string
+	webhookEvents                     string
+	webhookTimeout                    time.Duration
+	maxConcurrentReconciles           int
+	kubeAPIQPS                        float64
+	kubeAPIBurst                      int
 }
 
 type parsedConfig struct {
-	condRules            []nodehealth.ConditionRule
-	poolSel              labels.Selector
-	shardSel             labels.Selector
-	shard                nodehealth.ShardConfig
-	extraRes             corev1.ResourceList
-	diagCmd              []string
-	allowedImagePrefixes []string
+	condRules               []nodehealth.ConditionRule
+	poolSel                 labels.Selector
+	shardSel                labels.Selector
+	shard                   nodehealth.ShardConfig
+	extraRes                corev1.ResourceList
+	diagCmd                 []string
+	allowedImagePrefixes    []string
+	allowedHostPathPrefixes []string
 }
 
 func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
@@ -209,6 +211,9 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"Optional Kubernetes RuntimeClass name for diagnostic Jobs (e.g. 'nvidia').")
 	fs.StringVar(&cfg.allowedDiagnosticImagePrefixes, "allowed-diagnostic-image-prefixes", "",
 		"Optional comma-separated allowed container image prefixes for diagnostic Jobs.")
+	fs.StringVar(&cfg.allowedDiagnosticHostPathPrefixes, "allowed-diagnostic-hostpath-prefixes", "",
+		"Optional comma-separated allowed absolute hostPath prefixes for diagnostic storageTestPath mounts "+
+			"(empty disables).")
 	fs.Int64Var(&cfg.diagnosticStartTimeoutSeconds, "diagnostic-start-timeout-seconds", 1800,
 		"Maximum seconds a diagnostic Job may wait to start running before ending Inconclusive (0 disables).")
 	fs.Int64Var(&cfg.diagnosticImagePullGraceSeconds, "diagnostic-image-pull-grace-seconds", 60,
@@ -345,6 +350,12 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 	}
 
 	allowedPrefixes := splitList(cfg.allowedDiagnosticImagePrefixes)
+	allowedHostPathPrefixes := splitList(cfg.allowedDiagnosticHostPathPrefixes)
+	for _, p := range allowedHostPathPrefixes {
+		if err := nodehealth.ValidateAllowedHostPathPrefix(p); err != nil {
+			return parsedConfig{}, fmt.Errorf("invalid flag allowed-diagnostic-hostpath-prefixes entry %q: %w", p, err)
+		}
+	}
 	diagImage := strings.TrimSpace(cfg.diagnosticImage)
 	if diagImage != "" {
 		if err := nodehealth.ValidateDiagnosticImage(cfg.diagnosticImage); err != nil {
@@ -362,13 +373,14 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 	}
 
 	return parsedConfig{
-		condRules:            condRules,
-		poolSel:              poolSel,
-		shardSel:             shardSel,
-		shard:                shardCfg,
-		extraRes:             extraRes,
-		diagCmd:              diagCmd,
-		allowedImagePrefixes: allowedPrefixes,
+		condRules:               condRules,
+		poolSel:                 poolSel,
+		shardSel:                shardSel,
+		shard:                   shardCfg,
+		extraRes:                extraRes,
+		diagCmd:                 diagCmd,
+		allowedImagePrefixes:    allowedPrefixes,
+		allowedHostPathPrefixes: allowedHostPathPrefixes,
 	}, nil
 }
 

@@ -38,15 +38,16 @@ const (
 // PolicySecurityConfig enforces global security ceilings that NodeHealthPolicy
 // CRs may not exceed.
 type PolicySecurityConfig struct {
-	AllowHostNetwork     bool
-	AllowIPCLock         bool
-	EnableDrain          bool
-	RequireRunAsNonRoot  bool
-	MaxCPULimit          string
-	MaxMemoryLimit       string
-	MaxTmpSizeLimit      string
-	MaxShmSize           string
-	AllowedImagePrefixes []string
+	AllowHostNetwork        bool
+	AllowIPCLock            bool
+	EnableDrain             bool
+	RequireRunAsNonRoot     bool
+	MaxCPULimit             string
+	MaxMemoryLimit          string
+	MaxTmpSizeLimit         string
+	MaxShmSize              string
+	AllowedImagePrefixes    []string
+	AllowedHostPathPrefixes []string
 }
 
 // SecurityPolicyError indicates that a NodeHealthPolicy violated the global
@@ -83,6 +84,7 @@ type DiagnosticProfileConfig struct {
 	MemoryLimit           string
 	TmpSizeLimit          string
 	ShmSize               string
+	StorageTestPath       string
 	Env                   map[string]string
 	ExtraResources        corev1.ResourceList
 	AllowIPCLock          bool

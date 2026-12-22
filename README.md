@@ -33,6 +33,7 @@ helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
 | [周期复检 CronJob 示例](docs/integrations/scheduled-verify-cronjob-example.yaml) | 通过标准 Kubernetes `CronJob` 定期触发节点复检压测的解耦集成示例 |
 | [空闲节点巡检 CronJob 示例](docs/integrations/idle-patrol-cronjob-example.yaml) | 通过标准 Kubernetes `CronJob` 定期对健康空闲 GPU 节点发起 `action: Patrol` 体检的解耦集成示例 |
 | [GPU/RDMA 多 Profile 策略示例](docs/integrations/policy-gpu-rdma-example.yaml) | 面向大规模 GPU/RDMA 集群的生产 `NodeHealthPolicy`（覆盖空闲巡检、硬件/RDMA 专项压测与跨命名空间防刷） |
+| [多维基准诊断落地执行方案](docs/diagnostic-benchmark-plan.md) | 超越 `nccl-tests` 的多维基准（DCGM / `nvbandwidth` / GEMM+SDC / `perftest` / `STREAM` / `fio`）镜像工程与灰度标定方案 |
 
 ## 许可
 
