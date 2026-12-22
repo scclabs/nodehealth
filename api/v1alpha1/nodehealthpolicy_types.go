@@ -48,6 +48,12 @@ type AggregationSpec struct {
 	// Window is the rolling aggregation time window for Suspected reports.
 	// +optional
 	Window *metav1.Duration `json:"window,omitempty"`
+
+	// RequireDistinctNamespaces requires tenant-pod and event-bridged Suspected
+	// reports to originate from distinct TaskRef namespaces before reaching
+	// MinDistinctTasks (defaults to false).
+	// +optional
+	RequireDistinctNamespaces *bool `json:"requireDistinctNamespaces,omitempty"`
 }
 
 // CooldownSpec configures diagnostic cooldown and flapping protection for a pool.
@@ -218,6 +224,20 @@ type DiagnosticProfile struct {
 	// +kubebuilder:validation:items:MaxLength=253
 	// +optional
 	ImagePullSecrets []string `json:"imagePullSecrets,omitempty"`
+
+	// PriorityClassName specifies an optional Kubernetes PriorityClass for the
+	// diagnostic Pod (e.g. a low-priority class for idle-node Patrol jobs).
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	PriorityClassName string `json:"priorityClassName,omitempty"`
+
+	// PendingTimeoutSeconds optionally bounds how long a Patrol diagnostic Job
+	// may remain Pending before yielding cleanly as Cleared(NodeBusy) and
+	// deleting the Job (0 disables).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=3600
+	// +optional
+	PendingTimeoutSeconds int64 `json:"pendingTimeoutSeconds,omitempty"`
 
 	// TimeoutSeconds is the activeDeadlineSeconds for the diagnostic Job.
 	// +kubebuilder:validation:Minimum=0

@@ -28,7 +28,9 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 | `nodehealth.scclabs.dev/quarantine-source` | Node | 隔离时自动写入的触发层级或来源报告，解封时自动清理 |
 | `nodehealth.scclabs.dev/quarantined-at` | Node | 隔离生效的 RFC3339 时间戳，解封时自动清理 |
 | `nodehealth.scclabs.dev/last-cleared-at` | Node | 最近一次诊断通过（`Cleared`）的 RFC3339 时间戳（用于冷却期判定） |
+| `nodehealth.scclabs.dev/last-patrolled-at` | Node | 最近一次空闲巡检（`action: Patrol`）通过的 RFC3339 时间戳（不写入 `diag-history`，避免触发震荡保护） |
 | `nodehealth.scclabs.dev/diag-history` | Node | 震荡时间窗内近期诊断通过时间戳列表（逗号分隔） |
+| `nodehealth.scclabs.dev/evidence-source` | NodeReport | 事件桥接器从上游 Event 透传的证据来源标识（如 `tenant-pod`），供审计与多租户跨命名空间聚合策略使用 |
 | `nodehealth.scclabs.dev/drain-state` | Node | 安全驱逐状态：`Draining` / `Drained` / `Timeout`（移除永久污点后自动清理） |
 | `nodehealth.scclabs.dev/drain-started-at` | Node | 安全驱逐开始的 RFC3339 时间戳 |
 | `nodehealth.scclabs.dev/no-drain: "true"` | Pod | 安全驱逐时跳过该 Pod |
@@ -54,7 +56,7 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 - **多厂商加速器与运行时适配**：通过 `--diagnostic-accelerator-resource`（`controller.diagnosticAcceleratorResource`，默认 `nvidia.com/gpu`）指定设备插件资源名（例如 `amd.com/gpu`），配合 `--diagnostic-gpu-count`（`controller.diagnosticGPUCount`）声明申请数量；若 GPU 容器运行时非节点默认运行时，可通过 `--diagnostic-runtime-class-name`（`controller.diagnosticRuntimeClassName`，如 `nvidia`）或 `DiagnosticProfile.runtimeClassName` 指定 `RuntimeClass`。
 - **默认 `/tmp` 可写卷、资源限额与硬天花板**：在保持 `readOnlyRootFilesystem: true`、`enableServiceLinks: false`、`shareProcessNamespace: false` 的前提下，诊断容器默认挂载有界 `/tmp` `EmptyDir`（`256Mi`，可在 `DiagnosticProfile.tmpSizeLimit` 覆盖或设 `"0"` 关闭），避免 `dcgmi` / CUDA JIT / OpenMPI 等工具因只读根文件系统崩溃；通过 `--diagnostic-cpu-limit`（默认 `"2"`）与 `--diagnostic-memory-limit`（默认 `"2Gi"`）设置默认限额，并通过 `--diagnostic-max-cpu-limit` / `--diagnostic-max-memory-limit` / `--diagnostic-max-tmp-size-limit` / `--diagnostic-max-shm-size` 与 `--diagnostic-run-as-non-root` 约束策略上限。
 - **环境变量与多指标规则**：可在 `NodeHealthPolicy` 的 `DiagnosticProfile.env` 中声明纯字面量环境变量（如 `NCCL_IB_HCA`、`NCCL_DEBUG`、`UCX_NET_DEVICES`），并通过 `metricRules` 定义多指标联合校验（支持 `gte`、`lte`、`eq` 及 `required` 约束）。
-- **超时护栏**：通过 `--diagnostic-timeout-seconds`（`controller.diagnosticTimeoutSeconds`，默认 `300`）或 `DiagnosticProfile.timeoutSeconds` 配置 `activeDeadlineSeconds`，上限受 CRD 校验限制为 `86400` 秒。
+- **超时护栏与低优先级巡检让出**：通过 `--diagnostic-timeout-seconds`（`controller.diagnosticTimeoutSeconds`，默认 `300`）或 `DiagnosticProfile.timeoutSeconds` 配置 `activeDeadlineSeconds`，上限受 CRD 校验限制为 `86400` 秒；针对 `action: Patrol` 巡检套件，可配置 `priorityClassName`（低优先级无抢占）与 `pendingTimeoutSeconds`（`0`–`3600` 秒），节点被正式训练占用时自动删除 `Job` 并收口为 `Cleared(NodeBusy)`。
 - **多卡 NCCL 与 RDMA 增强**：按需开启 `/dev/shm` 内存盘（`diagnosticShmSize`）、RDMA 扩展资源（`diagnosticExtraResources`，逗号分隔 `k=v`）、`IPC_LOCK` 能力（`diagnosticAllowIPCLock`）、`hostNetwork`（`diagnosticHostNetwork`）与私有镜像拉取凭据（`diagnosticImagePullSecrets`）。
 - **无 Shell 直连执行**：在 `NodeHealthPolicy` 的 `DiagnosticProfile.args` 中直接声明参数列表（或提供多元素 `command`），控制器将直接执行命令而不包裹 `/bin/sh -c`，消除 Shell 注入面。
 
@@ -109,9 +111,10 @@ NodeHealth 与 `node-problem-detector`（NPD）、DCGM、训练/推理工作负�
 - **L1 内核事件（NPD / DCGM）**：独立部署官方 NPD Chart，并参考 [docs/integrations/npd-rules-example.yaml](integrations/npd-rules-example.yaml) 加载 GPU Xid / RDMA 断链等内核日志监控规则；任意可写入标准 `NodeCondition` 的检测器只需将条件名与状态写入 `--unhealthy-conditions`（或 `NodeHealthPolicy.spec.unhealthyConditions`）即可接入 L1 快路。
 - **L2 疑似故障事件桥接（`SuspectedNodeFault`）**：默认开启（`--enable-event-bridge=true` / `controller.eventBridge.enabled=true`），使用服务端 `FieldSelector`（`reason=SuspectedNodeFault`）仅监听匹配的 `events.k8s.io/v1` Warning Event，自动将其归一化翻译为 `severity: Suspected`、`action: Report` 的 `NodeReport` 进入 L2 交叉聚合与 L3 压测闭环：
   - **节点识别**：优先读取 `related`（`kind: Node`），其次兼容直接挂载在节点上的 `regarding`（`kind: Node`，此时不提取 `taskRef` 防止绕过 `minDistinctTasks`）。
-  - **字段提取**：`taskRef` 自动取 `regarding.namespace/regarding.name`，`source` 取 `reportingController`；若 `note` 采用 `node=<n> source=<s> reason=<r> ...: <detail>` 结构化前缀（如 `scclabs/training`），自动提取 `reason=<r>` 作为 `NodeReport.spec.reason`（便于配合 `DiagnosticProfile.matchReasons` 路由压测），否则回退为 `SuspectedNodeFault`。
+  - **字段提取与证据溯源**：`taskRef` 自动取 `regarding.namespace/regarding.name`，`source` 取 `reportingController`；若 Event 携带 `training.scclabs.dev/evidence-source`（或通用 `evidence-source`）注解，自动透传至 `NodeReport` 的 `nodehealth.scclabs.dev/evidence-source` 注解；若 `note` 采用 `node=<n> source=<s> reason=<r> ...: <detail>` 结构化前缀（如 `scclabs/training`），自动提取 `reason=<r>` 作为 `NodeReport.spec.reason`（便于配合 `DiagnosticProfile.matchReasons` 路由压测），否则回退为 `SuspectedNodeFault`。
+  - **多租户防刷与跨命名空间聚合**：通过 `--require-distinct-namespaces`（Helm：`controller.requireDistinctNamespaces`）或在 `NodeHealthPolicy.spec.aggregation.requireDistinctNamespaces: true` 开启跨命名空间去重计数；启用后，携带 `evidence-source=tenant-pod` 或由事件桥接生成的 `Suspected` 报告按 `taskRef` 命名空间前缀去重，防止单一租户在同一命名空间内批量提交失败任务触发 L2 临时隔离。
   - **去重与防护**：按 Event UID 生成确定性报告名并在同节点同 `taskRef` 存在活跃报告时自动去重；跳过不存在、控制面、豁免、池外及已确诊不健康节点；支持 `--event-bridge-allowed-controllers`、`--event-bridge-allowed-kinds`、`--event-bridge-allowed-namespaces` 白名单与 `--event-bridge-max-age`（默认 `30m`）过滤。
-- **周期复检 CronJob**：如需定期复检已隔离节点或采样压测，参考 [docs/integrations/scheduled-verify-cronjob-example.yaml](integrations/scheduled-verify-cronjob-example.yaml) 使用独立 `CronJob` 提交 `NodeReport`。
+- **周期复检、空闲巡检与多 Profile 样板**：参考 [docs/integrations/scheduled-verify-cronjob-example.yaml](integrations/scheduled-verify-cronjob-example.yaml) 定期复检已隔离节点、参考 [docs/integrations/idle-patrol-cronjob-example.yaml](integrations/idle-patrol-cronjob-example.yaml) 对健康空闲 GPU 池周期执行 `action: Patrol` 体检，以及参考 [docs/integrations/policy-gpu-rdma-example.yaml](integrations/policy-gpu-rdma-example.yaml) 配置多 Profile 生产策略。
 
 ---
 
@@ -123,6 +126,7 @@ NodeHealth 与 `node-problem-detector`（NPD）、DCGM、训练/推理工作负�
 kubectl nodehealth status
 kubectl nodehealth status -l node-role.kubernetes.io/gpu=true -o json
 kubectl nodehealth verify gpu-node-01 --watch
+kubectl nodehealth patrol gpu-node-02 --reason IdlePatrol --watch
 kubectl nodehealth exempt gpu-node-01
 kubectl nodehealth report gpu-node-01 --reason NCCLTimeout --task-ref ml/job-a
 ```

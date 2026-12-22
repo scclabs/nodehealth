@@ -184,21 +184,62 @@ func TestNodeReportActionValidationAndImmutability(t *testing.T) {
 		t.Fatalf("spec.action defaulted to %q, want Report", gotDefault.Spec.Action)
 	}
 
-	// Explicit action: Report and action: Verify are accepted.
+	// Explicit action: Report, action: Verify, and action: Patrol are accepted.
 	for _, tc := range []struct {
 		name   string
 		action string
+		reason string
 	}{
-		{"action-explicit-report", string(nhv1alpha1.ActionReport)},
-		{"action-explicit-verify", string(nhv1alpha1.ActionVerify)},
+		{"action-explicit-report", string(nhv1alpha1.ActionReport), reasonPostRepairVerify},
+		{"action-explicit-verify", string(nhv1alpha1.ActionVerify), reasonPostRepairVerify},
+		{"action-explicit-patrol", string(nhv1alpha1.ActionPatrol), "IdlePatrol"},
 	} {
 		u := makeUnstructured(kindNodeReport, tc.name, map[string]any{
 			fieldNodeName: nodeGN10,
-			fieldReason:   reasonPostRepairVerify,
+			fieldReason:   tc.reason,
 			fieldAction:   tc.action,
 		})
 		if err := k8sClient.Create(ctx(t), u); err != nil {
 			t.Fatalf("create NodeReport with action=%s: %v", tc.action, err)
+		}
+	}
+
+	// action: Patrol with skipDiagnostic, taskRef, or severity=Confirmed is rejected by CEL.
+	for _, tc := range []struct {
+		name string
+		spec map[string]any
+	}{
+		{
+			name: "action-patrol-skip",
+			spec: map[string]any{
+				fieldNodeName:    nodeGN10,
+				fieldReason:      "IdlePatrol",
+				fieldAction:      string(nhv1alpha1.ActionPatrol),
+				"skipDiagnostic": true,
+			},
+		},
+		{
+			name: "action-patrol-taskref",
+			spec: map[string]any{
+				fieldNodeName: nodeGN10,
+				fieldReason:   "IdlePatrol",
+				fieldAction:   string(nhv1alpha1.ActionPatrol),
+				"taskRef":     "ml/job-1",
+			},
+		},
+		{
+			name: "action-patrol-confirmed",
+			spec: map[string]any{
+				fieldNodeName: nodeGN10,
+				fieldReason:   "IdlePatrol",
+				fieldAction:   string(nhv1alpha1.ActionPatrol),
+				"severity":    string(nhv1alpha1.SeverityConfirmed),
+			},
+		},
+	} {
+		u := makeUnstructured(kindNodeReport, tc.name, tc.spec)
+		if err := k8sClient.Create(ctx(t), u); err == nil || !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error for %s, got %v", tc.name, err)
 		}
 	}
 
@@ -355,19 +396,25 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 				Timeout:        &metav1.Duration{Duration: 15 * time.Minute},
 				SkipNamespaces: []string{"kube-system"},
 			},
+			Aggregation: &nhv1alpha1.AggregationSpec{
+				MinDistinctTasks:          new(int32(2)),
+				RequireDistinctNamespaces: new(true),
+			},
 			Diagnostics: &nhv1alpha1.DiagnosticsSpec{
 				DefaultProfile: "nccl-args",
 				Profiles: []nhv1alpha1.DiagnosticProfile{
 					{
-						Name:                "nccl-args",
-						Image:               "nccl-bench:v1",
-						Command:             []string{"/usr/local/bin/all_reduce_perf"},
-						Args:                []string{"-b", "8M"},
-						AcceleratorResource: "amd.com/gpu",
-						RuntimeClassName:    "nvidia",
-						CPULimit:            "4",
-						MemoryLimit:         "8Gi",
-						TmpSizeLimit:        "256Mi",
+						Name:                  "nccl-args",
+						Image:                 "nccl-bench:v1",
+						Command:               []string{"/usr/local/bin/all_reduce_perf"},
+						Args:                  []string{"-b", "8M"},
+						AcceleratorResource:   "amd.com/gpu",
+						RuntimeClassName:      "nvidia",
+						PriorityClassName:     "nodehealth-patrol-low",
+						PendingTimeoutSeconds: 90,
+						CPULimit:              "4",
+						MemoryLimit:           "8Gi",
+						TmpSizeLimit:          "256Mi",
 						Env:                 map[string]string{"NCCL_DEBUG": "INFO"},
 						MetricRules: []nhv1alpha1.MetricRule{
 							{Name: "avg-bus-bandwidth", Operator: "gte", Threshold: "300"},
@@ -423,6 +470,34 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 							fieldName:        "bad-timeout",
 							"image":          "bench:v1",
 							"timeoutSeconds": int64(100000),
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "diagnostic pendingTimeoutSeconds over 3600",
+			spec: map[string]any{
+				"diagnostics": map[string]any{
+					"profiles": []any{
+						map[string]any{
+							fieldName:               "bad-pending-timeout",
+							"image":                 "bench:v1",
+							"pendingTimeoutSeconds": int64(3601),
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "diagnostic pendingTimeoutSeconds negative",
+			spec: map[string]any{
+				"diagnostics": map[string]any{
+					"profiles": []any{
+						map[string]any{
+							fieldName:               "neg-pending-timeout",
+							"image":                 "bench:v1",
+							"pendingTimeoutSeconds": int64(-1),
 						},
 					},
 				},

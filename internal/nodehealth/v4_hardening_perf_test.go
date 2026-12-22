@@ -504,7 +504,7 @@ func TestB29PodCacheLagFallbackAndVerifyExclusionAndLayerL2(t *testing.T) {
 		if err := c.Delete(context.Background(), confRep); err != nil {
 			t.Fatal(err)
 		}
-		cnt, err := r.countDistinctTasks(context.Background(), testNode1, 30*time.Minute, now)
+		cnt, err := r.countDistinctTasks(context.Background(), testNode1, 30*time.Minute, now, false)
 		if err != nil {
 			t.Fatal(err)
 		}

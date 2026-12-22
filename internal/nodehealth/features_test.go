@@ -985,7 +985,7 @@ func TestVerifyPassRecordsLastClearedAtAndArmsCooldown(t *testing.T) {
 		t.Fatalf("expected Suspected report in cooldown to settle Cleared, got %s", gotSus.Status.Phase)
 	}
 	cond := meta.FindStatusCondition(gotSus.Status.Conditions, featReadyCond)
-	if cond == nil || cond.Reason != "InCooldown" {
+	if cond == nil || cond.Reason != reasonInCooldown {
 		t.Fatalf("expected Ready condition reason InCooldown, got %+v", cond)
 	}
 }
@@ -1113,7 +1113,7 @@ func TestFeatureF5HoldDurationCooldownAndFlapping(t *testing.T) {
 			t.Fatalf("expected Suspected report in cooldown to settle Cleared, got %s", gotSus.Status.Phase)
 		}
 		cond := meta.FindStatusCondition(gotSus.Status.Conditions, featReadyCond)
-		if cond == nil || cond.Reason != "InCooldown" {
+		if cond == nil || cond.Reason != reasonInCooldown {
 			t.Fatalf("expected Ready condition reason InCooldown, got %+v", cond)
 		}
 

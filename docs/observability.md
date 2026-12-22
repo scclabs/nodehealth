@@ -38,8 +38,8 @@
 | `nodehealth_webhook_circuit_open` | Gauge | — | 外部 Webhook 熔断器当前状态（`1` 为熔断打开，`0` 为闭合或半开探测） |
 | `nodehealth_budget_blocks_total` | Counter | — | 因触达爆炸半径预算上限而被拦截的隔离尝试总数 |
 | `nodehealth_quarantine_actions_total` | Counter | `layer,action,reason,dry_run` | 按层级、动作、原因与演练标记统计的隔离动作总数 |
-| `nodehealth_diagnostics_total` | Counter | `verdict="cleared\|confirmed_unhealthy"` | 已完成的主动诊断判决总数 |
-| `nodehealth_diagnostic_duration_seconds` | Histogram | `verdict` | 主动诊断 `Job` 耗时分布（秒） |
+| `nodehealth_diagnostics_total` | Counter | `verdict="cleared\|confirmed_unhealthy\|patrol_passed\|patrol_busy"` | 已完成的主动诊断与空闲巡检判决总数 |
+| `nodehealth_diagnostic_duration_seconds` | Histogram | `verdict="cleared\|confirmed_unhealthy\|patrol_passed"` | 主动诊断与空闲巡检 `Job` 耗时分布（秒） |
 | `nodehealth_reports_gc_total` | Counter | `phase` | 被终态 TTL 自动回收删除的 `NodeReport` 总数 |
 | `nodehealth_node_flapping_total` | Counter | — | 触发节点诊断震荡熔断的总次数 |
 | `nodehealth_drains_total` | Counter | `result` | 安全驱逐执行结果计数 |

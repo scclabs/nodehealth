@@ -31,14 +31,15 @@ const (
 	SeverityConfirmed NodeReportSeverity = "Confirmed"
 )
 
-// NodeReportAction distinguishes standard fault reports from post-repair
-// verification requests.
-// +kubebuilder:validation:Enum=Report;Verify
+// NodeReportAction distinguishes standard fault reports, post-repair
+// verification requests, and proactive idle-node patrols.
+// +kubebuilder:validation:Enum=Report;Verify;Patrol
 type NodeReportAction string
 
 const (
 	ActionReport NodeReportAction = "Report"
 	ActionVerify NodeReportAction = "Verify"
+	ActionPatrol NodeReportAction = "Patrol"
 )
 
 // NodeReportPhase tracks the lifecycle of a node health report.
@@ -70,6 +71,9 @@ type DiagnosticMetric struct {
 // +kubebuilder:validation:XValidation:rule="self.action != 'Verify' || !self.skipDiagnostic",message="skipDiagnostic cannot be true when action is Verify"
 // +kubebuilder:validation:XValidation:rule="self.action != 'Verify' || (!has(self.taskRef) || size(self.taskRef) == 0)",message="taskRef cannot be set when action is Verify"
 // +kubebuilder:validation:XValidation:rule="self.action != 'Verify' || self.severity != 'Confirmed'",message="severity cannot be Confirmed when action is Verify"
+// +kubebuilder:validation:XValidation:rule="self.action != 'Patrol' || !self.skipDiagnostic",message="skipDiagnostic cannot be true when action is Patrol"
+// +kubebuilder:validation:XValidation:rule="self.action != 'Patrol' || (!has(self.taskRef) || size(self.taskRef) == 0)",message="taskRef cannot be set when action is Patrol"
+// +kubebuilder:validation:XValidation:rule="self.action != 'Patrol' || self.severity != 'Confirmed'",message="severity cannot be Confirmed when action is Patrol"
 // +kubebuilder:validation:XValidation:rule="self.severity == 'Confirmed' || !self.skipDiagnostic",message="skipDiagnostic can only be true when severity is Confirmed"
 type NodeReportSpec struct {
 	// NodeName is the Kubernetes Node being reported.
@@ -105,8 +109,9 @@ type NodeReportSpec struct {
 	// +optional
 	Evidence string `json:"evidence,omitempty"`
 
-	// Action controls whether the report files a new fault (Report) or requests
-	// post-repair diagnostic verification of an already-quarantined node (Verify).
+	// Action controls whether the report files a new fault (Report), requests
+	// post-repair diagnostic verification of an already-quarantined node (Verify),
+	// or triggers a proactive low-disruption diagnostic check on a healthy idle node (Patrol).
 	// +kubebuilder:default=Report
 	// +optional
 	Action NodeReportAction `json:"action,omitempty"`

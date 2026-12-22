@@ -65,6 +65,7 @@ type managerConfig struct {
 	maxDiagnosticsPerWindow        int
 	minDistinctTasks               int
 	aggregationWindow              time.Duration
+	requireDistinctNamespaces      bool
 	diagnosticNamespace            string
 	diagnosticImage                string
 	diagnosticCommand              string
@@ -181,6 +182,8 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"Distinct task reports required within aggregation-window before quarantining a suspected node.")
 	fs.DurationVar(&cfg.aggregationWindow, "aggregation-window", 30*time.Minute,
 		"Time window for aggregating suspected NodeReports.")
+	fs.BoolVar(&cfg.requireDistinctNamespaces, "require-distinct-namespaces", false,
+		"Require distinct TaskRef namespaces for tenant-pod and event-bridged Suspected NodeReports during L2 aggregation.")
 	fs.StringVar(&cfg.diagnosticNamespace, "diagnostic-namespace", "nodehealth-system",
 		"Namespace where diagnostic benchmark Jobs run.")
 	fs.StringVar(&cfg.diagnosticImage, "diagnostic-image", "",

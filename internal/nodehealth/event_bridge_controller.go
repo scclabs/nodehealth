@@ -66,12 +66,16 @@ const (
 	defaultEventBridgeSource            = "k8s-event"
 	kindNode                            = "Node"
 
-	maxNodeNameLen      = 253
-	maxReportSourceLen  = 128
-	maxReportTaskRefLen = 253
-	maxReportReasonLen  = 128
-	maxReportEvidLen    = 2048
-	maxEventNodePrefix  = 36
+	trainingEvidenceSourceAnnotation = "training.scclabs.dev/evidence-source"
+	genericEvidenceSourceAnnotation  = "evidence-source"
+
+	maxNodeNameLen       = 253
+	maxReportSourceLen   = 128
+	maxReportTaskRefLen  = 253
+	maxReportReasonLen   = 128
+	maxReportEvidLen     = 2048
+	maxEvidenceSourceLen = 128
+	maxEventNodePrefix   = 36
 
 	bridgeResultCreated      = "created"
 	bridgeResultDeduplicated = "deduplicated"
@@ -182,7 +186,7 @@ func (r *EventBridgeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			recordBridgeMetric(bridgeResultDeduplicated, "already_exists")
 			return ctrl.Result{}, nil
 		}
-		if item.Spec.Action == nhv1alpha1.ActionVerify ||
+		if isNonFaultAction(item.Spec.Action) ||
 			item.Status.Phase.IsTerminal() ||
 			!item.DeletionTimestamp.IsZero() {
 			continue
@@ -415,6 +419,9 @@ func buildNodeReportFromEvent(ev *eventsv1.Event, nodeName string) *nhv1alpha1.N
 	if ev.UID != "" {
 		annotations[SourceEventUIDAnnotation] = string(ev.UID)
 	}
+	if evSrc := extractEventEvidenceSource(ev); evSrc != "" {
+		annotations[EvidenceSourceAnnotation] = evSrc
+	}
 
 	return &nhv1alpha1.NodeReport{
 		Name:        EventBridgeReportName(nodeName, eventDedupKey(ev)),
@@ -454,6 +461,17 @@ func extractEventTargetNode(ev *eventsv1.Event) (string, bool) {
 		return "", false
 	}
 	return candidate, true
+}
+
+func extractEventEvidenceSource(ev *eventsv1.Event) string {
+	if ev == nil || len(ev.Annotations) == 0 {
+		return ""
+	}
+	raw := ev.Annotations[trainingEvidenceSourceAnnotation]
+	if strings.TrimSpace(raw) == "" {
+		raw = ev.Annotations[genericEvidenceSourceAnnotation]
+	}
+	return sanitizeSingleLine(raw, maxEvidenceSourceLen)
 }
 
 func extractEventTaskRef(ev *eventsv1.Event) string {

@@ -1,6 +1,12 @@
-# Example node-problem-detector (NPD) kernel monitor rules for NodeHealth L1
-# deterministic quarantine (default --unhealthy-conditions:
-#   GPUXidError=True,RDMALinkDown=True,GPUHealthy=False).
+# Example node-problem-detector (NPD) & DCGM health monitor rules for NodeHealth
+# L1 deterministic quarantine.
+#
+# Recommended NodeConditions and hold durations for large GPU/RDMA clusters:
+#   - GPUXidError=True           (NPD kmsg, hold 0s)   : fatal Xid / GPU fell off bus
+#   - RDMALinkDown=True          (NPD kmsg, hold 30s)  : mlx5_core / IB port link down
+#   - GPUHealthy=False           (DCGM Watch, hold 30s): NVLink down, ECC row remap failed, PCIe degradation, sustained throttling
+#   - RDMADegraded=True          (NPD custom, hold 2m) : IB/RoCE negotiated rate below spec or surging symbol/rcv errors
+#   - StorageMountUnhealthy=True (NPD custom, hold 2m) : shared training filesystem mount hung / stale handle
 #
 # Note: NodeHealth is fully decoupled from NPD rule names. If your existing
 # cluster NPD uses custom condition types (for example GPUUnhealthy=True or
@@ -8,10 +14,11 @@
 # --unhealthy-conditions or NodeHealthPolicy.spec.unhealthyConditions.
 #
 # Deploy node-problem-detector independently using the official upstream chart
-# (https://github.com/kubernetes/node-problem-detector) and pass these custom
-# monitor rules via `settings.custom_monitor_definitions` or mount this
-# ConfigMap at `/config/gpu-rdma-monitor.json` with:
+# (https://github.com/kubernetes/node-problem-detector) and pass these monitor
+# definitions via:
 #   --config.system-log-monitor=/config/gpu-rdma-monitor.json
+#   --config.custom-plugin-monitor=/config/rdma-storage-custom-monitor.json
+#   --config.custom-plugin-monitor=/config/dcgm-health-custom-monitor.json
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -56,6 +63,83 @@ data:
           "condition": "RDMALinkDown",
           "reason": "RDMAPortDown",
           "pattern": "(mlx5_core|ib_[a-z0-9_]+).*([Ll]ink down|port [0-9]+ down)"
+        }
+      ]
+    }
+
+  # Example custom-plugin monitor for DCGM GPU health watch (GPUHealthy=False).
+  # In production, you may also write GPUHealthy directly via NVIDIA GPU Operator
+  # / DCGM Health Monitor instead of a custom NPD plugin.
+  dcgm-health-custom-monitor.json: |
+    {
+      "plugin": "custom",
+      "pluginConfig": {
+        "invoke_interval": "30s",
+        "timeout": "15s",
+        "max_output_length": 256,
+        "concurrency": 1
+      },
+      "source": "dcgm-health-monitor",
+      "conditions": [
+        {
+          "type": "GPUHealthy",
+          "reason": "DCGMHealthy",
+          "message": "DCGM health checks report all GPUs healthy (NVLink, ECC, PCIe, thermal)"
+        }
+      ],
+      "rules": [
+        {
+          "type": "permanent",
+          "condition": "GPUHealthy",
+          "reason": "DCGMUnhealthy",
+          "path": "/opt/nodehealth-plugins/check_dcgm_health.sh",
+          "args": ["--fail-on-nvlink", "--fail-on-ecc-remap", "--fail-on-pcie-degraded"],
+          "timeout": "10s"
+        }
+      ]
+    }
+
+  # Example custom-plugin monitor for RDMA link degradation (RDMADegraded=True)
+  # and shared training storage mount liveness (StorageMountUnhealthy=True).
+  # Note: NPD permanent rules set condition Status=True when the plugin exits non-zero.
+  rdma-storage-custom-monitor.json: |
+    {
+      "plugin": "custom",
+      "pluginConfig": {
+        "invoke_interval": "60s",
+        "timeout": "20s",
+        "max_output_length": 256,
+        "concurrency": 2
+      },
+      "source": "rdma-storage-custom-monitor",
+      "conditions": [
+        {
+          "type": "RDMADegraded",
+          "reason": "RDMALinkNominal",
+          "message": "All RDMA ports active at nominal rate with healthy error counters"
+        },
+        {
+          "type": "StorageMountUnhealthy",
+          "reason": "StorageMountHealthy",
+          "message": "Shared training filesystem mounts are responsive"
+        }
+      ],
+      "rules": [
+        {
+          "type": "permanent",
+          "condition": "RDMADegraded",
+          "reason": "RDMARateOrErrorsDegraded",
+          "path": "/opt/nodehealth-plugins/check_rdma_degraded.sh",
+          "args": ["--min-rate-gbps", "200", "--max-symbol-errors", "100"],
+          "timeout": "10s"
+        },
+        {
+          "type": "permanent",
+          "condition": "StorageMountUnhealthy",
+          "reason": "SharedStorageHungOrStale",
+          "path": "/opt/nodehealth-plugins/check_storage_mount.sh",
+          "args": ["/mnt/training-shared"],
+          "timeout": "10s"
         }
       ]
     }

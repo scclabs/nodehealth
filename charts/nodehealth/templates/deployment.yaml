@@ -83,6 +83,7 @@ spec:
             - --max-diagnostics-per-window={{ default 0 .Values.controller.maxDiagnosticsPerWindow }}
             - --min-distinct-tasks={{ .Values.controller.minDistinctTasks }}
             - --aggregation-window={{ .Values.controller.aggregationWindow }}
+            - --require-distinct-namespaces={{ default false .Values.controller.requireDistinctNamespaces }}
             - --diagnostic-namespace={{ .Release.Namespace }}
             {{- if .Values.controller.diagnosticImage }}
             - {{ printf "--diagnostic-image=%s" .Values.controller.diagnosticImage | quote }}

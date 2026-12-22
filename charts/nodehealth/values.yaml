@@ -91,6 +91,7 @@ controller:
   maxDiagnosticsPerWindow: 0
   minDistinctTasks: 2
   aggregationWindow: "30m"
+  requireDistinctNamespaces: false
   diagnosticImage: ""
   diagnosticCommand: ""
   diagnosticGPUCount: 0

@@ -71,6 +71,12 @@ spec:
                     format: int32
                     minimum: 1
                     type: integer
+                  requireDistinctNamespaces:
+                    description: |-
+                      RequireDistinctNamespaces requires tenant-pod and event-bridged Suspected
+                      reports to originate from distinct TaskRef namespaces before reaching
+                      MinDistinctTasks (defaults to false).
+                    type: boolean
                   window:
                     description: Window is the rolling aggregation time window for
                       Suspected reports.
@@ -301,6 +307,21 @@ spec:
                             within the policy.
                           maxLength: 63
                           minLength: 1
+                          type: string
+                        pendingTimeoutSeconds:
+                          description: |-
+                            PendingTimeoutSeconds optionally bounds how long a Patrol diagnostic Job
+                            may remain Pending before yielding cleanly as Cleared(NodeBusy) and
+                            deleting the Job (0 disables).
+                          format: int64
+                          maximum: 3600
+                          minimum: 0
+                          type: integer
+                        priorityClassName:
+                          description: |-
+                            PriorityClassName specifies an optional Kubernetes PriorityClass for the
+                            diagnostic Pod (e.g. a low-priority class for idle-node Patrol jobs).
+                          maxLength: 253
                           type: string
                         runAsNonRoot:
                           description: |-

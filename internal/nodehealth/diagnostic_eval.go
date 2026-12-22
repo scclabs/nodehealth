@@ -44,8 +44,9 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	prof DiagnosticProfileConfig,
 	now time.Time,
 ) (ctrl.Result, error) {
-	isVerify := report.Spec.Action == nhv1alpha1.ActionVerify
-	passed, metric, allMetrics, evalMsg, evalErr := r.evaluateDiagnosticOutput(ctx, job.Namespace, job.Name, prof, isVerify)
+	action := report.Spec.Action
+	isVerify := action == nhv1alpha1.ActionVerify
+	passed, metric, allMetrics, evalMsg, evalErr := r.evaluateDiagnosticOutput(ctx, job.Namespace, job.Name, prof, action)
 	if evalErr != nil {
 		return ctrl.Result{}, evalErr
 	}
@@ -64,6 +65,10 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 		node = &freshNode
 	} else if !apierrors.IsNotFound(err) {
 		return ctrl.Result{}, err
+	}
+
+	if action == nhv1alpha1.ActionPatrol {
+		return r.applyPatrolDiagnosticVerdict(ctx, report, beforeStatus, node, job, eff, passed, metric, evalMsg, observeDuration, now)
 	}
 
 	if isVerify {
@@ -157,11 +162,47 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "ThresholdFailed", evalMsg, now, true)
 }
 
+func (r *NodeReportReconciler) applyPatrolDiagnosticVerdict(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	node *corev1.Node,
+	job *batchv1.Job,
+	eff ResolvedPolicy,
+	passed bool,
+	metric *nhv1alpha1.DiagnosticMetric,
+	evalMsg string,
+	observeDuration func(verdict string),
+	now time.Time,
+) (ctrl.Result, error) {
+	if passed {
+		if HasTaint(node, r.unhealthyKey()) {
+			metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
+			observeDuration("confirmed_unhealthy")
+			msg := fmt.Sprintf("Patrol diagnostic passed, but node %s holds permanent taint %s", node.Name, r.unhealthyKey())
+			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "AlreadyUnhealthy", msg, now, false)
+		}
+		if HasTaint(node, r.suspectedKey()) {
+			msg := fmt.Sprintf("Patrol diagnostic passed, but node %s holds suspected taint %s; leaving taints unchanged", node.Name, r.suspectedKey())
+			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "AlreadyQuarantined", msg, now, false)
+		}
+		orig := node.DeepCopy()
+		RecordPatrolPass(node, now)
+		if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+			return ctrl.Result{}, err
+		}
+		metrics.DiagnosticsTotal.WithLabelValues("patrol_passed").Inc()
+		observeDuration("patrol_passed")
+		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "PatrolPassed", evalMsg, now, false)
+	}
+	return r.escalatePatrolFailure(ctx, report, beforeStatus, node, eff, "ThresholdFailed", evalMsg, metric, job, now)
+}
+
 func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 	ctx context.Context,
 	namespace, jobName string,
 	prof DiagnosticProfileConfig,
-	isVerify bool,
+	action nhv1alpha1.NodeReportAction,
 ) (bool, *nhv1alpha1.DiagnosticMetric, []nhv1alpha1.DiagnosticMetric, string, error) {
 	needMetrics := len(prof.MetricRules) > 0 || prof.MinMetricValue > 0
 	var parsed *nhv1alpha1.DiagnosticMetric
@@ -189,8 +230,11 @@ func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 		}
 	}
 	clearDesc := "suspected taint cleared"
-	if isVerify {
+	switch action {
+	case nhv1alpha1.ActionVerify:
 		clearDesc = "unhealthy taint cleared"
+	case nhv1alpha1.ActionPatrol:
+		clearDesc = "idle patrol passed"
 	}
 	if len(prof.MetricRules) > 0 {
 		passed, msg := evaluateMetricRules(allMetrics, prof.MetricRules, clearDesc)

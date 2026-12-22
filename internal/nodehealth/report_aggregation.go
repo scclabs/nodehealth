@@ -60,7 +60,7 @@ func (r *NodeReportReconciler) reconcileSuspectedPreflight(
 		if lastCleared, ok := LastClearedAt(node); ok && now.Sub(lastCleared) < eff.DiagnosticCooldown {
 			msg := fmt.Sprintf("Node %s is in diagnostic cooldown (%s remaining)", node.Name, eff.DiagnosticCooldown-now.Sub(lastCleared))
 			return true, ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared,
-				"InCooldown", msg, now, false)
+				reasonInCooldown, msg, now, false)
 		}
 	}
 
@@ -188,6 +188,15 @@ func (r *NodeReportReconciler) listReportsForNode(ctx context.Context, nodeName 
 	return out, nil
 }
 
+const (
+	unspecifiedTaskBucket   = "_unspecified"
+	evidenceSourceTenantPod = "tenant-pod"
+)
+
+func isNonFaultAction(action nhv1alpha1.NodeReportAction) bool {
+	return action == nhv1alpha1.ActionVerify || action == nhv1alpha1.ActionPatrol
+}
+
 // siblingPendingReportRequests returns one reconcile.Request per distinct
 // Pending sibling report name, excluding sourceName so the triggering report is
 // not re-enqueued by its own watch event.
@@ -196,7 +205,7 @@ func siblingPendingReportRequests(items []nhv1alpha1.NodeReport, sourceName stri
 	var reqs []reconcile.Request
 	for i := range items {
 		item := &items[i]
-		if item.Name == sourceName || item.Spec.Action == nhv1alpha1.ActionVerify ||
+		if item.Name == sourceName || isNonFaultAction(item.Spec.Action) ||
 			item.Status.Phase != nhv1alpha1.ReportPhasePending || !item.DeletionTimestamp.IsZero() {
 			continue
 		}
@@ -218,7 +227,7 @@ func (r *NodeReportReconciler) mapNodeReportToPendingSiblings(
 	obj client.Object,
 ) []reconcile.Request {
 	rep, ok := obj.(*nhv1alpha1.NodeReport)
-	if !ok || rep.Spec.NodeName == "" || !r.Shard.OwnsNode(rep.Spec.NodeName) {
+	if !ok || rep.Spec.NodeName == "" || isNonFaultAction(rep.Spec.Action) || !r.Shard.OwnsNode(rep.Spec.NodeName) {
 		return nil
 	}
 	items, err := r.listReportsForNode(ctx, rep.Spec.NodeName)
@@ -280,7 +289,7 @@ func (r *NodeReportReconciler) reconcileAggregation(
 			fmt.Sprintf("Aggregation window (%s) elapsed without reaching distinct task threshold", win), now, false)
 		return true, ctrl.Result{}, err
 	}
-	distinct, err := r.countDistinctTasks(ctx, report.Spec.NodeName, win, now)
+	distinct, err := r.countDistinctTasks(ctx, report.Spec.NodeName, win, now, eff.RequireDistinctNamespaces)
 	if err != nil {
 		return true, ctrl.Result{}, err
 	}
@@ -288,8 +297,13 @@ func (r *NodeReportReconciler) reconcileAggregation(
 	minTasks := effectiveMinDistinctTasks(eff)
 	if distinct < minTasks {
 		report.Status.Phase = nhv1alpha1.ReportPhasePending
-		report.Status.Message = fmt.Sprintf("Waiting for %d distinct task reports (%d/%d within %s)",
-			minTasks, distinct, minTasks, win)
+		if eff.RequireDistinctNamespaces {
+			report.Status.Message = fmt.Sprintf("Waiting for %d distinct namespace task reports (%d/%d within %s)",
+				minTasks, distinct, minTasks, win)
+		} else {
+			report.Status.Message = fmt.Sprintf("Waiting for %d distinct task reports (%d/%d within %s)",
+				minTasks, distinct, minTasks, win)
+		}
 		r.setReadyCondition(report, metav1.ConditionFalse, "AwaitingAggregation", report.Status.Message)
 		if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
 			return true, ctrl.Result{}, err
@@ -363,7 +377,7 @@ func (r *NodeReportReconciler) settleSiblingReports(
 	}
 	for i := range items {
 		sib := &items[i]
-		if sib.Name == settled.Name || sib.Spec.Action == nhv1alpha1.ActionVerify ||
+		if sib.Name == settled.Name || isNonFaultAction(sib.Spec.Action) ||
 			sib.Status.Phase.IsTerminal() || !sib.DeletionTimestamp.IsZero() {
 			continue
 		}
@@ -401,7 +415,13 @@ func (r *NodeReportReconciler) settleSiblingReports(
 	return nil
 }
 
-func (r *NodeReportReconciler) countDistinctTasks(ctx context.Context, nodeName string, win time.Duration, now time.Time) (int, error) {
+func (r *NodeReportReconciler) countDistinctTasks(
+	ctx context.Context,
+	nodeName string,
+	win time.Duration,
+	now time.Time,
+	requireDistinctNamespaces bool,
+) (int, error) {
 	items, err := r.listReportsForNode(ctx, nodeName)
 	if err != nil {
 		return 0, err
@@ -410,7 +430,7 @@ func (r *NodeReportReconciler) countDistinctTasks(ctx context.Context, nodeName 
 	seen := map[string]struct{}{}
 	for i := range items {
 		item := &items[i]
-		if item.Spec.Action == nhv1alpha1.ActionVerify ||
+		if isNonFaultAction(item.Spec.Action) ||
 			item.Status.Phase == nhv1alpha1.ReportPhaseCleared ||
 			!item.DeletionTimestamp.IsZero() {
 			continue
@@ -418,13 +438,27 @@ func (r *NodeReportReconciler) countDistinctTasks(ctx context.Context, nodeName 
 		if !item.CreationTimestamp.IsZero() && item.CreationTimestamp.Time.Before(cutoff) {
 			continue
 		}
-		key := strings.TrimSpace(item.Spec.TaskRef)
-		if key == "" {
-			// Collapse reports without a TaskRef into a single bucket so
-			// empty-TaskRef reports cannot bypass MinDistinctTasks >= 2.
-			key = "_unspecified"
-		}
-		seen[key] = struct{}{}
+		seen[taskAggregationKey(item, requireDistinctNamespaces)] = struct{}{}
 	}
 	return len(seen), nil
+}
+
+func taskAggregationKey(item *nhv1alpha1.NodeReport, requireDistinctNamespaces bool) string {
+	key := strings.TrimSpace(item.Spec.TaskRef)
+	if key == "" {
+		// Collapse reports without a TaskRef into a single bucket so
+		// empty-TaskRef reports cannot bypass MinDistinctTasks >= 2.
+		return unspecifiedTaskBucket
+	}
+	if requireDistinctNamespaces &&
+		(item.Annotations[EvidenceSourceAnnotation] == evidenceSourceTenantPod ||
+			item.Annotations[SourceEventAnnotation] != "") {
+		ns, _, ok := strings.Cut(key, "/")
+		ns = strings.TrimSpace(ns)
+		if !ok || ns == "" {
+			return unspecifiedTaskBucket
+		}
+		return ns
+	}
+	return key
 }

@@ -44,6 +44,7 @@ const (
 	cmdStatus      = "status"
 	cmdExempt      = "exempt"
 	cmdVerify      = "verify"
+	cmdPatrol      = "patrol"
 	cmdReport      = "report"
 	testPolicyH100 = "h100-pool"
 )
@@ -304,6 +305,70 @@ func TestKubectlPluginInterspersedJSONLongNameAndWatchRetry(t *testing.T) {
 		}
 		if !strings.Contains(errBuf.String(), "transient") || !strings.Contains(out.String(), "Phase=Cleared") {
 			t.Fatalf("expected transient warning and Cleared output, stdout=%q stderr=%q", out.String(), errBuf.String())
+		}
+	})
+
+	t.Run("patrol creates action=Patrol NodeReport with default and custom reasons", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		if err := run(context.Background(), []string{cmdPatrol, testNodeGPU02},
+			factory, &out, &errBuf, func() time.Time { return now.Add(2 * time.Minute) }); err != nil {
+			t.Fatalf("default patrol failed: %v", err)
+		}
+		if !strings.Contains(out.String(), "Created Patrol NodeReport") {
+			t.Fatalf("unexpected patrol output: %q", out.String())
+		}
+
+		out.Reset()
+		if err := run(context.Background(), []string{cmdPatrol, testNodeGPU02, flagReason, "CustomPatrol"},
+			factory, &out, &errBuf, func() time.Time { return now.Add(3 * time.Minute) }); err != nil {
+			t.Fatalf("custom patrol failed: %v", err)
+		}
+
+		var reps nhv1alpha1.NodeReportList
+		if err := cl.List(context.Background(), &reps); err != nil {
+			t.Fatal(err)
+		}
+		patrolReasons := map[string]bool{}
+		for _, rep := range reps.Items {
+			if rep.Spec.Action == nhv1alpha1.ActionPatrol {
+				patrolReasons[rep.Spec.Reason] = true
+			}
+		}
+		if !patrolReasons["IdlePatrol"] || !patrolReasons["CustomPatrol"] {
+			t.Fatalf("expected IdlePatrol and CustomPatrol reports, got %+v", patrolReasons)
+		}
+	})
+
+	t.Run("patrol --watch returns error when phase is ConfirmedUnhealthy", func(t *testing.T) {
+		failClient := fake.NewClientBuilder().
+			WithScheme(buildScheme()).
+			WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(
+					ctx context.Context,
+					c client.WithWatch,
+					key client.ObjectKey,
+					obj client.Object,
+					opts ...client.GetOption,
+				) error {
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if rep, ok := obj.(*nhv1alpha1.NodeReport); ok {
+						rep.Status.Phase = nhv1alpha1.ReportPhaseConfirmedUnhealthy
+						rep.Status.Message = "patrol failed"
+					}
+					return nil
+				},
+			}).
+			Build()
+		failFactory := func(_, _ string) (client.Client, error) { return failClient, nil }
+
+		var out, errBuf bytes.Buffer
+		err := run(context.Background(), []string{cmdPatrol, testNodeGPU02, "--watch", "--timeout", "10s"},
+			failFactory, &out, &errBuf, nowFn)
+		if err == nil || !strings.Contains(err.Error(), "patrol ended in phase ConfirmedUnhealthy") {
+			t.Fatalf("expected ConfirmedUnhealthy patrol error, got: %v", err)
 		}
 	})
 }

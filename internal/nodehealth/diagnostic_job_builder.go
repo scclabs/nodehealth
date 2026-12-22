@@ -213,6 +213,7 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 					Labels: jobLabels,
 				},
 				Spec: corev1.PodSpec{
+					PriorityClassName:            strings.TrimSpace(prof.PriorityClassName),
 					RuntimeClassName:             runtimeClassName,
 					AutomountServiceAccountToken: new(false),
 					EnableServiceLinks:           new(false),
