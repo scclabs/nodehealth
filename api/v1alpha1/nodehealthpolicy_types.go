@@ -259,7 +259,24 @@ type DiagnosticProfile struct {
 	// +optional
 	PendingTimeoutSeconds int64 `json:"pendingTimeoutSeconds,omitempty"`
 
-	// TimeoutSeconds is the activeDeadlineSeconds for the diagnostic Job.
+	// StartTimeoutSeconds optionally bounds how long a diagnostic Job may wait
+	// before its container starts running (e.g. queuing behind existing workloads)
+	// before aborting as Inconclusive without escalating to unhealthy (0 disables
+	// the separate start deadline and relies on TimeoutSeconds).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	StartTimeoutSeconds *int64 `json:"startTimeoutSeconds,omitempty"`
+
+	// ImagePullGraceSeconds optionally bounds how long a diagnostic Pod may stay
+	// in ErrImagePull/ImagePullBackOff/RegistryUnavailable after scheduling
+	// before aborting as Inconclusive (0 fails immediately on detection).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=3600
+	// +optional
+	ImagePullGraceSeconds *int64 `json:"imagePullGraceSeconds,omitempty"`
+
+	// TimeoutSeconds is the execution timeout in seconds for the diagnostic Job.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=86400
 	// +optional

@@ -32,6 +32,7 @@ import (
 
 const (
 	labelResult = "result"
+	labelReason = "reason"
 
 	// ReasonOther is the fallback metric label value used when a reason is empty
 	// or exceeds the dynamic cardinality cap.
@@ -162,11 +163,18 @@ var (
 		Help: "Total number of completed node diagnostic verdicts.",
 	}, []string{"verdict"})
 
+	// DiagnosticInconclusiveTotal counts diagnostic Jobs that could not execute
+	// partitioned by the non-execution failure reason.
+	DiagnosticInconclusiveTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nodehealth_diagnostic_inconclusive_total",
+		Help: "Total number of node diagnostics that ended Inconclusive because the benchmark could not run.",
+	}, []string{labelReason})
+
 	// QuarantineActionsTotal counts quarantine actions partitioned by layer, action, reason, and dry_run.
 	QuarantineActionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nodehealth_quarantine_actions_total",
 		Help: "Total number of node quarantine actions by layer, action, reason, and dry-run mode.",
-	}, []string{"layer", "action", "reason", "dry_run"})
+	}, []string{"layer", "action", labelReason, "dry_run"})
 
 	// DiagnosticDurationSeconds observes diagnostic job duration in seconds partitioned by verdict.
 	DiagnosticDurationSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -215,7 +223,7 @@ var (
 	EventBridgeEventsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nodehealth_event_bridge_events_total",
 		Help: "Total number of SuspectedNodeFault Kubernetes Events processed by the event bridge by result and reason.",
-	}, []string{labelResult, "reason"})
+	}, []string{labelResult, labelReason})
 
 	registerOnce sync.Once
 )
@@ -285,6 +293,7 @@ func RegisteredMetricNames() []string {
 		"nodehealth_budget_limit",
 		"nodehealth_build_info",
 		"nodehealth_diagnostic_duration_seconds",
+		"nodehealth_diagnostic_inconclusive_total",
 		"nodehealth_diagnostics_total",
 		"nodehealth_drain_evictions_total",
 		"nodehealth_drains_total",
@@ -336,6 +345,7 @@ func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider, opts
 			BudgetBlocksTotal,
 			BudgetBlocksByLayerTotal,
 			DiagnosticsTotal,
+			DiagnosticInconclusiveTotal,
 			QuarantineActionsTotal,
 			DiagnosticDurationSeconds,
 			ReportsGCTotal,
@@ -368,6 +378,7 @@ var allReportPhases = []nhv1alpha1.NodeReportPhase{
 	nhv1alpha1.ReportPhaseDiagnosing,
 	nhv1alpha1.ReportPhaseCleared,
 	nhv1alpha1.ReportPhaseConfirmedUnhealthy,
+	nhv1alpha1.ReportPhaseInconclusive,
 }
 
 var (

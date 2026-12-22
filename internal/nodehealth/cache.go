@@ -157,9 +157,76 @@ func NewShardAwareReportTransform(shard ShardConfig) func(any) (any, error) {
 	}
 }
 
+const maxCachedStatusMsgLen = 512
+
+func truncateStatusMessage(msg string) string {
+	if len(msg) <= maxCachedStatusMsgLen {
+		return msg
+	}
+	return msg[:maxCachedStatusMsgLen]
+}
+
+func compactContainerStatuses(statuses []corev1.ContainerStatus) []corev1.ContainerStatus {
+	if len(statuses) == 0 {
+		return nil
+	}
+	out := make([]corev1.ContainerStatus, len(statuses))
+	for i := range statuses {
+		s := &statuses[i]
+		compact := corev1.ContainerStatus{
+			Name:    s.Name,
+			Started: s.Started,
+		}
+		if s.State.Waiting != nil {
+			compact.State.Waiting = &corev1.ContainerStateWaiting{
+				Reason:  s.State.Waiting.Reason,
+				Message: truncateStatusMessage(s.State.Waiting.Message),
+			}
+		}
+		if s.State.Running != nil {
+			compact.State.Running = &corev1.ContainerStateRunning{
+				StartedAt: s.State.Running.StartedAt,
+			}
+		}
+		if s.State.Terminated != nil {
+			compact.State.Terminated = &corev1.ContainerStateTerminated{
+				ExitCode:   s.State.Terminated.ExitCode,
+				Reason:     s.State.Terminated.Reason,
+				Message:    truncateStatusMessage(s.State.Terminated.Message),
+				StartedAt:  s.State.Terminated.StartedAt,
+				FinishedAt: s.State.Terminated.FinishedAt,
+			}
+		}
+		out[i] = compact
+	}
+	return out
+}
+
+func compactPodConditions(conds []corev1.PodCondition) []corev1.PodCondition {
+	if len(conds) == 0 {
+		return nil
+	}
+	var out []corev1.PodCondition
+	for i := range conds {
+		c := &conds[i]
+		if c.Type != corev1.PodScheduled && c.Type != corev1.PodInitialized {
+			continue
+		}
+		out = append(out, corev1.PodCondition{
+			Type:               c.Type,
+			Status:             c.Status,
+			Reason:             c.Reason,
+			Message:            truncateStatusMessage(c.Message),
+			LastTransitionTime: c.LastTransitionTime,
+		})
+	}
+	return out
+}
+
 // TransformPodForCache strips heavy Pod fields (container specs, env, volumes,
-// conditions, and container statuses) while preserving ObjectMeta and Status.Phase
-// needed to select diagnostic pods for log reading.
+// image IDs, and extraneous conditions) while preserving ObjectMeta and the
+// compact Status fields needed to distinguish diagnostic execution failures
+// from image pull, scheduling, or container startup failures.
 func TransformPodForCache(obj any) (any, error) {
 	if _, err := TransformStripHeavyMetadata(obj); err != nil {
 		return obj, err
@@ -170,8 +237,14 @@ func TransformPodForCache(obj any) (any, error) {
 	}
 	nodeName := pod.Spec.NodeName
 	pod.Spec = corev1.PodSpec{NodeName: nodeName}
-	phase := pod.Status.Phase
-	pod.Status = corev1.PodStatus{Phase: phase}
+	pod.Status = corev1.PodStatus{
+		Phase:                 pod.Status.Phase,
+		Reason:                pod.Status.Reason,
+		Message:               truncateStatusMessage(pod.Status.Message),
+		Conditions:            compactPodConditions(pod.Status.Conditions),
+		InitContainerStatuses: compactContainerStatuses(pod.Status.InitContainerStatuses),
+		ContainerStatuses:     compactContainerStatuses(pod.Status.ContainerStatuses),
+	}
 	return pod, nil
 }
 

@@ -854,6 +854,27 @@ func TestFeatureF4ActionVerify(t *testing.T) {
 		EnsureTaint(node, DefaultUnhealthyTaintKey, TaintValueTrue)
 		jobName := DiagnosticJobName(featVerifyRep)
 		job := featCompletedJob(jobName, testNode1, false)
+		failedPod := &corev1.Pod{
+			Name:      jobName + "-pod",
+			Namespace: featTestNS,
+			Labels: map[string]string{
+				ManagedByLabel:   ManagedByValue,
+				testJobNameLabel: jobName,
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodFailed,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: diagnosticContainerName,
+					State: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							ExitCode:  1,
+							Reason:    terminatedReasonError,
+							StartedAt: metav1.NewTime(fixedNow.Add(-time.Minute)),
+						},
+					},
+				}},
+			},
+		}
 		rep := &nhv1alpha1.NodeReport{
 			Name: featVerifyRep,
 			Spec: nhv1alpha1.NodeReportSpec{
@@ -866,7 +887,7 @@ func TestFeatureF4ActionVerify(t *testing.T) {
 				DiagnosticJob: featTestNS + "/" + jobName,
 			},
 		}
-		c := fake.NewClientBuilder().WithScheme(s).WithObjects(node, job, rep).WithStatusSubresource(rep).Build()
+		c := fake.NewClientBuilder().WithScheme(s).WithObjects(node, job, failedPod, rep).WithStatusSubresource(rep).Build()
 		r := &NodeReportReconciler{
 			Client:              c,
 			Scheme:              s,
@@ -1476,6 +1497,27 @@ func TestFeatureF8WebhookNotifierIntegration(t *testing.T) {
 		// rep3: Diagnosing on gn-3 with failed Job -> DiagnosticFailed.
 		jobName := DiagnosticJobName(testRep3)
 		failedJob := featCompletedJob(jobName, featNode3, false)
+		failedPod := &corev1.Pod{
+			Name:      jobName + "-pod",
+			Namespace: featTestNS,
+			Labels: map[string]string{
+				ManagedByLabel:   ManagedByValue,
+				testJobNameLabel: jobName,
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodFailed,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: diagnosticContainerName,
+					State: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							ExitCode:  1,
+							Reason:    terminatedReasonError,
+							StartedAt: metav1.NewTime(fixedNow.Add(-time.Minute)),
+						},
+					},
+				}},
+			},
+		}
 		rep3 := &nhv1alpha1.NodeReport{
 			Name: testRep3,
 			Spec: nhv1alpha1.NodeReportSpec{
@@ -1490,7 +1532,7 @@ func TestFeatureF8WebhookNotifierIntegration(t *testing.T) {
 		}
 
 		c := fake.NewClientBuilder().WithScheme(s).
-			WithObjects(n1, n2, n3, failedJob, rep1, rep2, rep3).
+			WithObjects(n1, n2, n3, failedJob, failedPod, rep1, rep2, rep3).
 			WithStatusSubresource(rep1, rep2, rep3).Build()
 
 		rec := &recordingNotifier{}

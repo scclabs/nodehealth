@@ -334,13 +334,19 @@ func (r *NodeReportReconciler) finishReport(
 	report.Status.Phase = phase
 	report.Status.Message = msg
 	report.Status.CompletedAt = &metav1.Time{Time: now}
-	r.setReadyCondition(report, metav1.ConditionTrue, reason, msg)
+	condStatus := metav1.ConditionTrue
 	eventType := corev1.EventTypeNormal
 	eventReason := "NodeCleared"
-	if phase == nhv1alpha1.ReportPhaseConfirmedUnhealthy {
+	switch phase {
+	case nhv1alpha1.ReportPhaseConfirmedUnhealthy:
 		eventType = corev1.EventTypeWarning
 		eventReason = "NodeConfirmedUnhealthy"
+	case nhv1alpha1.ReportPhaseInconclusive:
+		condStatus = metav1.ConditionFalse
+		eventType = corev1.EventTypeWarning
+		eventReason = "DiagnosticInconclusive"
 	}
+	r.setReadyCondition(report, condStatus, reason, msg)
 	r.event(report, eventType, eventReason, msg)
 	if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
 		return err
@@ -358,10 +364,15 @@ func (r *NodeReportReconciler) applySettledStatus(sib, settled *nhv1alpha1.NodeR
 	sib.Status.Phase = settled.Status.Phase
 	sib.Status.Message = fmt.Sprintf("Settled with report %s: %s", settled.Name, settled.Status.Message)
 	sib.Status.DiagnosticJob = settled.Status.DiagnosticJob
+	sib.Status.DiagnosticStartedAt = settled.Status.DiagnosticStartedAt.DeepCopy()
 	sib.Status.Metric = settled.Status.Metric //nolint:staticcheck // Backward-compatible v1alpha1 mirror of Metrics[last].
 	sib.Status.Metrics = settled.Status.Metrics
 	sib.Status.CompletedAt = &metav1.Time{Time: now}
-	r.setReadyCondition(sib, metav1.ConditionTrue, reason, sib.Status.Message)
+	condStatus := metav1.ConditionTrue
+	if settled.Status.Phase == nhv1alpha1.ReportPhaseInconclusive {
+		condStatus = metav1.ConditionFalse
+	}
+	r.setReadyCondition(sib, condStatus, reason, sib.Status.Message)
 }
 
 // settleSiblingReports resolves all non-terminal Pending/Diagnosing reports for
@@ -433,6 +444,7 @@ func (r *NodeReportReconciler) countDistinctTasks(
 		item := &items[i]
 		if isNonFaultAction(item.Spec.Action) ||
 			item.Status.Phase == nhv1alpha1.ReportPhaseCleared ||
+			item.Status.Phase == nhv1alpha1.ReportPhaseInconclusive ||
 			!item.DeletionTimestamp.IsZero() {
 			continue
 		}

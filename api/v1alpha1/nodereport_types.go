@@ -43,7 +43,7 @@ const (
 )
 
 // NodeReportPhase tracks the lifecycle of a node health report.
-// +kubebuilder:validation:Enum=Pending;BlockedByBudget;Diagnosing;Cleared;ConfirmedUnhealthy
+// +kubebuilder:validation:Enum=Pending;BlockedByBudget;Diagnosing;Cleared;ConfirmedUnhealthy;Inconclusive
 type NodeReportPhase string
 
 const (
@@ -52,11 +52,14 @@ const (
 	ReportPhaseDiagnosing         NodeReportPhase = "Diagnosing"
 	ReportPhaseCleared            NodeReportPhase = "Cleared"
 	ReportPhaseConfirmedUnhealthy NodeReportPhase = "ConfirmedUnhealthy"
+	ReportPhaseInconclusive       NodeReportPhase = "Inconclusive"
 )
 
 // IsTerminal reports whether the report has reached a final verdict.
 func (p NodeReportPhase) IsTerminal() bool {
-	return p == ReportPhaseCleared || p == ReportPhaseConfirmedUnhealthy
+	return p == ReportPhaseCleared ||
+		p == ReportPhaseConfirmedUnhealthy ||
+		p == ReportPhaseInconclusive
 }
 
 // DiagnosticMetric holds one parsed metric produced by a diagnostic benchmark job.
@@ -137,6 +140,11 @@ type NodeReportStatus struct {
 
 	// DiagnosticJob is the namespace/name of the batch Job verifying the node.
 	DiagnosticJob string `json:"diagnosticJob,omitempty"`
+
+	// DiagnosticStartedAt records when the diagnostic container was first
+	// observed running so timeout and failure classification can distinguish
+	// diagnostics that never started from those that failed during execution.
+	DiagnosticStartedAt *metav1.Time `json:"diagnosticStartedAt,omitempty"`
 
 	// Metric holds the benchmark metric parsed from the diagnostic Job.
 	//

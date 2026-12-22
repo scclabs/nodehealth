@@ -112,6 +112,18 @@
         { "expr": "nodehealth_webhook_circuit_open", "legendFormat": "webhook circuit open" },
         { "expr": "nodehealth_policies_invalid", "legendFormat": "invalid policies" }
       ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Diagnostic Inconclusive (Not Executed) by Reason",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 28 },
+      "targets": [
+        {
+          "expr": "increase(nodehealth_diagnostic_inconclusive_total[15m])",
+          "legendFormat": "{{reason}}"
+        }
+      ]
     }
   ]
 }

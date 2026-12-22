@@ -27,6 +27,7 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 | `nodehealth.scclabs.dev/quarantine-reason` | Node | 隔离时自动写入的故障原因，解封时自动清理 |
 | `nodehealth.scclabs.dev/quarantine-source` | Node | 隔离时自动写入的触发层级或来源报告，解封时自动清理 |
 | `nodehealth.scclabs.dev/quarantined-at` | Node | 隔离生效的 RFC3339 时间戳，解封时自动清理 |
+| `nodehealth.scclabs.dev/manual-intervention-reason` | Node | 压测未能运行（排队超时、镜像拉取失败、容器启动错误等）时写入的人工介入原因；保持 `scclabs.dev/node-suspected` 污点并阻断重复拉起必败诊断 `Job`，解封/升级确诊/`retry` 时自动清理 |
 | `nodehealth.scclabs.dev/last-cleared-at` | Node | 最近一次诊断通过（`Cleared`）的 RFC3339 时间戳（用于冷却期判定） |
 | `nodehealth.scclabs.dev/last-patrolled-at` | Node | 最近一次空闲巡检（`action: Patrol`）通过的 RFC3339 时间戳（不写入 `diag-history`，避免触发震荡保护） |
 | `nodehealth.scclabs.dev/diag-history` | Node | 震荡时间窗内近期诊断通过时间戳列表（逗号分隔） |
@@ -56,7 +57,7 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 - **多厂商加速器与运行时适配**：通过 `--diagnostic-accelerator-resource`（`controller.diagnosticAcceleratorResource`，默认 `nvidia.com/gpu`）指定设备插件资源名（例如 `amd.com/gpu`），配合 `--diagnostic-gpu-count`（`controller.diagnosticGPUCount`）声明申请数量；若 GPU 容器运行时非节点默认运行时，可通过 `--diagnostic-runtime-class-name`（`controller.diagnosticRuntimeClassName`，如 `nvidia`）或 `DiagnosticProfile.runtimeClassName` 指定 `RuntimeClass`。
 - **默认 `/tmp` 可写卷、资源限额与硬天花板**：在保持 `readOnlyRootFilesystem: true`、`enableServiceLinks: false`、`shareProcessNamespace: false` 的前提下，诊断容器默认挂载有界 `/tmp` `EmptyDir`（`256Mi`，可在 `DiagnosticProfile.tmpSizeLimit` 覆盖或设 `"0"` 关闭），避免 `dcgmi` / CUDA JIT / OpenMPI 等工具因只读根文件系统崩溃；通过 `--diagnostic-cpu-limit`（默认 `"2"`）与 `--diagnostic-memory-limit`（默认 `"2Gi"`）设置默认限额，并通过 `--diagnostic-max-cpu-limit` / `--diagnostic-max-memory-limit` / `--diagnostic-max-tmp-size-limit` / `--diagnostic-max-shm-size` 与 `--diagnostic-run-as-non-root` 约束策略上限。
 - **环境变量与多指标规则**：可在 `NodeHealthPolicy` 的 `DiagnosticProfile.env` 中声明纯字面量环境变量（如 `NCCL_IB_HCA`、`NCCL_DEBUG`、`UCX_NET_DEVICES`），并通过 `metricRules` 定义多指标联合校验（支持 `gte`、`lte`、`eq` 及 `required` 约束）。
-- **超时护栏与低优先级巡检让出**：通过 `--diagnostic-timeout-seconds`（`controller.diagnosticTimeoutSeconds`，默认 `300`）或 `DiagnosticProfile.timeoutSeconds` 配置 `activeDeadlineSeconds`，上限受 CRD 校验限制为 `86400` 秒；针对 `action: Patrol` 巡检套件，可配置 `priorityClassName`（低优先级无抢占）与 `pendingTimeoutSeconds`（`0`–`3600` 秒），节点被正式训练占用时自动删除 `Job` 并收口为 `Cleared(NodeBusy)`。
+- **双阶段超时、未运行转人工与低优先级巡检让出**：通过 `--diagnostic-start-timeout-seconds`（默认 `1800`）与 `--diagnostic-image-pull-grace-seconds`（默认 `60`）（可在 `DiagnosticProfile.startTimeoutSeconds` / `imagePullGraceSeconds` 按池覆盖）将排队/拉镜像阶段与容器启动后的执行超时 `--diagnostic-timeout-seconds`（默认 `300`，上限 `86400`）解耦。当压测因排队超时、不可调度、镜像拉取失败（`ErrImagePull`/`ImagePullBackOff`/`InvalidImageName`）、容器启动配置错误（`CreateContainerConfigError`/`StartError`）或未运行即失败时，控制器**严格保持节点原隔离态（`Report` 保持 `scclabs.dev/node-suspected`、写入 `manual-intervention-reason` 注解防重试风暴，`Verify` 保持 `node-unhealthy`，`Patrol` 保持无污点），将报告收口为 `Inconclusive` 并发出 `DiagnosticInconclusive` Event/Webhook/指标告警转人工，绝不误判为确诊**；针对 `action: Patrol` 正常占卡让出，仍可通过 `priorityClassName` 与 `pendingTimeoutSeconds`（`0`–`3600` 秒）优雅让出为 `Cleared(NodeBusy)`。
 - **多卡 NCCL 与 RDMA 增强**：按需开启 `/dev/shm` 内存盘（`diagnosticShmSize`）、RDMA 扩展资源（`diagnosticExtraResources`，逗号分隔 `k=v`）、`IPC_LOCK` 能力（`diagnosticAllowIPCLock`）、`hostNetwork`（`diagnosticHostNetwork`）与私有镜像拉取凭据（`diagnosticImagePullSecrets`）。
 - **无 Shell 直连执行**：在 `NodeHealthPolicy` 的 `DiagnosticProfile.args` 中直接声明参数列表（或提供多元素 `command`），控制器将直接执行命令而不包裹 `/bin/sh -c`，消除 Shell 注入面。
 
@@ -96,7 +97,7 @@ Safe Drain 默认关闭（`--enable-drain=false` / `controller.drain.enabled=fal
 
 配置 `--webhook-url`（`controller.webhook.url`）后，控制器以异步非阻塞有界队列（支持指数退避重试、连续失败熔断与停机有界队列排空）向外部系统推送标准 JSON 载荷：
 
-- **默认订阅事件**：`NodeQuarantined`、`QuarantineBlockedByBudget`、`DiagnosticFailed`、`NodeDrained`、`NodeDrainTimeout`、`NodeRecovered`（涵盖 L1 条件自愈、L3 `Verify` 复检通过及 L3 疑似压测通过解除 `node-suspected` 污点）、`NodeFlappingDetected`（可通过 `controller.webhook.events` 自定义过滤，另可选订阅 `NodeSuspected`）。
+- **默认订阅事件**：`NodeQuarantined`、`QuarantineBlockedByBudget`、`DiagnosticFailed`、`DiagnosticInconclusive`、`NodeDrained`、`NodeDrainTimeout`、`NodeRecovered`（涵盖 L1 条件自愈、L3 `Verify` 复检通过及 L3 疑似压测通过解除 `node-suspected` 污点）、`NodeFlappingDetected`（可通过 `controller.webhook.events` 自定义过滤，另可选订阅 `NodeSuspected`）。
 - **请求头与鉴权**：`Content-Type: application/json`、`X-NodeHealth-Event: <event>`；配置签名密钥时附加 `X-NodeHealth-Signature: sha256=<hex>`；配置 `--webhook-auth-header-file`（`controller.webhook.authHeaderSecretName`）时热加载并附加 `Authorization` 请求头。
 - **载荷字段**：包含 `cluster`（由 `controller.clusterName` 填充）、`policy`（所属节点池策略名）、`node`、`layer`、`reason`、`report`、`metric`、`message`。如需对接飞书/企微/Slack/PagerDuty，建议通过外部轻量 Webhook Adapter 转换报文格式，保持控制器与 IM 厂商协议解耦。
 
@@ -127,6 +128,7 @@ kubectl nodehealth status
 kubectl nodehealth status -l node-role.kubernetes.io/gpu=true -o json
 kubectl nodehealth verify gpu-node-01 --watch
 kubectl nodehealth patrol gpu-node-02 --reason IdlePatrol --watch
+kubectl nodehealth retry gpu-node-01 --watch
 kubectl nodehealth exempt gpu-node-01
 kubectl nodehealth report gpu-node-01 --reason NCCLTimeout --task-ref ml/job-a
 ```

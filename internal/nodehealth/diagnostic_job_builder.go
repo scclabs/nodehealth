@@ -58,6 +58,21 @@ func applyDiagnosticResourceLimits(resources *corev1.ResourceRequirements, prof 
 	}
 }
 
+func resolveDiagnosticJobDeadline(action nhv1alpha1.NodeReportAction, prof DiagnosticProfileConfig) int64 {
+	execTimeout := prof.TimeoutSeconds
+	if execTimeout <= 0 {
+		execTimeout = defaultDiagTimeoutSec
+	}
+	queueBudget := prof.StartTimeoutSeconds
+	if action == nhv1alpha1.ActionPatrol && prof.PendingTimeoutSeconds > 0 {
+		queueBudget = prof.PendingTimeoutSeconds
+	}
+	if queueBudget > 0 {
+		return min(execTimeout+queueBudget, maxDiagDeadlineSec)
+	}
+	return execTimeout
+}
+
 // buildDiagnosticJob renders a Job pinned to the target Node via required
 // NodeAffinity (rather than PodSpec.NodeName) so kube-scheduler queues the Pod
 // cleanly until existing workloads finish releasing GPUs.
@@ -73,10 +88,7 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 		}
 		containerCmd = []string{"/bin/sh", "-c", strings.Join(cmd, "\n")}
 	}
-	timeout := prof.TimeoutSeconds
-	if timeout <= 0 {
-		timeout = defaultDiagTimeoutSec
-	}
+	timeout := resolveDiagnosticJobDeadline(report.Spec.Action, prof)
 	tolerations := make([]corev1.Toleration, 0, 2+len(r.ExtraTolerationKeys))
 	tolerations = append(tolerations,
 		corev1.Toleration{Key: r.suspectedKey(), Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
@@ -216,6 +228,9 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: jobLabels,
+					Annotations: map[string]string{
+						NodeNameAnnotation: report.Spec.NodeName,
+					},
 				},
 				Spec: corev1.PodSpec{
 					PriorityClassName:            strings.TrimSpace(prof.PriorityClassName),

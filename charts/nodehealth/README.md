@@ -131,7 +131,9 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.diagnosticAcceleratorResource` | `"nvidia.com/gpu"` | 加速器设备插件资源名（如 `amd.com/gpu`） |
 | `controller.diagnosticRuntimeClassName` | `""` | 可选诊断 Pod `runtimeClassName`（如 `"nvidia"`，在 GPU 运行时非节点默认运行时必需） |
 | `controller.allowedDiagnosticImagePrefixes` | `""` | 允许的诊断镜像前缀白名单（逗号分隔） |
-| `controller.diagnosticTimeoutSeconds` | `300` | 诊断 `Job` `activeDeadlineSeconds`（上限 `86400`） |
+| `controller.diagnosticStartTimeoutSeconds` | `1800` | 诊断 `Job` 排队等待容器启动的最大秒数（`0`–`86400`，`0` 关闭独立排队超时）；超时未启动保持疑似并转人工，不得判为确诊 |
+| `controller.diagnosticImagePullGraceSeconds` | `60` | 诊断 Pod 调度后容忍 `ErrImagePull`/`ImagePullBackOff`/`RegistryUnavailable` 重试的宽限秒数（`0`–`3600`，`0` 立即失败转人工） |
+| `controller.diagnosticTimeoutSeconds` | `300` | 诊断 `Job` 容器启动后的执行超时秒数（上限 `86400`） |
 | `controller.diagnosticCPULimit` | `"2"` | 诊断容器默认 CPU 上限（`"0"` 或空关闭） |
 | `controller.diagnosticMemoryLimit` | `"2Gi"` | 诊断容器默认内存上限（`"0"` 或空关闭） |
 | `controller.diagnosticMaxCPULimit` | `"16"` | 跨所有 `NodeHealthPolicy` 的诊断容器 CPU 硬上限天花板（`"0"` 关闭上限；开启时禁止策略设 `"0"` 绕过） |
@@ -170,7 +172,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.webhook.secretKey` | `"secret"` | Secret 中保存签名密钥的键名 |
 | `controller.webhook.authHeaderSecretName` | `""` | 可选 `Authorization` 请求头 Secret 名称（只读挂载，支持热轮换） |
 | `controller.webhook.authHeaderSecretKey` | `"authorization"` | Secret 中保存 `Authorization` 值的键名 |
-| `controller.webhook.events` | `""` | 订阅事件列表（默认含隔离/熔断/诊断失败/驱逐/驱逐超时/恢复/震荡事件） |
+| `controller.webhook.events` | `""` | 订阅事件列表（默认含隔离/熔断/诊断失败/诊断未执行转人工/驱逐/驱逐超时/恢复/震荡事件） |
 | `controller.webhook.timeout` | `"5s"` | 单次 Webhook 请求超时 |
 
 ## 相关文档

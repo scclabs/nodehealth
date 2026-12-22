@@ -255,6 +255,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 	// Touch labeled metrics so every registered MetricFamily is emitted on Gather.
 	BudgetBlocksByLayerTotal.WithLabelValues("L1", "total").Add(0)
 	DiagnosticsTotal.WithLabelValues("cleared").Add(0)
+	DiagnosticInconclusiveTotal.WithLabelValues("image_pull_failed").Add(0)
 	QuarantineActionsTotal.WithLabelValues("L1", "quarantine", "GPUXidError", "false").Add(0)
 	DiagnosticDurationSeconds.WithLabelValues("cleared").Observe(0)
 	ReportsGCTotal.WithLabelValues("Cleared").Add(0)
@@ -270,6 +271,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 		BudgetBlocksTotal,
 		BudgetBlocksByLayerTotal,
 		DiagnosticsTotal,
+		DiagnosticInconclusiveTotal,
 		QuarantineActionsTotal,
 		DiagnosticDurationSeconds,
 		ReportsGCTotal,
@@ -332,6 +334,7 @@ func TestCollectorPerPoolAndReportStatsProvider(t *testing.T) {
 			nhv1alpha1.ReportPhaseDiagnosing:         3,
 			nhv1alpha1.ReportPhaseCleared:            4,
 			nhv1alpha1.ReportPhaseConfirmedUnhealthy: 5,
+			nhv1alpha1.ReportPhaseInconclusive:       2,
 		},
 	}
 

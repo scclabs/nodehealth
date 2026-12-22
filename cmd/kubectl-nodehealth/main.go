@@ -131,12 +131,15 @@ func run(
 		return runVerify(ctx, cl, subArgs, stdout, stderr, nowFn)
 	case "patrol":
 		return runPatrol(ctx, cl, subArgs, stdout, stderr, nowFn)
+	case "retry":
+		return runRetry(ctx, cl, subArgs, stdout, stderr, nowFn)
 	case "exempt":
 		return runExempt(ctx, cl, subArgs, stdout, stderr)
 	case "report":
 		return runReport(ctx, cl, subArgs, stdout, stderr, nowFn)
 	default:
-		return fmt.Errorf("unknown subcommand %q (supported: status, verify, patrol, exempt, report, version)", subcmd)
+		return fmt.Errorf(
+			"unknown subcommand %q (supported: status, verify, patrol, retry, exempt, report, version)", subcmd)
 	}
 }
 
@@ -147,6 +150,7 @@ Commands:
   status   Show NodeHealthPolicy pool budgets and quarantined/exempt Nodes
   verify   Create an action=Verify NodeReport for a repaired Node
   patrol   Create an action=Patrol NodeReport for a healthy idle Node
+  retry    Clear manual-intervention hold on a suspected Node and re-run diagnostics
   exempt   Add or remove nodehealth.scclabs.dev/exempt=true on a Node
   report   Create a manual Suspected or Confirmed NodeReport
   version  Print build version information
@@ -166,13 +170,14 @@ type statusPolicySummary struct {
 }
 
 type statusNodeSummary struct {
-	Node          string `json:"node"`
-	State         string `json:"state"`
-	Reason        string `json:"reason,omitempty"`
-	Source        string `json:"source,omitempty"`
-	DrainState    string `json:"drainState,omitempty"`
-	Exempt        bool   `json:"exempt"`
-	QuarantinedAt string `json:"quarantinedAt,omitempty"`
+	Node               string `json:"node"`
+	State              string `json:"state"`
+	Reason             string `json:"reason,omitempty"`
+	Source             string `json:"source,omitempty"`
+	ManualIntervention string `json:"manualIntervention,omitempty"`
+	DrainState         string `json:"drainState,omitempty"`
+	Exempt             bool   `json:"exempt"`
+	QuarantinedAt      string `json:"quarantinedAt,omitempty"`
 }
 
 type statusOutput struct {
@@ -298,7 +303,8 @@ func collectStatusNodes(
 			isUnhealthy := nodehealth.HasTaint(n, unhealthyKey)
 			isSuspected := nodehealth.HasTaint(n, suspectedKey)
 			isExempt := nodehealth.IsExemptNode(n)
-			if !isUnhealthy && !isSuspected && !isExempt {
+			manualReason := nodehealth.ManualInterventionReason(n)
+			if !isUnhealthy && !isSuspected && !isExempt && manualReason == "" {
 				continue
 			}
 			state := "healthy"
@@ -311,13 +317,14 @@ func collectStatusNodes(
 				state = "suspected"
 			}
 			out = append(out, statusNodeSummary{
-				Node:          n.Name,
-				State:         state,
-				Reason:        n.Annotations[nodehealth.QuarantineReasonAnnotation],
-				Source:        n.Annotations[nodehealth.QuarantineSourceAnnotation],
-				DrainState:    n.Annotations[nodehealth.DrainStateAnnotation],
-				Exempt:        isExempt,
-				QuarantinedAt: n.Annotations[nodehealth.QuarantinedAtAnnotation],
+				Node:               n.Name,
+				State:              state,
+				Reason:             n.Annotations[nodehealth.QuarantineReasonAnnotation],
+				Source:             n.Annotations[nodehealth.QuarantineSourceAnnotation],
+				ManualIntervention: manualReason,
+				DrainState:         n.Annotations[nodehealth.DrainStateAnnotation],
+				Exempt:             isExempt,
+				QuarantinedAt:      n.Annotations[nodehealth.QuarantinedAtAnnotation],
 			})
 		}
 		if nodes.Continue == "" {
@@ -343,13 +350,14 @@ func renderStatusTable(stdout io.Writer, result statusOutput) {
 
 	_, _ = fmt.Fprintln(stdout, "\nQUARANTINED / EXEMPT NODES")
 	nw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(nw, "NODE\tSTATE\tREASON\tSOURCE\tDRAIN_STATE\tEXEMPT\tQUARANTINED_AT")
+	_, _ = fmt.Fprintln(nw, "NODE\tSTATE\tREASON\tSOURCE\tMANUAL_INTERVENTION\tDRAIN_STATE\tEXEMPT\tQUARANTINED_AT")
 	for _, n := range result.Nodes {
-		_, _ = fmt.Fprintf(nw, "%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
+		_, _ = fmt.Fprintf(nw, "%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
 			n.Node,
 			n.State,
 			dashIfEmpty(n.Reason),
 			dashIfEmpty(n.Source),
+			dashIfEmpty(n.ManualIntervention),
 			dashIfEmpty(n.DrainState),
 			n.Exempt,
 			dashIfEmpty(n.QuarantinedAt),
@@ -431,8 +439,83 @@ func runActionDiagnostic(
 	if !*watch {
 		return nil
 	}
+	return watchReport(ctx, cl, rep.Name, actionLabel, noun, *timeout, stdout, stderr)
+}
 
-	watchCtx, cancel := context.WithTimeout(ctx, *timeout)
+func runRetry(
+	ctx context.Context,
+	cl client.Client,
+	args []string,
+	stdout, stderr io.Writer,
+	nowFn func() time.Time,
+) error {
+	fs := flag.NewFlagSet("retry", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	reason := fs.String("reason", "ManualRetry", "Diagnostic retry reason.")
+	source := fs.String("source", "kubectl-nodehealth", "Report source label.")
+	unhealthyKey := fs.String("unhealthy-taint-key", nodehealth.DefaultUnhealthyTaintKey, "Unhealthy taint key.")
+	watch := fs.Bool("watch", false, "Wait until the retry NodeReport reaches a terminal phase.")
+	timeout := fs.Duration("timeout", 10*time.Minute, "Maximum wait time when --watch is enabled.")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: kubectl nodehealth retry [flags] <node-name>")
+	}
+	nodeName := fs.Arg(0)
+	if errs := validation.IsDNS1123Subdomain(nodeName); len(errs) > 0 {
+		return fmt.Errorf("invalid node name %q: %s", nodeName, strings.Join(errs, "; "))
+	}
+
+	var node corev1.Node
+	if err := cl.Get(ctx, types.NamespacedName{Name: nodeName}, &node); err != nil {
+		return fmt.Errorf("get Node %s: %w", nodeName, err)
+	}
+	if nodehealth.HasTaint(&node, *unhealthyKey) {
+		return fmt.Errorf(
+			"node %s holds permanent taint %s; use 'kubectl nodehealth verify %s' instead",
+			nodeName, *unhealthyKey, nodeName)
+	}
+
+	orig := node.DeepCopy()
+	if nodehealth.ClearManualInterventionAnnotation(&node) {
+		if err := cl.Patch(ctx, &node, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
+			return fmt.Errorf("clear manual-intervention annotation on Node %s: %w", nodeName, err)
+		}
+		_, _ = fmt.Fprintf(stdout, "Cleared %s from node %s\n", nodehealth.ManualInterventionAnnotation, nodeName)
+	}
+
+	ts := strconv.FormatInt(nowFn().Unix(), 36)
+	repName := nodehealth.FormatReportName("retry", nodeName, ts)
+	rep := &nhv1alpha1.NodeReport{
+		Name: repName,
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName:       nodeName,
+			Action:         nhv1alpha1.ActionReport,
+			Severity:       nhv1alpha1.SeverityConfirmed,
+			SkipDiagnostic: false,
+			Reason:         strings.TrimSpace(*reason),
+			Source:         strings.TrimSpace(*source),
+		},
+	}
+	if err := cl.Create(ctx, rep); err != nil {
+		return fmt.Errorf("create retry NodeReport: %w", err)
+	}
+	_, _ = fmt.Fprintf(stdout, "Created Retry NodeReport %s for node %s\n", rep.Name, nodeName)
+	if !*watch {
+		return nil
+	}
+	return watchReport(ctx, cl, rep.Name, "Retry", "diagnostic retry", *timeout, stdout, stderr)
+}
+
+func watchReport(
+	ctx context.Context,
+	cl client.Client,
+	repName, actionLabel, noun string,
+	timeout time.Duration,
+	stdout, stderr io.Writer,
+) error {
+	watchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -440,11 +523,11 @@ func runActionDiagnostic(
 	var lastPhase nhv1alpha1.NodeReportPhase
 	for {
 		var cur nhv1alpha1.NodeReport
-		if err := cl.Get(watchCtx, types.NamespacedName{Name: rep.Name}, &cur); err != nil {
+		if err := cl.Get(watchCtx, types.NamespacedName{Name: repName}, &cur); err != nil {
 			if apierrors.IsNotFound(err) || watchCtx.Err() != nil {
-				return fmt.Errorf("get NodeReport %s: %w", rep.Name, err)
+				return fmt.Errorf("get NodeReport %s: %w", repName, err)
 			}
-			_, _ = fmt.Fprintf(stderr, "Warning: transient error polling NodeReport %s: %v\n", rep.Name, err)
+			_, _ = fmt.Fprintf(stderr, "Warning: transient error polling NodeReport %s: %v\n", repName, err)
 		} else {
 			if cur.Status.Phase != lastPhase && cur.Status.Phase != "" {
 				lastPhase = cur.Status.Phase
@@ -462,7 +545,7 @@ func runActionDiagnostic(
 		}
 		select {
 		case <-watchCtx.Done():
-			return fmt.Errorf("timed out waiting for %s NodeReport %s: %w", actionLabel, rep.Name, watchCtx.Err())
+			return fmt.Errorf("timed out waiting for %s NodeReport %s: %w", actionLabel, repName, watchCtx.Err())
 		case <-ticker.C:
 		}
 	}

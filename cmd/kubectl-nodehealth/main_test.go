@@ -45,7 +45,12 @@ const (
 	cmdExempt      = "exempt"
 	cmdVerify      = "verify"
 	cmdPatrol      = "patrol"
+	cmdRetry       = "retry"
 	cmdReport      = "report"
+	flagWatch      = "--watch"
+	flagTimeout    = "--timeout"
+	watchTimeout10 = "10s"
+	testNodeGPU03  = "gpu-03"
 	testPolicyH100 = "h100-pool"
 )
 
@@ -309,7 +314,7 @@ func TestKubectlPluginInterspersedJSONLongNameAndWatchRetry(t *testing.T) {
 		flakyFactory := func(_, _ string) (client.Client, error) { return flakyClient, nil }
 
 		var out, errBuf bytes.Buffer
-		if err := run(context.Background(), []string{cmdVerify, testNodeGPU01, "--watch", "--timeout", "10s"},
+		if err := run(context.Background(), []string{cmdVerify, testNodeGPU01, flagWatch, flagTimeout, watchTimeout10},
 			flakyFactory, &out, &errBuf, nowFn); err != nil {
 			t.Fatalf("verify --watch failed after transient error: %v", err)
 		}
@@ -350,35 +355,135 @@ func TestKubectlPluginInterspersedJSONLongNameAndWatchRetry(t *testing.T) {
 	})
 
 	t.Run("patrol --watch returns error when phase is ConfirmedUnhealthy", func(t *testing.T) {
-		failClient := fake.NewClientBuilder().
-			WithScheme(buildScheme()).
-			WithStatusSubresource(&nhv1alpha1.NodeReport{}).
-			WithInterceptorFuncs(interceptor.Funcs{
-				Get: func(
-					ctx context.Context,
-					c client.WithWatch,
-					key client.ObjectKey,
-					obj client.Object,
-					opts ...client.GetOption,
-				) error {
-					if err := c.Get(ctx, key, obj, opts...); err != nil {
-						return err
-					}
-					if rep, ok := obj.(*nhv1alpha1.NodeReport); ok {
-						rep.Status.Phase = nhv1alpha1.ReportPhaseConfirmedUnhealthy
-						rep.Status.Message = "patrol failed"
-					}
-					return nil
-				},
-			}).
-			Build()
-		failFactory := func(_, _ string) (client.Client, error) { return failClient, nil }
-
+		failFactory := watchPhaseFactory(nhv1alpha1.ReportPhaseConfirmedUnhealthy, "patrol failed")
 		var out, errBuf bytes.Buffer
-		err := run(context.Background(), []string{cmdPatrol, testNodeGPU02, "--watch", "--timeout", "10s"},
+		err := run(context.Background(), []string{cmdPatrol, testNodeGPU02, flagWatch, flagTimeout, watchTimeout10},
 			failFactory, &out, &errBuf, nowFn)
 		if err == nil || !strings.Contains(err.Error(), "patrol ended in phase ConfirmedUnhealthy") {
 			t.Fatalf("expected ConfirmedUnhealthy patrol error, got: %v", err)
+		}
+	})
+}
+
+func watchPhaseFactory(phase nhv1alpha1.NodeReportPhase, message string) clientFactory {
+	cl := fake.NewClientBuilder().
+		WithScheme(buildScheme()).
+		WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(
+				ctx context.Context,
+				c client.WithWatch,
+				key client.ObjectKey,
+				obj client.Object,
+				opts ...client.GetOption,
+			) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				if rep, ok := obj.(*nhv1alpha1.NodeReport); ok {
+					rep.Status.Phase = phase
+					rep.Status.Message = message
+				}
+				return nil
+			},
+		}).
+		Build()
+	return func(_, _ string) (client.Client, error) { return cl, nil }
+}
+
+func TestKubectlPluginRetryAndInconclusiveWatch(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	node1 := &corev1.Node{
+		Name: testNodeGPU01,
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{
+				Key:    nodehealth.DefaultUnhealthyTaintKey,
+				Value:  nodehealth.TaintValueTrue,
+				Effect: corev1.TaintEffectNoSchedule,
+			}},
+		},
+	}
+
+	t.Run("status surfaces manualIntervention and retry clears hold and creates report", func(t *testing.T) {
+		suspectedNode := &corev1.Node{
+			Name: testNodeGPU03,
+			Annotations: map[string]string{
+				nodehealth.QuarantineReasonAnnotation:   "NCCLTimeout",
+				nodehealth.ManualInterventionAnnotation: nodehealth.ReasonDiagnosticImagePullFailed,
+			},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{{
+					Key:    nodehealth.DefaultSuspectedTaintKey,
+					Value:  nodehealth.TaintValueTrue,
+					Effect: corev1.TaintEffectNoSchedule,
+				}},
+			},
+		}
+		retryClient := fake.NewClientBuilder().
+			WithScheme(buildScheme()).
+			WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+			WithObjects(node1, suspectedNode).
+			Build()
+		retryFactory := func(_, _ string) (client.Client, error) { return retryClient, nil }
+
+		var out, errBuf bytes.Buffer
+		if err := run(context.Background(), []string{cmdStatus, "-o", "json"},
+			retryFactory, &out, &errBuf, nowFn); err != nil {
+			t.Fatalf("status json failed: %v", err)
+		}
+		var decoded statusOutput
+		if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
+			t.Fatalf("unmarshal status json: %v", err)
+		}
+		found := false
+		for _, n := range decoded.Nodes {
+			if n.Node == testNodeGPU03 && n.ManualIntervention == nodehealth.ReasonDiagnosticImagePullFailed {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected %s manualIntervention in status output, got %+v", testNodeGPU03, decoded.Nodes)
+		}
+
+		// Retry on unhealthy node should direct operator to verify.
+		out.Reset()
+		if err := run(context.Background(), []string{cmdRetry, testNodeGPU01},
+			retryFactory, &out, &errBuf, nowFn); err == nil || !strings.Contains(err.Error(), "verify") {
+			t.Fatalf("expected error directing to verify for unhealthy node, got: %v", err)
+		}
+
+		// Retry on suspected node clears annotation and submits diagnostic NodeReport.
+		out.Reset()
+		if err := run(context.Background(), []string{cmdRetry, testNodeGPU03, flagReason, "ImageFixed"},
+			retryFactory, &out, &errBuf, nowFn); err != nil {
+			t.Fatalf("retry failed: %v", err)
+		}
+		var updatedNode corev1.Node
+		if err := retryClient.Get(context.Background(), types.NamespacedName{Name: testNodeGPU03}, &updatedNode); err != nil {
+			t.Fatal(err)
+		}
+		if nodehealth.NeedsManualIntervention(&updatedNode) {
+			t.Fatalf("expected manual intervention annotation cleared, got %v", updatedNode.Annotations)
+		}
+		var reps nhv1alpha1.NodeReportList
+		if err := retryClient.List(context.Background(), &reps); err != nil {
+			t.Fatal(err)
+		}
+		if len(reps.Items) != 1 || reps.Items[0].Spec.Severity != nhv1alpha1.SeverityConfirmed ||
+			reps.Items[0].Spec.SkipDiagnostic || reps.Items[0].Spec.Reason != "ImageFixed" {
+			t.Fatalf("unexpected retry NodeReports: %+v", reps.Items)
+		}
+	})
+
+	t.Run("verify --watch exits immediately on Inconclusive phase", func(t *testing.T) {
+		incFactory := watchPhaseFactory(nhv1alpha1.ReportPhaseInconclusive, "image pull failed")
+		var out, errBuf bytes.Buffer
+		err := run(context.Background(), []string{cmdVerify, testNodeGPU01, flagWatch, flagTimeout, watchTimeout10},
+			incFactory, &out, &errBuf, nowFn)
+		if err == nil || !strings.Contains(err.Error(), "verification ended in phase Inconclusive") {
+			t.Fatalf("expected Inconclusive error, got: %v", err)
 		}
 	})
 }
