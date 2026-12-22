@@ -424,15 +424,16 @@ func main() {
 	policyStore := nodehealth.NewPolicyStore(defaultPolicy, poolTracker)
 	policyStore.SetShard(parsed.shard)
 	policyStore.SetSecurityConfig(nodehealth.PolicySecurityConfig{
-		AllowHostNetwork:     cfg.diagnosticHostNetwork,
-		AllowIPCLock:         cfg.diagnosticAllowIPCLock,
-		EnableDrain:          cfg.enableDrain,
-		RequireRunAsNonRoot:  cfg.diagnosticRunAsNonRoot,
-		MaxCPULimit:          strings.TrimSpace(cfg.diagnosticMaxCPULimit),
-		MaxMemoryLimit:       strings.TrimSpace(cfg.diagnosticMaxMemoryLimit),
-		MaxTmpSizeLimit:      strings.TrimSpace(cfg.diagnosticMaxTmpSizeLimit),
-		MaxShmSize:           strings.TrimSpace(cfg.diagnosticMaxShmSize),
-		AllowedImagePrefixes: parsed.allowedImagePrefixes,
+		AllowHostNetwork:        cfg.diagnosticHostNetwork,
+		AllowIPCLock:            cfg.diagnosticAllowIPCLock,
+		EnableDrain:             cfg.enableDrain,
+		RequireRunAsNonRoot:     cfg.diagnosticRunAsNonRoot,
+		MaxCPULimit:             strings.TrimSpace(cfg.diagnosticMaxCPULimit),
+		MaxMemoryLimit:          strings.TrimSpace(cfg.diagnosticMaxMemoryLimit),
+		MaxTmpSizeLimit:         strings.TrimSpace(cfg.diagnosticMaxTmpSizeLimit),
+		MaxShmSize:              strings.TrimSpace(cfg.diagnosticMaxShmSize),
+		AllowedImagePrefixes:    parsed.allowedImagePrefixes,
+		AllowedHostPathPrefixes: parsed.allowedHostPathPrefixes,
 	})
 	reportTracker := nodehealth.NewReportTracker()
 	reportTracker.SetShard(parsed.shard)

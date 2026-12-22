@@ -160,11 +160,16 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 		if notExec, res := classifyFailedDiagnosticJob(report, job, pods, now); notExec {
 			return r.finishDiagnosticInconclusive(ctx, report, beforeStatus, node, eff, job, res, false, now)
 		}
+		failedMetric, failedMetrics := r.collectDiagnosticMetricsBestEffort(ctx, job.Namespace, job.Name, pods)
+		if len(failedMetrics) > 0 {
+			report.Status.Metric = failedMetric //nolint:staticcheck // Backward-compatible v1alpha1 mirror of Metrics[last].
+			report.Status.Metrics = failedMetrics
+		}
 		msg := fmt.Sprintf("Diagnostic job %s/%s failed; node permanently quarantined", job.Namespace, job.Name)
 		if report.Spec.Action == nhv1alpha1.ActionPatrol {
 			msg = fmt.Sprintf("Patrol diagnostic job %s/%s failed; node permanently quarantined", job.Namespace, job.Name)
 		}
-		return r.handleDiagnosticExecutionFailed(ctx, report, beforeStatus, node, eff, job, "DiagnosticFailed", msg, now)
+		return r.handleDiagnosticExecutionFailed(ctx, report, beforeStatus, node, eff, job, "DiagnosticFailed", msg, failedMetric, now)
 	}
 
 	return r.applyDiagnosticVerdict(ctx, report, beforeStatus, node, job, eff, prof, now)
@@ -220,8 +225,13 @@ func (r *NodeReportReconciler) reconcileActiveDiagnosticJob(
 		execTimeout := effectiveExecTimeout(prof)
 		elapsed := now.Sub(report.Status.DiagnosticStartedAt.Time)
 		if elapsed >= execTimeout {
+			failedMetric, failedMetrics := r.collectDiagnosticMetricsBestEffort(ctx, job.Namespace, job.Name, pods)
 			if err := r.deleteDiagnosticJob(ctx, node.Name, job); err != nil {
 				return ctrl.Result{}, err
+			}
+			if len(failedMetrics) > 0 {
+				report.Status.Metric = failedMetric //nolint:staticcheck // Backward-compatible v1alpha1 mirror of Metrics[last].
+				report.Status.Metrics = failedMetrics
 			}
 			msg := fmt.Sprintf("Diagnostic job %s/%s exceeded execution timeout (%s) after starting; node permanently quarantined",
 				job.Namespace, job.Name, execTimeout)
@@ -229,7 +239,7 @@ func (r *NodeReportReconciler) reconcileActiveDiagnosticJob(
 				msg = fmt.Sprintf("Patrol diagnostic job %s/%s exceeded execution timeout (%s) after starting; node permanently quarantined",
 					job.Namespace, job.Name, execTimeout)
 			}
-			return r.handleDiagnosticExecutionFailed(ctx, report, beforeStatus, node, eff, job, ReasonDiagnosticExecutionTimeout, msg, now)
+			return r.handleDiagnosticExecutionFailed(ctx, report, beforeStatus, node, eff, job, ReasonDiagnosticExecutionTimeout, msg, failedMetric, now)
 		}
 		requeue = min(requeue, execTimeout-elapsed)
 		report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
@@ -297,10 +307,11 @@ func (r *NodeReportReconciler) handleDiagnosticExecutionFailed(
 	eff ResolvedPolicy,
 	job *batchv1.Job,
 	condReason, msg string,
+	failedMetric *nhv1alpha1.DiagnosticMetric,
 	now time.Time,
 ) (ctrl.Result, error) {
 	if report.Spec.Action == nhv1alpha1.ActionPatrol {
-		return r.escalatePatrolFailure(ctx, report, beforeStatus, node, eff, condReason, msg, nil, job, now)
+		return r.escalatePatrolFailure(ctx, report, beforeStatus, node, eff, condReason, msg, failedMetric, job, now)
 	}
 	isVerify := report.Spec.Action == nhv1alpha1.ActionVerify
 	if !isVerify {
@@ -321,6 +332,7 @@ func (r *NodeReportReconciler) handleDiagnosticExecutionFailed(
 		Layer:     "L3",
 		Reason:    report.Spec.Reason,
 		Report:    report.Name,
+		Metric:    failedMetric,
 		Message:   msg,
 	})
 	return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, condReason, msg, now, !isVerify)

@@ -148,6 +148,7 @@ spec:
 | `memoryLimit` | 覆盖诊断容器内存上限（如 `"16Gi"`）；留空继承全局 `--diagnostic-memory-limit`，受 `--diagnostic-max-memory-limit` 硬天花板约束（开启天花板时禁止设 `"0"` 绕过） |
 | `tmpSizeLimit` | 可写 `/tmp` `EmptyDir` 卷容量上限（默认 `"256Mi"`，`"0"` 禁用 `/tmp` 挂载），受 `--diagnostic-max-tmp-size-limit` 硬天花板约束 |
 | `shmSize` | `/dev/shm` 内存盘上限（如 `4Gi`），受 `--diagnostic-max-shm-size` 硬天花板约束 |
+| `storageTestPath` | 可选宿主机存储压测目录（规范非根绝对路径，按 `HostPathDirectory` 挂载并自动注入 `DIAG_STORAGE_PATH` 环境变量）；必须命中全局 `--allowed-diagnostic-hostpath-prefixes` 白名单（默认空即禁用） |
 | `env` | 注入诊断容器的纯字面量环境变量映射（最多 32 项，如 `NCCL_IB_HCA`、`NCCL_DEBUG`） |
 | `extraResources` | 附加扩展资源映射（最多 16 项，如 `rdma/rdma_shared_device_a: "1"`；若指定 `cpu`/`memory` 同样受全局天花板约束） |
 | `allowIPCLock` | 是否授予 `IPC_LOCK` 能力（RDMA/InfiniBand 压测按需开启，受全局上限约束） |

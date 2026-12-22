@@ -1,15 +1,25 @@
 # Production NodeHealthPolicy example for an 8xGPU + RDMA training pool
-# integrating Layer 1 (scclabs/nodehealth) with Layer 2 (scclabs/training).
+# integrating Layer 1 (scclabs/nodehealth) with Layer 2 (scclabs/training) and
+# the multi-dimensional nodehealth-diag benchmark suite (DCGM, nvbandwidth,
+# BF16 GEMM + SDC, nccl-tests, perftest GPUDirect RDMA, STREAM, optional fio).
 #
-# Recommended NodeHealth Helm Event Bridge settings for multi-tenant training clusters:
+# Recommended NodeHealth Helm settings for multi-tenant GPU/RDMA clusters:
 #   controller:
 #     eventBridge:
 #       enabled: true
 #       allowedControllers: "training"
 #       allowedKinds: "TrainTask"
 #       maxAge: "30m"
+#     diagnosticCPULimit: "8"
+#     diagnosticMemoryLimit: "16Gi"
+#     diagnosticMaxCPULimit: "32"
+#     diagnosticMaxMemoryLimit: "64Gi"
+#     diagnosticMaxShmSize: "16Gi"
 #     diagnosticAllowIPCLock: true
 #     diagnosticHostNetwork: true
+#     allowedDiagnosticImagePrefixes: "registry.example.com/scclabs/nodehealth-diag"
+#     # Optional: enable only if onboarding-full-verify uses storageTestPath (fio)
+#     # allowedDiagnosticHostPathPrefixes: "/mnt/training-shared"
 #
 # Recommended scclabs/training Helm alignment (NEVER include node-suspected):
 #   controller:
@@ -48,78 +58,212 @@ spec:
     flappingWindow: 24h
     maxDiagnosticsPerWindow: 3
   diagnostics:
-    defaultProfile: gpu-dcgm-nccl
+    defaultProfile: gpu-deep-verify
     profiles:
-      # 1. Idle-pool proactive patrol (1-3 min, low-priority, yields cleanly as
+      # 1. Idle-pool proactive patrol (2-3 min, low-priority, yields cleanly as
       #    Cleared(NodeBusy) after 90s Pending if formal training occupies GPUs).
       - name: idle-patrol
         matchReasons:
           - IdlePatrol
-        image: registry.example.com/nodehealth-diag:v1.0
-        command:
-          - /opt/diag/run_idle_patrol.sh
+        image: registry.example.com/scclabs/nodehealth-diag:v1.0.0
+        command: ["/opt/diag/bin/diag-runner.sh"]
+        args: ["--suite", "idle-patrol"]
         gpuCount: 8
+        cpuLimit: "8"
+        memoryLimit: "16Gi"
         extraResources:
           rdma/hca: "8"
         allowIPCLock: true
         shmSize: "8Gi"
+        tmpSizeLimit: "1Gi"
         priorityClassName: nodehealth-patrol-low
         pendingTimeoutSeconds: 90
-        timeoutSeconds: 180
+        timeoutSeconds: 240
         metricRules:
           - name: dcgm_diag_pass
             operator: eq
             threshold: "1"
+          - name: hbm_min_bw_gbps
+            operator: gte
+            threshold: "2600"
+          - name: pcie_h2d_min_bw_gbps
+            operator: gte
+            threshold: "45"
+          - name: gemm_min_tflops
+            operator: gte
+            threshold: "650"
+          - name: gemm_skew_pct
+            operator: lte
+            threshold: "8"
+          - name: gemm_sdc_errors
+            operator: eq
+            threshold: "0"
+          - name: nccl_allreduce_busbw_gbps
+            operator: gte
+            threshold: "330"
           - name: rdma_active_ports
             operator: gte
             threshold: "8"
-          - name: nccl_allreduce_busbw_gbps
+          - name: rdma_min_rate_gbps
             operator: gte
-            threshold: "300"
+            threshold: "400"
 
-      # 2. Deep GPU/storage hardware verification (routes training preflight
-      #    hardware/storage faults, runtime suspected faults, and verify actions).
-      - name: gpu-dcgm-nccl
+      # 2. Deep GPU hardware/compute/interconnect verification (5-8 min).
+      - name: gpu-deep-verify
         matchReasons:
           - PreflightHardwareFault
-          - PreflightStorageFault
           - SuspectedHardwareOrCommFault
-          - OnboardingVerify
           - ScheduledVerify
-        image: registry.example.com/nodehealth-diag:v1.0
-        command:
-          - /opt/diag/run_gpu_deep.sh
+        image: registry.example.com/scclabs/nodehealth-diag:v1.0.0
+        command: ["/opt/diag/bin/diag-runner.sh"]
+        args: ["--suite", "gpu-deep-verify"]
         gpuCount: 8
+        cpuLimit: "16"
+        memoryLimit: "32Gi"
         shmSize: "8Gi"
-        timeoutSeconds: 360
+        tmpSizeLimit: "1Gi"
+        env:
+          DCGM_MODE: "strict"
+        timeoutSeconds: 600
         metricRules:
           - name: dcgm_diag_pass
             operator: eq
             threshold: "1"
+          - name: hbm_min_bw_gbps
+            operator: gte
+            threshold: "2600"
+          - name: pcie_h2d_min_bw_gbps
+            operator: gte
+            threshold: "45"
+          - name: pcie_d2h_min_bw_gbps
+            operator: gte
+            threshold: "45"
+          - name: p2p_min_bw_gbps
+            operator: gte
+            threshold: "340"
+          - name: gemm_min_tflops
+            operator: gte
+            threshold: "650"
+          - name: gemm_skew_pct
+            operator: lte
+            threshold: "8"
+          - name: gemm_sdc_errors
+            operator: eq
+            threshold: "0"
+          - name: gpu_max_temp_c
+            operator: lte
+            threshold: "83"
           - name: nccl_allreduce_busbw_gbps
+            operator: gte
+            threshold: "330"
+          - name: nccl_alltoall_busbw_gbps
             operator: gte
             threshold: "300"
 
-      # 3. RDMA / collective fabric verification (routes training preflight
-      #    communication faults and NCCL timeouts).
+      # 3. RDMA / collective fabric verification (3-5 min).
       - name: rdma-fabric-check
         matchReasons:
           - PreflightCommFault
           - NCCLTimeout
-        image: registry.example.com/nodehealth-diag:v1.0
-        command:
-          - /opt/diag/run_rdma_diag.sh
+        image: registry.example.com/scclabs/nodehealth-diag:v1.0.0
+        command: ["/opt/diag/bin/diag-runner.sh"]
+        args: ["--suite", "rdma-fabric-check"]
         gpuCount: 8
+        cpuLimit: "16"
+        memoryLimit: "32Gi"
         extraResources:
           rdma/hca: "8"
         allowIPCLock: true
         hostNetwork: true
         shmSize: "8Gi"
-        timeoutSeconds: 240
+        env:
+          RDMA_TEST_MODE: "loopback"
+          RDMA_USE_CUDA: "strict"
+          NCCL_IB_DISABLE: "0"
+        timeoutSeconds: 360
         metricRules:
           - name: rdma_active_ports
             operator: gte
             threshold: "8"
           - name: rdma_min_rate_gbps
             operator: gte
-            threshold: "200"
+            threshold: "400"
+          - name: rdma_min_bw_gbps
+            operator: gte
+            threshold: "340"
+          - name: rdma_max_lat_us
+            operator: lte
+            threshold: "6.0"
+          - name: rdma_err_delta
+            operator: lte
+            threshold: "0"
+          - name: nccl_rdma_loopback_busbw_gbps
+            operator: gte
+            threshold: "160"
+
+      # 4. Full onboarding / post-repair acceptance suite (12-20 min, incl. STREAM).
+      - name: onboarding-full-verify
+        matchReasons:
+          - OnboardingVerify
+          - PostRepairVerify
+          - PreflightStorageFault
+        image: registry.example.com/scclabs/nodehealth-diag:v1.0.0
+        command: ["/opt/diag/bin/diag-runner.sh"]
+        args: ["--suite", "onboarding-full-verify"]
+        gpuCount: 8
+        cpuLimit: "32"
+        memoryLimit: "64Gi"
+        extraResources:
+          rdma/hca: "8"
+        allowIPCLock: true
+        hostNetwork: true
+        shmSize: "16Gi"
+        tmpSizeLimit: "2Gi"
+        env:
+          DCGM_MODE: "strict"
+          RDMA_TEST_MODE: "loopback"
+          RDMA_USE_CUDA: "strict"
+        timeoutSeconds: 1500
+        metricRules:
+          - name: dcgm_diag_pass
+            operator: eq
+            threshold: "1"
+          - name: hbm_min_bw_gbps
+            operator: gte
+            threshold: "2600"
+          - name: pcie_h2d_min_bw_gbps
+            operator: gte
+            threshold: "45"
+          - name: pcie_d2h_min_bw_gbps
+            operator: gte
+            threshold: "45"
+          - name: p2p_min_bw_gbps
+            operator: gte
+            threshold: "340"
+          - name: gemm_min_tflops
+            operator: gte
+            threshold: "650"
+          - name: gemm_skew_pct
+            operator: lte
+            threshold: "8"
+          - name: gemm_sdc_errors
+            operator: eq
+            threshold: "0"
+          - name: gpu_thermal_throttle_count
+            operator: eq
+            threshold: "0"
+          - name: nccl_allreduce_busbw_gbps
+            operator: gte
+            threshold: "330"
+          - name: nccl_alltoall_busbw_gbps
+            operator: gte
+            threshold: "300"
+          - name: rdma_min_bw_gbps
+            operator: gte
+            threshold: "340"
+          - name: rdma_err_delta
+            operator: lte
+            threshold: "0"
+          - name: host_mem_bw_gbps
+            operator: gte
+            threshold: "160"

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"path"
 	"strconv"
 	"strings"
 
@@ -221,6 +222,70 @@ func MatchesAllowedImagePrefix(image string, prefixes []string) bool {
 		}
 		next := image[len(p)]
 		if next == '/' || next == ':' || next == '@' {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateDiagnosticHostPath checks that p is a clean, non-root absolute path
+// free of whitespace, control characters, and traversal segments.
+func ValidateDiagnosticHostPath(p string) error {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return fmt.Errorf("diagnostic hostPath must not be empty")
+	}
+	if trimmed != p {
+		return fmt.Errorf("diagnostic hostPath %q must not have leading or trailing whitespace", p)
+	}
+	for i := range len(trimmed) {
+		c := trimmed[i]
+		if c <= 0x20 || c >= 0x7f {
+			return fmt.Errorf("diagnostic hostPath %q contains invalid whitespace or control character", p)
+		}
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("diagnostic hostPath %q must be an absolute path", p)
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "/" {
+		return fmt.Errorf("diagnostic hostPath %q must not be the root directory", p)
+	}
+	if cleaned != trimmed {
+		return fmt.Errorf("diagnostic hostPath %q must be a clean canonical path (got %q)", p, cleaned)
+	}
+	return nil
+}
+
+// ValidateAllowedHostPathPrefix validates one --allowed-diagnostic-hostpath-prefixes
+// entry, allowing an optional trailing '/' on non-root canonical paths.
+func ValidateAllowedHostPathPrefix(prefix string) error {
+	trimmed := strings.TrimSpace(prefix)
+	if trimmed == "" {
+		return fmt.Errorf("allowed diagnostic hostPath prefix must not be empty")
+	}
+	if len(trimmed) > 1 && strings.HasSuffix(trimmed, "/") {
+		trimmed = strings.TrimSuffix(trimmed, "/")
+	}
+	return ValidateDiagnosticHostPath(trimmed)
+}
+
+// MatchesAllowedHostPathPrefix reports whether target is a valid diagnostic
+// hostPath matching at least one prefix in prefixes along directory boundaries
+// (so "/mnt/diag" never matches "/mnt/diag-secret").
+func MatchesAllowedHostPathPrefix(target string, prefixes []string) bool {
+	if err := ValidateDiagnosticHostPath(target); err != nil {
+		return false
+	}
+	for _, rawPrefix := range prefixes {
+		p := strings.TrimSpace(rawPrefix)
+		if len(p) > 1 && strings.HasSuffix(p, "/") {
+			p = strings.TrimSuffix(p, "/")
+		}
+		if err := ValidateDiagnosticHostPath(p); err != nil {
+			continue
+		}
+		if target == p || strings.HasPrefix(target, p+"/") {
 			return true
 		}
 	}

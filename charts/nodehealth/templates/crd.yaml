@@ -396,6 +396,14 @@ spec:
                           maximum: 86400
                           minimum: 0
                           type: integer
+                        storageTestPath:
+                          description: |-
+                            StorageTestPath optionally specifies a clean absolute host directory mounted
+                            into the diagnostic container (HostPathDirectory) for storage I/O benchmarks
+                            such as fio. Requires matching the controller's
+                            --allowed-diagnostic-hostpath-prefixes allowlist (disabled by default).
+                          maxLength: 256
+                          type: string
                         timeoutSeconds:
                           description: TimeoutSeconds is the execution timeout in
                             seconds for the diagnostic Job.

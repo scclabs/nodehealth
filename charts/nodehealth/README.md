@@ -131,6 +131,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.diagnosticAcceleratorResource` | `"nvidia.com/gpu"` | 加速器设备插件资源名（如 `amd.com/gpu`） |
 | `controller.diagnosticRuntimeClassName` | `""` | 可选诊断 Pod `runtimeClassName`（如 `"nvidia"`，在 GPU 运行时非节点默认运行时必需） |
 | `controller.allowedDiagnosticImagePrefixes` | `""` | 允许的诊断镜像前缀白名单（逗号分隔） |
+| `controller.allowedDiagnosticHostPathPrefixes` | `""` | 允许 `DiagnosticProfile.storageTestPath` 挂载的宿主机目录前缀白名单（逗号分隔，留空默认完全禁止） |
 | `controller.diagnosticStartTimeoutSeconds` | `1800` | 诊断 `Job` 排队等待容器启动的最大秒数（`0`–`86400`，`0` 关闭独立排队超时）；超时未启动保持疑似并转人工，不得判为确诊 |
 | `controller.diagnosticImagePullGraceSeconds` | `60` | 诊断 Pod 调度后容忍 `ErrImagePull`/`ImagePullBackOff`/`RegistryUnavailable` 重试的宽限秒数（`0`–`3600`，`0` 立即失败转人工） |
 | `controller.diagnosticTimeoutSeconds` | `300` | 诊断 `Job` 容器启动后的执行超时秒数（上限 `86400`） |

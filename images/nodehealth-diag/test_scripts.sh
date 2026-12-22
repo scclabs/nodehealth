@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Offline unit test for nodehealth-diag scripts using mocked benchmark binaries.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TMP_TEST="$(mktemp -d)"
+trap 'rm -rf "${TMP_TEST}"' EXIT
+
+MOCK_BIN="${TMP_TEST}/mockbin"
+MOCK_SYSFS="${TMP_TEST}/infiniband"
+MOCK_STORAGE="${TMP_TEST}/storage"
+mkdir -p "${MOCK_BIN}" "${MOCK_STORAGE}"
+mkdir -p "${MOCK_SYSFS}/mlx5_0/ports/1/counters" "${MOCK_SYSFS}/mlx5_0/ports/1/hw_counters"
+mkdir -p "${MOCK_SYSFS}/mlx5_1/ports/1/counters" "${MOCK_SYSFS}/mlx5_1/ports/1/hw_counters"
+
+for dev in mlx5_0 mlx5_1; do
+  echo "4: ACTIVE" > "${MOCK_SYSFS}/${dev}/ports/1/state"
+  echo "5: LinkUp" > "${MOCK_SYSFS}/${dev}/ports/1/phys_state"
+  echo "400 Gb/sec (4X NDR)" > "${MOCK_SYSFS}/${dev}/ports/1/rate"
+  echo "InfiniBand" > "${MOCK_SYSFS}/${dev}/ports/1/link_layer"
+  echo "0" > "${MOCK_SYSFS}/${dev}/ports/1/counters/symbol_error"
+  echo "0" > "${MOCK_SYSFS}/${dev}/ports/1/counters/port_rcv_errors"
+done
+
+cat > "${MOCK_BIN}/nvidia-smi" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-L" ]]; then
+  printf 'GPU 0: NVIDIA H100 (UUID: GPU-0)\nGPU 1: NVIDIA H100 (UUID: GPU-1)\n'
+  exit 0
+fi
+printf '0, 5, 16, 0, 0\n1, 5, 16, 0, 0\n'
+EOF
+
+cat > "${MOCK_BIN}/nvbandwidth" <<'EOF'
+#!/usr/bin/env bash
+# Enforce space-separated -t args (nvbandwidth v0.7 rejects comma-separated names).
+for arg in "$@"; do
+  if [[ "$arg" == *,* ]]; then
+    echo '{"nvbandwidth":{"testcases":[{"name":"'"$arg"'","status":"ERROR"}]}}'
+    exit 0
+  fi
+done
+cat <<'JSON'
+{
+  "nvbandwidth": {
+    "version": "v0.7",
+    "testcases": [
+      {"name": "device_local_copy", "status": "Passed", "bandwidth_matrix": [["2950.1", "2890.5"]]},
+      {"name": "host_to_device_memcpy_ce", "status": "Passed", "bandwidth_matrix": [["54.2", "51.8"]]},
+      {"name": "device_to_host_memcpy_ce", "status": "Passed", "bandwidth_matrix": [["53.1", "52.4"]]},
+      {"name": "device_to_device_memcpy_read_ce", "status": "Passed", "bandwidth_matrix": [["0.0", "380.2"], ["375.6", "0.0"]]}
+    ]
+  }
+}
+JSON
+EOF
+
+cat > "${MOCK_BIN}/gemm_sdc_bench" <<'EOF'
+#!/usr/bin/env bash
+sdc=0
+for arg in "$@"; do
+  [[ "$arg" == "--inject-sdc" ]] && sdc=1
+done
+printf '{"metric":{"name":"gemm_min_tflops","value":710.5,"unit":"TFLOPS"}}\n'
+printf '{"metric":{"name":"gemm_skew_pct","value":1.2,"unit":"pct"}}\n'
+printf '{"metric":{"name":"gemm_sdc_errors","value":%d,"unit":"count"}}\n' "$sdc"
+printf '{"metric":{"name":"gpu_max_temp_c","value":72.0,"unit":"C"}}\n'
+printf '{"metric":{"name":"gpu_thermal_throttle_count","value":0,"unit":"count"}}\n'
+EOF
+
+cat > "${MOCK_BIN}/all_reduce_perf" <<'EOF'
+#!/usr/bin/env bash
+printf '# Avg bus bandwidth    : 355.42\n'
+EOF
+
+cat > "${MOCK_BIN}/alltoall_perf" <<'EOF'
+#!/usr/bin/env bash
+printf '# Avg bus bandwidth    : 322.18\n'
+EOF
+
+cat > "${MOCK_BIN}/ib_write_bw" <<'EOF'
+#!/usr/bin/env bash
+out=""
+for arg in "$@"; do
+  case "$arg" in
+    --out_json_file=*) out="${arg#*=}" ;;
+  esac
+done
+if [[ -n "$out" ]]; then
+  printf '{"results":{"BW_average":378.4}}\n' > "$out"
+fi
+EOF
+
+cat > "${MOCK_BIN}/ib_write_lat" <<'EOF'
+#!/usr/bin/env bash
+out=""
+for arg in "$@"; do
+  case "$arg" in
+    --out_json_file=*) out="${arg#*=}" ;;
+  esac
+done
+if [[ -n "$out" ]]; then
+  printf '{"results":{"t_avg":2.35}}\n' > "$out"
+fi
+EOF
+
+cat > "${MOCK_BIN}/stream_omp" <<'EOF'
+#!/usr/bin/env bash
+printf 'Triad:          215400.0     0.0110     0.0109     0.0112\n'
+EOF
+
+cat > "${MOCK_BIN}/fio" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *--name=seqwrite*)
+    for arg in "$@"; do
+      case "$arg" in --filename=*) touch "${arg#*=}" ;; esac
+    done
+    printf '{"jobs":[{"write":{"bw_bytes":2450000000}}]}\n'
+    ;;
+  *--name=randread*)
+    printf '{"jobs":[{"read":{"clat_ns":{"percentile":{"99.000000":1450000}}}}]}\n'
+    ;;
+esac
+EOF
+
+chmod +x "${MOCK_BIN}"/*
+bash -n "${ROOT_DIR}"/bin/*.sh
+
+OUT_FILE="${TMP_TEST}/onboarding.stdout"
+PATH="${MOCK_BIN}:${PATH}" \
+  DCGM_MODE=nvidia-smi-fallback \
+  RDMA_SYSFS_ROOT="${MOCK_SYSFS}" \
+  STREAM_PER_NUMA=false \
+  DIAG_STORAGE_PATH="${MOCK_STORAGE}" \
+  "${ROOT_DIR}/bin/diag-runner.sh" --suite onboarding-full-verify >"${OUT_FILE}"
+
+# Verify every single line on stdout is valid NodeHealth JSON metric marker
+while IFS= read -r line; do
+  [[ -n "${line}" ]] || continue
+  jq -e '.metric.name and (.metric.value | type == "number")' <<<"${line}" >/dev/null
+done < "${OUT_FILE}"
+
+# Verify expected metrics are present
+for m in dcgm_diag_pass hbm_min_bw_gbps pcie_h2d_min_bw_gbps pcie_d2h_min_bw_gbps p2p_min_bw_gbps \
+         gemm_min_tflops gemm_skew_pct gemm_sdc_errors gpu_max_temp_c gpu_thermal_throttle_count \
+         nccl_allreduce_busbw_gbps nccl_alltoall_busbw_gbps \
+         rdma_active_ports rdma_min_rate_gbps rdma_min_bw_gbps rdma_max_lat_us rdma_err_delta \
+         host_mem_bw_gbps storage_seq_write_mbps storage_randread_p99_ms; do
+  grep -q "\"name\":\"${m}\"" "${OUT_FILE}" || { echo "Missing metric: ${m}" >&2; cat "${OUT_FILE}" >&2; exit 1; }
+done
+
+echo "All nodehealth-diag script contract tests passed ($(wc -l < "${OUT_FILE}" | tr -d ' ') metrics emitted)"

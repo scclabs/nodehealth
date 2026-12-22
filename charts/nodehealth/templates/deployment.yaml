@@ -105,6 +105,9 @@ spec:
             {{- if .Values.controller.allowedDiagnosticImagePrefixes }}
             - {{ printf "--allowed-diagnostic-image-prefixes=%s" .Values.controller.allowedDiagnosticImagePrefixes | quote }}
             {{- end }}
+            {{- if .Values.controller.allowedDiagnosticHostPathPrefixes }}
+            - {{ printf "--allowed-diagnostic-hostpath-prefixes=%s" .Values.controller.allowedDiagnosticHostPathPrefixes | quote }}
+            {{- end }}
             - --diagnostic-start-timeout-seconds={{ .Values.controller.diagnosticStartTimeoutSeconds }}
             - --diagnostic-image-pull-grace-seconds={{ .Values.controller.diagnosticImagePullGraceSeconds }}
             - --diagnostic-timeout-seconds={{ .Values.controller.diagnosticTimeoutSeconds }}

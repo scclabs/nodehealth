@@ -60,10 +60,11 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 - **双阶段超时、未运行转人工与低优先级巡检让出**：通过 `--diagnostic-start-timeout-seconds`（默认 `1800`）与 `--diagnostic-image-pull-grace-seconds`（默认 `60`）（可在 `DiagnosticProfile.startTimeoutSeconds` / `imagePullGraceSeconds` 按池覆盖）将排队/拉镜像阶段与容器启动后的执行超时 `--diagnostic-timeout-seconds`（默认 `300`，上限 `86400`）解耦。当压测因排队超时、不可调度、镜像拉取失败（`ErrImagePull`/`ImagePullBackOff`/`InvalidImageName`）、容器启动配置错误（`CreateContainerConfigError`/`StartError`）或未运行即失败时，控制器**严格保持节点原隔离态（`Report` 保持 `scclabs.dev/node-suspected`、写入 `manual-intervention-reason` 注解防重试风暴，`Verify` 保持 `node-unhealthy`，`Patrol` 保持无污点），将报告收口为 `Inconclusive` 并发出 `DiagnosticInconclusive` Event/Webhook/指标告警转人工，绝不误判为确诊**；针对 `action: Patrol` 正常占卡让出，仍可通过 `priorityClassName` 与 `pendingTimeoutSeconds`（`0`–`3600` 秒）优雅让出为 `Cleared(NodeBusy)`。
 - **多卡 NCCL 与 RDMA 增强**：按需开启 `/dev/shm` 内存盘（`diagnosticShmSize`）、RDMA 扩展资源（`diagnosticExtraResources`，逗号分隔 `k=v`）、`IPC_LOCK` 能力（`diagnosticAllowIPCLock`）、`hostNetwork`（`diagnosticHostNetwork`）与私有镜像拉取凭据（`diagnosticImagePullSecrets`）。
 - **无 Shell 直连执行**：在 `NodeHealthPolicy` 的 `DiagnosticProfile.args` 中直接声明参数列表（或提供多元素 `command`），控制器将直接执行命令而不包裹 `/bin/sh -c`，消除 Shell 注入面。
+- **白名单存储压测目录**：如需在 L3 诊断中对本地 NVMe 或共享存储运行 `fio` 等基准测试，可通过 `--allowed-diagnostic-hostpath-prefixes`（`controller.allowedDiagnosticHostPathPrefixes`，默认空即禁用）配置允许挂载的宿主机目录前缀，并在 `DiagnosticProfile.storageTestPath` 指定具体路径（按 `HostPathDirectory` 挂载并自动注入 `DIAG_STORAGE_PATH`）。
 
 ### 指标输出格式与阈值校验
 
-诊断容器退出成功后，控制器从 Pod 日志按时间顺序提取全部指标写入 `NodeReport.status.metrics`，并将最后一项写入主指标 `NodeReport.status.metric`，支持两种日志格式：
+诊断容器退出成功后，控制器从 Pod 日志按时间顺序提取全部指标写入 `NodeReport.status.metrics`，并将最后一项写入主指标 `NodeReport.status.metric`（当诊断 `Job` 失败或超时时，控制器亦会以 Best-Effort 方式采集已输出的部分指标写入 `NodeReport.status.metrics` 并在 Webhook 中透传，便于定位故障现场），支持两种日志格式：
 
 1. **JSON Marker**（单行 JSON，推荐用于自定义压测脚本与多指标输出）：
    ```json
