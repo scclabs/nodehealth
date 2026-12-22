@@ -19,6 +19,12 @@
 #   --config.system-log-monitor=/config/gpu-rdma-monitor.json
 #   --config.custom-plugin-monitor=/config/rdma-storage-custom-monitor.json
 #   --config.custom-plugin-monitor=/config/dcgm-health-custom-monitor.json
+#
+# Reference implementations for the custom plugin scripts mounted at
+# /opt/nodehealth-plugins/ are provided in docs/integrations/npd-plugins/:
+#   - check_dcgm_health.sh
+#   - check_rdma_degraded.sh
+#   - check_storage_mount.sh
 ---
 apiVersion: v1
 kind: ConfigMap

@@ -3,7 +3,7 @@
 # Multi-stage production diagnostic benchmark image for NodeHealth L3 Jobs:
 #   - nccl-tests (all_reduce_perf, alltoall_perf, sendrecv_perf)
 #   - nvbandwidth (HBM / PCIe H2D-D2H / D2D P2P matrix)
-#   - gemm_sdc_bench (native CUDA C++ multi-GPU BF16/FP16 Tensor Core GEMM + bit-exact SDC + NVML thermal)
+#   - gemm_sdc_bench (native CUDA C++ multi-GPU BF16/FP16/FP8 Tensor Core GEMM + bit-exact SDC + NVML thermal)
 #   - perftest compiled with CUDA GPUDirect RDMA support (ib_write_bw / ib_write_lat)
 #   - STREAM OpenMP (per-NUMA host memory bandwidth)
 #   - NVIDIA DCGM CLI (dcgmi) + fio + infiniband-diags
@@ -66,7 +66,7 @@ RUN GENCODE_FLAGS="" && \
     GENCODE_FLAGS="${GENCODE_FLAGS} -gencode=arch=compute_${LAST_ARCH},code=compute_${LAST_ARCH}" && \
     nvcc -O3 -std=c++17 ${GENCODE_FLAGS} \
       /src/gemm_sdc_bench.cu \
-      -L/usr/local/cuda/lib64/stubs -lcublas -lnvidia-ml -lpthread \
+      -L/usr/local/cuda/lib64/stubs -lcublas -lcublasLt -lnvidia-ml -lpthread \
       -o /out/bin/gemm_sdc_bench
 
 # 4. perftest compiled with CUDA GPUDirect RDMA (--use_cuda) support

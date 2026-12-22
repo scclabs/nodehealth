@@ -124,6 +124,30 @@
           "legendFormat": "{{reason}}"
         }
       ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Diagnostic Failure Reasons by Pool & Profile",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 36 },
+      "targets": [
+        {
+          "expr": "sum by (pool, profile, reason) (increase(nodehealth_diagnostic_profile_results_total{verdict=~\"confirmed_unhealthy|inconclusive\"}[1h]))",
+          "legendFormat": "{{pool}}/{{profile}} ({{reason}})"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Average Diagnostic Duration by Pool & Profile",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 36 },
+      "targets": [
+        {
+          "expr": "sum by (pool, profile, verdict) (rate(nodehealth_diagnostic_profile_duration_seconds_sum[15m])) / clamp_min(sum by (pool, profile, verdict) (rate(nodehealth_diagnostic_profile_duration_seconds_count[15m])), 1e-9)",
+          "legendFormat": "{{pool}}/{{profile}} ({{verdict}})"
+        }
+      ]
     }
   ]
 }

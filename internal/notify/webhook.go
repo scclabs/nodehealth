@@ -34,6 +34,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -145,17 +146,18 @@ func DefaultEvents() []string {
 
 // EventPayload is the standardized JSON payload delivered to external webhook endpoints.
 type EventPayload struct {
-	Version   string                       `json:"version"`
-	Event     string                       `json:"event"`
-	Timestamp time.Time                    `json:"timestamp"`
-	Cluster   string                       `json:"cluster,omitempty"`
-	Policy    string                       `json:"policy,omitempty"`
-	Node      string                       `json:"node"`
-	Layer     string                       `json:"layer,omitempty"`
-	Reason    string                       `json:"reason,omitempty"`
-	Report    string                       `json:"report,omitempty"`
-	Metric    *nhv1alpha1.DiagnosticMetric `json:"metric,omitempty"`
-	Message   string                       `json:"message,omitempty"`
+	Version   string                        `json:"version"`
+	Event     string                        `json:"event"`
+	Timestamp time.Time                     `json:"timestamp"`
+	Cluster   string                        `json:"cluster,omitempty"`
+	Policy    string                        `json:"policy,omitempty"`
+	Node      string                        `json:"node"`
+	Layer     string                        `json:"layer,omitempty"`
+	Reason    string                        `json:"reason,omitempty"`
+	Report    string                        `json:"report,omitempty"`
+	Metric    *nhv1alpha1.DiagnosticMetric  `json:"metric,omitempty"`
+	Metrics   []nhv1alpha1.DiagnosticMetric `json:"metrics,omitempty"`
+	Message   string                        `json:"message,omitempty"`
 }
 
 // Notifier dispatches nodehealth lifecycle events without blocking the caller.
@@ -457,6 +459,9 @@ func (w *WebhookNotifier) Notify(payload EventPayload) {
 	if payload.Metric != nil {
 		metricCopy := *payload.Metric
 		payload.Metric = &metricCopy
+	}
+	if len(payload.Metrics) > 0 {
+		payload.Metrics = slices.Clone(payload.Metrics)
 	}
 
 	select {

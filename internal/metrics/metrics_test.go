@@ -263,9 +263,11 @@ func TestRegisteredMetricNames(t *testing.T) {
 	// Touch labeled metrics so every registered MetricFamily is emitted on Gather.
 	BudgetBlocksByLayerTotal.WithLabelValues("L1", "total").Add(0)
 	DiagnosticsTotal.WithLabelValues("cleared").Add(0)
+	DiagnosticProfileResultsTotal.WithLabelValues("default", "default", "cleared", "passed").Add(0)
 	DiagnosticInconclusiveTotal.WithLabelValues("image_pull_failed").Add(0)
 	QuarantineActionsTotal.WithLabelValues("L1", "quarantine", "GPUXidError", "false").Add(0)
 	DiagnosticDurationSeconds.WithLabelValues("cleared").Observe(0)
+	DiagnosticProfileDurationSeconds.WithLabelValues("default", "default", "cleared").Observe(0)
 	ReportsGCTotal.WithLabelValues("Cleared").Add(0)
 	DrainsTotal.WithLabelValues("success").Add(0)
 	DrainEvictionsTotal.WithLabelValues("evicted").Add(0)
@@ -282,9 +284,11 @@ func TestRegisteredMetricNames(t *testing.T) {
 		BudgetBlocksTotal,
 		BudgetBlocksByLayerTotal,
 		DiagnosticsTotal,
+		DiagnosticProfileResultsTotal,
 		DiagnosticInconclusiveTotal,
 		QuarantineActionsTotal,
 		DiagnosticDurationSeconds,
+		DiagnosticProfileDurationSeconds,
 		ReportsGCTotal,
 		NodeFlappingTotal,
 		DrainsTotal,
@@ -436,5 +440,26 @@ func TestRecordBudgetBlock(t *testing.T) {
 	}
 	if delta := counterValue(t, layerCounter) - beforeLayer; delta != 1 {
 		t.Fatalf("BudgetBlocksByLayerTotal{L2,suspected} delta = %v, want 1", delta)
+	}
+}
+
+func TestRecordDiagnosticOutcome(t *testing.T) {
+	aggBefore := counterValue(t, DiagnosticsTotal.WithLabelValues("confirmed_unhealthy"))
+	profBefore := counterValue(t, DiagnosticProfileResultsTotal.WithLabelValues("h100-pool", "gpu-deep-verify", "confirmed_unhealthy", "metric_rule_failed"))
+
+	RecordDiagnosticOutcome("h100-pool", "gpu-deep-verify", "confirmed_unhealthy", "metric_rule_failed", 42.5, true)
+
+	if delta := counterValue(t, DiagnosticsTotal.WithLabelValues("confirmed_unhealthy")) - aggBefore; delta != 1 {
+		t.Fatalf("DiagnosticsTotal delta = %v, want 1", delta)
+	}
+	if delta := counterValue(t, DiagnosticProfileResultsTotal.WithLabelValues("h100-pool", "gpu-deep-verify", "confirmed_unhealthy", "metric_rule_failed")) - profBefore; delta != 1 {
+		t.Fatalf("DiagnosticProfileResultsTotal delta = %v, want 1", delta)
+	}
+
+	// Empty pool/profile default cleanly to "default".
+	defBefore := counterValue(t, DiagnosticProfileResultsTotal.WithLabelValues("default", "default", "patrol_busy", "node_busy"))
+	RecordDiagnosticOutcome("", "", "patrol_busy", "node_busy", 0, false)
+	if delta := counterValue(t, DiagnosticProfileResultsTotal.WithLabelValues("default", "default", "patrol_busy", "node_busy")) - defBefore; delta != 1 {
+		t.Fatalf("default pool/profile DiagnosticProfileResultsTotal delta = %v, want 1", delta)
 	}
 }

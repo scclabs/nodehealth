@@ -54,10 +54,13 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	report.Status.Metric = metric //nolint:staticcheck // Backward-compatible v1alpha1 mirror of Metrics[last].
 	report.Status.Metrics = allMetrics
 
-	observeDuration := func(verdict string) {
-		if job != nil && !job.CreationTimestamp.IsZero() {
-			metrics.DiagnosticDurationSeconds.WithLabelValues(verdict).Observe(now.Sub(job.CreationTimestamp.Time).Seconds())
-		}
+	recordOutcome := func(verdict, reason string) {
+		dur, hasDur := jobDurationSeconds(job, now)
+		metrics.RecordDiagnosticOutcome(eff.PolicyName, prof.Name, verdict, reason, dur, hasDur)
+	}
+	failMetricReason := "threshold_failed"
+	if len(prof.MetricRules) > 0 {
+		failMetricReason = "metric_rule_failed"
 	}
 
 	// Re-check node in case Layer 1 applied a permanent unhealthy taint mid-diagnosis.
@@ -69,7 +72,8 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	}
 
 	if action == nhv1alpha1.ActionPatrol {
-		return r.applyPatrolDiagnosticVerdict(ctx, report, beforeStatus, node, job, eff, passed, metric, evalMsg, observeDuration, now)
+		return r.applyPatrolDiagnosticVerdict(
+			ctx, report, beforeStatus, node, job, eff, prof.Name, passed, failMetricReason, metric, allMetrics, evalMsg, recordOutcome, now)
 	}
 
 	if isVerify {
@@ -100,8 +104,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 					fmt.Sprintf("verified node %s returned to standby pool (%s=true)", node.Name, r.standbyKey()))
 			}
 			metrics.RecordQuarantineAction("L3", "clear_taint", report.Spec.Reason, false)
-			metrics.DiagnosticsTotal.WithLabelValues("cleared").Inc()
-			observeDuration("cleared")
+			recordOutcome("cleared", "passed")
 			r.notify(notify.EventPayload{
 				Event:     notify.EventNodeRecovered,
 				Timestamp: now.UTC(),
@@ -111,12 +114,12 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 				Reason:    report.Spec.Reason,
 				Report:    report.Name,
 				Metric:    metric,
+				Metrics:   allMetrics,
 				Message:   evalMsg,
 			})
 			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "VerifiedCleared", evalMsg, now, false)
 		}
-		metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
-		observeDuration("confirmed_unhealthy")
+		recordOutcome("confirmed_unhealthy", failMetricReason)
 		r.notify(notify.EventPayload{
 			Event:     notify.EventDiagnosticFailed,
 			Timestamp: now.UTC(),
@@ -126,6 +129,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 			Reason:    report.Spec.Reason,
 			Report:    report.Name,
 			Metric:    metric,
+			Metrics:   allMetrics,
 			Message:   evalMsg,
 		})
 		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "ThresholdFailed", evalMsg, now, false)
@@ -158,11 +162,11 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 				Reason:    report.Spec.Reason,
 				Report:    report.Name,
 				Metric:    metric,
+				Metrics:   allMetrics,
 				Message:   evalMsg,
 			})
 		}
-		metrics.DiagnosticsTotal.WithLabelValues("cleared").Inc()
-		observeDuration("cleared")
+		recordOutcome("cleared", "passed")
 		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "Cleared", evalMsg, now, true)
 	}
 
@@ -173,8 +177,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 				return ctrl.Result{}, err
 			}
 		}
-		metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
-		observeDuration("confirmed_unhealthy")
+		recordOutcome("confirmed_unhealthy", "already_unhealthy")
 		msg := fmt.Sprintf("Diagnostic passed, but node %s holds permanent taint %s", node.Name, r.unhealthyKey())
 		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "AlreadyUnhealthy", msg, now, true)
 	}
@@ -184,8 +187,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 		return ctrl.Result{}, err
 	}
 	metrics.RecordQuarantineAction("L3", "escalate_unhealthy", report.Spec.Reason, false)
-	metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
-	observeDuration("confirmed_unhealthy")
+	recordOutcome("confirmed_unhealthy", failMetricReason)
 	r.notify(notify.EventPayload{
 		Event:     notify.EventDiagnosticFailed,
 		Timestamp: now.UTC(),
@@ -195,6 +197,7 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 		Reason:    report.Spec.Reason,
 		Report:    report.Name,
 		Metric:    metric,
+		Metrics:   allMetrics,
 		Message:   evalMsg,
 	})
 	return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "ThresholdFailed", evalMsg, now, true)
@@ -207,16 +210,18 @@ func (r *NodeReportReconciler) applyPatrolDiagnosticVerdict(
 	node *corev1.Node,
 	job *batchv1.Job,
 	eff ResolvedPolicy,
+	profileName string,
 	passed bool,
+	failMetricReason string,
 	metric *nhv1alpha1.DiagnosticMetric,
+	allMetrics []nhv1alpha1.DiagnosticMetric,
 	evalMsg string,
-	observeDuration func(verdict string),
+	recordOutcome func(verdict, reason string),
 	now time.Time,
 ) (ctrl.Result, error) {
 	if passed {
 		if HasTaint(node, r.unhealthyKey()) {
-			metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
-			observeDuration("confirmed_unhealthy")
+			recordOutcome("confirmed_unhealthy", "already_unhealthy")
 			msg := fmt.Sprintf("Patrol diagnostic passed, but node %s holds permanent taint %s", node.Name, r.unhealthyKey())
 			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "AlreadyUnhealthy", msg, now, false)
 		}
@@ -229,11 +234,11 @@ func (r *NodeReportReconciler) applyPatrolDiagnosticVerdict(
 		if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 			return ctrl.Result{}, err
 		}
-		metrics.DiagnosticsTotal.WithLabelValues("patrol_passed").Inc()
-		observeDuration("patrol_passed")
+		recordOutcome("patrol_passed", "passed")
 		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "PatrolPassed", evalMsg, now, false)
 	}
-	return r.escalatePatrolFailure(ctx, report, beforeStatus, node, eff, "ThresholdFailed", evalMsg, metric, job, now)
+	return r.escalatePatrolFailure(
+		ctx, report, beforeStatus, node, eff, profileName, "ThresholdFailed", failMetricReason, evalMsg, metric, allMetrics, job, now)
 }
 
 // collectDiagnosticMetricsBestEffort reads diagnostic Pod logs on a best-effort

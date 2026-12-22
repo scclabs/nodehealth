@@ -9,6 +9,11 @@ on:
         description: "Version to publish, MAJOR.MINOR.PATCH, from main"
         required: true
         type: string
+      publish_diag_image:
+        description: "Also build and push the nodehealth-diag benchmark image"
+        required: false
+        default: true
+        type: boolean
 
 permissions: {}
 
@@ -38,6 +43,7 @@ jobs:
           make lint
           make test
           make helm-lint
+          make test-scripts
           make test-contract
 
   image:
@@ -120,3 +126,125 @@ jobs:
           make helm-push \
             VERSION=${VERSION} \
             CHART_VERSION=${VERSION}
+
+  diag-image:
+    name: Publish nodehealth-diag benchmark image
+    needs: verify
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_diag_image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Free disk space for CUDA multi-stage build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3.7.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "Manual runs publish from main, not $GITHUB_REF" >&2; exit 1; }
+            version="$INPUT_VERSION"
+          else
+            version="${REF_NAME#v}"
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Version $version is not of the form MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push nodehealth-diag image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          make -C images/nodehealth-diag push \
+            DIAG_IMG=ghcr.io/${REPO}-diag:${VERSION} \
+            PLATFORM=linux/amd64
+          docker buildx imagetools create -t ghcr.io/${REPO}-diag:latest ghcr.io/${REPO}-diag:${VERSION}
+
+  cli:
+    name: Publish kubectl-nodehealth CLI binaries
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "Manual runs publish from main, not $GITHUB_REF" >&2; exit 1; }
+            version="$INPUT_VERSION"
+          else
+            version="${REF_NAME#v}"
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Version $version is not of the form MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cross-compile kubectl-nodehealth binaries
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          mkdir -p dist/cli
+          BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          LDFLAGS="-s -w -X github.com/scclabs/nodehealth/internal/version.Version=${VERSION} -X github.com/scclabs/nodehealth/internal/version.Commit=${COMMIT} -X github.com/scclabs/nodehealth/internal/version.BuildDate=${BUILD_DATE}"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" \
+              go build -trimpath -ldflags="${LDFLAGS}" \
+              -o "dist/cli/kubectl-nodehealth-${os}-${arch}" ./cmd/kubectl-nodehealth
+          done
+          (cd dist/cli && sha256sum kubectl-nodehealth-* > kubectl-nodehealth-SHA256SUMS.txt)
+
+      - name: Upload CLI binaries to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/cli/* --clobber
+          else
+            gh release create "${TAG}" dist/cli/* --title "${TAG}" --generate-notes
+          fi

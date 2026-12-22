@@ -31,12 +31,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+	"github.com/scclabs/nodehealth/internal/metrics"
 )
 
 const (
 	testDiagHostPathRoot = "/mnt/diag"
 	testSharedDiagDir    = "/mnt/shared/diag"
 	testBenchMetricDCGM  = "dcgm_diag_pass"
+	testBenchMetricGEMM  = "gemm_min_tflops"
+	testBenchDiagImage   = "registry.example.com/nodehealth-diag:v1"
 )
 
 func TestValidateAndMatchDiagnosticHostPath(t *testing.T) {
@@ -108,7 +111,7 @@ func TestDiagnosticProfileStorageTestPathSecurityAndMount(t *testing.T) {
 			SuspectedTaintKey:   DefaultSuspectedTaintKey,
 		},
 		DefaultProfile: DiagnosticProfileConfig{
-			Image:          "registry.example.com/nodehealth-diag:v1",
+			Image:          testBenchDiagImage,
 			TimeoutSeconds: 300,
 			CPULimit:       "4",
 			MemoryLimit:    "4Gi",
@@ -124,7 +127,7 @@ func TestDiagnosticProfileStorageTestPathSecurityAndMount(t *testing.T) {
 				DefaultProfile: "fio-bench",
 				Profiles: []nhv1alpha1.DiagnosticProfile{{
 					Name:            "fio-bench",
-					Image:           "registry.example.com/nodehealth-diag:v1",
+					Image:           testBenchDiagImage,
 					Command:         []string{"/opt/diag/bin/diag-runner.sh"},
 					Args:            []string{"--suite", "onboarding-full-verify"},
 					StorageTestPath: testSharedDiagDir,
@@ -254,7 +257,7 @@ func TestFailedDiagnosticJobCollectsPartialMetricsBestEffort(t *testing.T) {
 {"metric":{"name":"gemm_min_tflops","value":412.5,"unit":"TFLOPS"}}
 fatal: nccl timeout`,
 			wantMetricsLen: 2,
-			wantLastName:   "gemm_min_tflops",
+			wantLastName:   testBenchMetricGEMM,
 			wantNotifyMet:  true,
 		},
 		{
@@ -331,8 +334,8 @@ fatal: nccl timeout`,
 				Name:      "diag-rep-fail-metrics-abcde",
 				Namespace: defaultDiagNamespace,
 				Labels: map[string]string{
-					ManagedByLabel: ManagedByValue,
-					"job-name":     job.Name,
+					ManagedByLabel:  ManagedByValue,
+					podJobNameLabel: job.Name,
 				},
 				Status: corev1.PodStatus{
 					Phase: corev1.PodFailed,
@@ -432,9 +435,158 @@ fatal: nccl timeout`,
 			if tc.wantNotifyMet && (lastNotify.Metric == nil || lastNotify.Metric.Name != tc.wantLastName) {
 				t.Fatalf("expected webhook payload to carry partial metric %q, got %+v", tc.wantLastName, lastNotify.Metric)
 			}
+			if len(lastNotify.Metrics) != tc.wantMetricsLen {
+				t.Fatalf("expected webhook payload to carry %d partial metrics, got %d (%+v)",
+					tc.wantMetricsLen, len(lastNotify.Metrics), lastNotify.Metrics)
+			}
 			if !tc.wantNotifyMet && lastNotify.Metric != nil {
 				t.Fatalf("expected nil metric in webhook payload, got %+v", lastNotify.Metric)
 			}
 		})
+	}
+}
+
+func TestParseAllDiagnosticMetricsSTREAMShortcut(t *testing.T) {
+	raw := `Function    Best Rate MB/s  Avg time     Min time     Max time
+Copy:           195200.0     0.0082       0.0081       0.0083
+Triad:          215400.0     0.0110       0.0109       0.0112
+{"metric":{"name":"gemm_min_tflops","value":680.5,"unit":"TFLOPS"}}`
+
+	got := ParseAllDiagnosticMetrics(raw)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 metrics, got %d (%+v)", len(got), got)
+	}
+	if got[0].Name != "host_mem_bw_gbps" || got[0].Value != "215.4" || got[0].Unit != defaultNCCLUnit {
+		t.Errorf("unexpected STREAM Triad metric: %+v", got[0])
+	}
+	if got[1].Name != testBenchMetricGEMM || got[1].Value != "680.5" {
+		t.Errorf("unexpected JSON marker metric: %+v", got[1])
+	}
+}
+
+func TestDiagnosticProfileMetricsRecordedPerPoolAndProfile(t *testing.T) {
+	scheme := testScheme(t)
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	node := &corev1.Node{
+		Name:   "gpu-node-prof-metrics",
+		Labels: map[string]string{testPoolKey: testPoolH100},
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{
+				Key:    DefaultSuspectedTaintKey,
+				Value:  annotationValueTrue,
+				Effect: corev1.TaintEffectNoSchedule,
+			}},
+		},
+	}
+	report := &nhv1alpha1.NodeReport{
+		Name:              "rep-prof-metrics",
+		CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute)),
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: node.Name,
+			Action:   nhv1alpha1.ActionReport,
+			Severity: nhv1alpha1.SeverityConfirmed,
+			Reason:   "PreflightHardwareFault",
+		},
+		Status: nhv1alpha1.NodeReportStatus{
+			Phase:         nhv1alpha1.ReportPhaseDiagnosing,
+			DiagnosticJob: defaultDiagNamespace + "/diag-rep-prof-metrics",
+		},
+	}
+	job := &batchv1.Job{
+		Name:              "diag-rep-prof-metrics",
+		Namespace:         defaultDiagNamespace,
+		CreationTimestamp: metav1.NewTime(now.Add(-75 * time.Second)),
+		Labels: map[string]string{
+			ManagedByLabel: ManagedByValue,
+			NodeLabel:      SafeLabelValue(node.Name),
+		},
+		Annotations: map[string]string{
+			NodeNameAnnotation:     node.Name,
+			ReportActionAnnotation: string(nhv1alpha1.ActionReport),
+		},
+		Status: batchv1.JobStatus{
+			Succeeded: 1,
+			Conditions: []batchv1.JobCondition{{
+				Type:   batchv1.JobComplete,
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
+	pod := &corev1.Pod{
+		Name:      "diag-rep-prof-metrics-pod",
+		Namespace: defaultDiagNamespace,
+		Labels: map[string]string{
+			ManagedByLabel: ManagedByValue,
+			"job-name":     job.Name,
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+		WithObjects(node, report, job, pod).
+		Build()
+
+	store := NewPolicyStore(ResolvedPolicy{
+		Budget: QuarantineBudget{
+			MaxUnhealthyPercent: 100,
+			MinAllowed:          1,
+			UnhealthyTaintKey:   DefaultUnhealthyTaintKey,
+			SuspectedTaintKey:   DefaultSuspectedTaintKey,
+		},
+	}, NewPoolTracker(labels.Everything(), DefaultUnhealthyTaintKey, DefaultSuspectedTaintKey))
+	if err := store.UpsertPolicy(&nhv1alpha1.NodeHealthPolicy{
+		Name:       "h100-bench-pool",
+		Generation: 1,
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{testPoolKey: testPoolH100}},
+			Diagnostics: &nhv1alpha1.DiagnosticsSpec{
+				DefaultProfile: "gpu-deep-verify",
+				Profiles: []nhv1alpha1.DiagnosticProfile{{
+					Name:         "gpu-deep-verify",
+					MatchReasons: []string{"PreflightHardwareFault"},
+					Image:        testBenchDiagImage,
+					MetricRules: []nhv1alpha1.MetricRule{
+						{Name: testBenchMetricGEMM, Operator: MetricOperatorGTE, Threshold: "650"},
+						{Name: "host_mem_bw_gbps", Operator: MetricOperatorGTE, Threshold: "100"},
+					},
+				}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("UpsertPolicy: %v", err)
+	}
+	store.ReindexNodes([]corev1.Node{*node})
+
+	beforeFail := readPromCounter(t, metrics.DiagnosticProfileResultsTotal.WithLabelValues(
+		"h100-bench-pool", "gpu-deep-verify", "confirmed_unhealthy", "metric_rule_failed"))
+
+	recNotifier := &recordingNotifier{}
+	rec := &NodeReportReconciler{
+		Client:              cl,
+		Scheme:              scheme,
+		Policies:            store,
+		DiagnosticNamespace: defaultDiagNamespace,
+		LogReader: func(_ context.Context, _, _, _ string) (string, error) {
+			return `{"metric":{"name":"gemm_min_tflops","value":420.0,"unit":"TFLOPS"}}
+{"metric":{"name":"host_mem_bw_gbps","value":210.0,"unit":"GB/s"}}`, nil
+		},
+		Notifier: recNotifier,
+		Now:      func() time.Time { return now },
+	}
+
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{Name: report.Name}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	if gotDelta := readPromCounter(t, metrics.DiagnosticProfileResultsTotal.WithLabelValues(
+		"h100-bench-pool", "gpu-deep-verify", "confirmed_unhealthy", "metric_rule_failed")) - beforeFail; gotDelta != 1 {
+		t.Fatalf("expected DiagnosticProfileResultsTotal delta 1, got %v", gotDelta)
+	}
+	events := recNotifier.snapshot()
+	if len(events) != 1 || len(events[0].Metrics) != 2 || events[0].Metrics[0].Name != testBenchMetricGEMM {
+		t.Fatalf("expected webhook payload to include all 2 metrics, got %+v", events)
 	}
 }

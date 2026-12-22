@@ -72,6 +72,7 @@ const (
 	drainResultSucceeded = "succeeded"
 	drainResultTimeout   = "timeout"
 	drainResultBlocked   = "blocked_by_pdb"
+	drainResultDryRun    = "dry_run"
 )
 
 var defaultSkipDrainNamespaces = []string{"kube-system", "nodehealth-system"}
@@ -193,6 +194,7 @@ func (r *NodeDrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	if r.DryRun || eff.DryRun {
 		r.releaseSlot(node.Name)
+		metrics.DrainsTotal.WithLabelValues(drainResultDryRun).Inc()
 		msg := fmt.Sprintf("dry-run: would safely drain unhealthy node %s", node.Name)
 		logger.Info("Dry-run: would drain confirmed unhealthy Node",
 			"node", node.Name, "policy", eff.PolicyName)

@@ -78,8 +78,27 @@ cat > "${MOCK_BIN}/alltoall_perf" <<'EOF'
 printf '# Avg bus bandwidth    : 322.18\n'
 EOF
 
+cat > "${MOCK_BIN}/ib_write_lat" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${MOCK_RESPONDER_LOG:-}" ]]; then
+  printf 'lat %s\n' "$*" >> "${MOCK_RESPONDER_LOG}"
+fi
+out=""
+for arg in "$@"; do
+  case "$arg" in
+    --out_json_file=*) out="${arg#*=}" ;;
+  esac
+done
+if [[ -n "$out" ]]; then
+  printf '{"results":{"t_avg":2.35,"percentile_99":4.12}}\n' > "$out"
+fi
+EOF
+
 cat > "${MOCK_BIN}/ib_write_bw" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${MOCK_RESPONDER_LOG:-}" ]]; then
+  printf 'bw %s\n' "$*" >> "${MOCK_RESPONDER_LOG}"
+fi
 out=""
 for arg in "$@"; do
   case "$arg" in
@@ -88,19 +107,6 @@ for arg in "$@"; do
 done
 if [[ -n "$out" ]]; then
   printf '{"results":{"BW_average":378.4}}\n' > "$out"
-fi
-EOF
-
-cat > "${MOCK_BIN}/ib_write_lat" <<'EOF'
-#!/usr/bin/env bash
-out=""
-for arg in "$@"; do
-  case "$arg" in
-    --out_json_file=*) out="${arg#*=}" ;;
-  esac
-done
-if [[ -n "$out" ]]; then
-  printf '{"results":{"t_avg":2.35}}\n' > "$out"
 fi
 EOF
 
@@ -145,9 +151,32 @@ done < "${OUT_FILE}"
 for m in dcgm_diag_pass hbm_min_bw_gbps pcie_h2d_min_bw_gbps pcie_d2h_min_bw_gbps p2p_min_bw_gbps \
          gemm_min_tflops gemm_skew_pct gemm_sdc_errors gpu_max_temp_c gpu_thermal_throttle_count \
          nccl_allreduce_busbw_gbps nccl_alltoall_busbw_gbps \
-         rdma_active_ports rdma_min_rate_gbps rdma_min_bw_gbps rdma_max_lat_us rdma_err_delta \
+         rdma_active_ports rdma_min_rate_gbps rdma_min_bw_gbps rdma_max_lat_us rdma_max_lat_p99_us rdma_err_delta \
          host_mem_bw_gbps storage_seq_write_mbps storage_randread_p99_ms; do
   grep -q "\"name\":\"${m}\"" "${OUT_FILE}" || { echo "Missing metric: ${m}" >&2; cat "${OUT_FILE}" >&2; exit 1; }
 done
+
+# Verify RDMA_LAT_STAT=p99 selects percentile_99 for rdma_max_lat_us
+P99_OUT="${TMP_TEST}/rdma_p99.stdout"
+PATH="${MOCK_BIN}:${PATH}" \
+  RDMA_SYSFS_ROOT="${MOCK_SYSFS}" \
+  RDMA_LAT_STAT=p99 \
+  "${ROOT_DIR}/bin/check_rdma_perftest.sh" --mode loopback >"${P99_OUT}"
+grep -q '"name":"rdma_max_lat_us","value":4.12' "${P99_OUT}" || { echo "Expected P99 value 4.12 for rdma_max_lat_us" >&2; cat "${P99_OUT}" >&2; exit 1; }
+grep -q '"name":"rdma_max_lat_p99_us","value":4.12' "${P99_OUT}" || { echo "Expected rdma_max_lat_p99_us=4.12" >&2; cat "${P99_OUT}" >&2; exit 1; }
+
+# Verify rdma-responder.sh discovers active HCAs and binds paired bw/lat ports
+RESP_LOG="${TMP_TEST}/responder.log"
+RESP_READY="${TMP_TEST}/responder.ready"
+PATH="${MOCK_BIN}:${PATH}" \
+  RDMA_SYSFS_ROOT="${MOCK_SYSFS}" \
+  RDMA_RESPONDER_ONCE=true \
+  RDMA_RESPONDER_READY_FILE="${RESP_READY}" \
+  MOCK_RESPONDER_LOG="${RESP_LOG}" \
+  "${ROOT_DIR}/bin/rdma-responder.sh" --port-base 18515 --slots 2
+grep -q 'bw -d mlx5_0 -p 18515' "${RESP_LOG}" || { echo "Missing responder bw slot 0" >&2; cat "${RESP_LOG}" >&2; exit 1; }
+grep -q 'lat -d mlx5_0 -p 18615' "${RESP_LOG}" || { echo "Missing responder lat slot 0" >&2; cat "${RESP_LOG}" >&2; exit 1; }
+grep -q 'bw -d mlx5_1 -p 18516' "${RESP_LOG}" || { echo "Missing responder bw slot 1" >&2; cat "${RESP_LOG}" >&2; exit 1; }
+grep -q 'lat -d mlx5_1 -p 18616' "${RESP_LOG}" || { echo "Missing responder lat slot 1" >&2; cat "${RESP_LOG}" >&2; exit 1; }
 
 echo "All nodehealth-diag script contract tests passed ($(wc -l < "${OUT_FILE}" | tr -d ' ') metrics emitted)"

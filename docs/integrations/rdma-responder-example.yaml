@@ -1,0 +1,110 @@
+# Example stateless cross-node RDMA Responder anchor deployment for NodeHealth
+# L3 `rdma-fabric-check` (`RDMA_TEST_MODE=responder`).
+#
+# Deploy one anchor Pod per physical RDMA topology domain (e.g. SU / Leaf group)
+# on a dedicated or low-utilization anchor node labeled
+# `nodehealth.scclabs.dev/rdma-responder=true`, then configure the domain's
+# `NodeHealthPolicy` `rdma-fabric-check` profile with:
+#   env:
+#     RDMA_TEST_MODE: "responder"
+#     RDMA_RESPONDER_HOST: "<anchor-node-ip-or-headless-service>"
+#     RDMA_PORT_BASE: "18515"
+#
+# If `networkPolicy.enabled=true`, allow diagnostic Pods to reach ports
+# 18515..18650 on Pods matching `app.kubernetes.io/name: nodehealth-rdma-responder`.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nodehealth-rdma-responder
+  namespace: nodehealth-system
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nodehealth-rdma-responder
+  namespace: nodehealth-system
+  labels:
+    app.kubernetes.io/name: nodehealth-rdma-responder
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: nodehealth-rdma-responder
+  ports:
+    - name: rdma-bw-0
+      protocol: TCP
+      port: 18515
+      targetPort: 18515
+    - name: rdma-lat-0
+      protocol: TCP
+      port: 18615
+      targetPort: 18615
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: nodehealth-rdma-responder
+  namespace: nodehealth-system
+  labels:
+    app.kubernetes.io/name: nodehealth-rdma-responder
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nodehealth-rdma-responder
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nodehealth-rdma-responder
+    spec:
+      serviceAccountName: nodehealth-rdma-responder
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      runtimeClassName: nvidia
+      nodeSelector:
+        nodehealth.scclabs.dev/rdma-responder: "true"
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: responder
+          image: ghcr.io/scclabs/nodehealth-diag:v0.5.0
+          command: ["/opt/diag/bin/rdma-responder.sh"]
+          env:
+            - name: RDMA_PORT_BASE
+              value: "18515"
+            - name: RDMA_USE_CUDA
+              value: "auto"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["IPC_LOCK"]
+          resources:
+            requests:
+              cpu: "2"
+              memory: 2Gi
+              rdma/hca: "8"
+            limits:
+              cpu: "4"
+              memory: 4Gi
+              rdma/hca: "8"
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/tmp/rdma-responder.ready"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["test", "-f", "/tmp/rdma-responder.ready"]
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

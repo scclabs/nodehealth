@@ -44,8 +44,10 @@
 | `nodehealth_budget_blocks_by_layer_total` | Counter | `layer,scope` | 按触发层级（`L1`/`L2`/`L3`）与熔断范围（`total`/`suspected`）拆分的预算拦截总数 |
 | `nodehealth_quarantine_actions_total` | Counter | `layer,action,reason,dry_run` | 按层级、动作、原因与演练标记统计的隔离动作总数 |
 | `nodehealth_diagnostics_total` | Counter | `verdict="cleared\|confirmed_unhealthy\|inconclusive\|patrol_passed\|patrol_busy"` | 已完成的主动诊断与空闲巡检判决总数 |
+| `nodehealth_diagnostic_profile_results_total` | Counter | `pool,profile,verdict,reason` | 按节点池、诊断套件（Profile）、判决与有界失败原因拆分的诊断结果总数 |
 | `nodehealth_diagnostic_inconclusive_total` | Counter | `reason="pending_timeout\|image_pull_failed\|container_start_failed\|unschedulable\|job_create_rejected\|not_executed"` | 压测未能运行并收口为 `Inconclusive` 转人工的按原因分类计数 |
 | `nodehealth_diagnostic_duration_seconds` | Histogram | `verdict="cleared\|confirmed_unhealthy\|inconclusive\|patrol_passed"` | 主动诊断与空闲巡检 `Job` 耗时分布（秒） |
+| `nodehealth_diagnostic_profile_duration_seconds` | Histogram | `pool,profile,verdict` | 按节点池、诊断套件（Profile）与判决拆分的诊断 `Job` 耗时分布（秒，可用于计算均值与 P95） |
 | `nodehealth_reports_gc_total` | Counter | `phase` | 被终态 TTL 自动回收删除的 `NodeReport` 总数 |
 | `nodehealth_node_flapping_total` | Counter | — | 触发节点诊断震荡熔断的总次数 |
 | `nodehealth_drains_total` | Counter | `result` | 安全驱逐执行结果计数 |

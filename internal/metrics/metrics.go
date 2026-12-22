@@ -34,6 +34,11 @@ const (
 	labelResult  = "result"
 	labelReason  = "reason"
 	labelGPUType = "gpu_type"
+	labelProfile = "profile"
+	labelVerdict = "verdict"
+
+	defaultPoolMetricLabel    = "default"
+	defaultProfileMetricLabel = "default"
 
 	// ReasonOther is the fallback metric label value used when a reason is empty
 	// or exceeds the dynamic cardinality cap.
@@ -65,6 +70,19 @@ var builtinAllowedReasons = map[string]struct{}{
 	"UserExcludedNode":             {},
 	"recovered":                    {},
 	"verified":                     {},
+	"passed":                       {},
+	"node_busy":                    {},
+	"metric_rule_failed":           {},
+	"threshold_failed":             {},
+	"job_failed":                   {},
+	"execution_timeout":            {},
+	"already_unhealthy":            {},
+	"image_pull_failed":            {},
+	"container_start_failed":       {},
+	"pending_timeout":              {},
+	"unschedulable":                {},
+	"job_create_rejected":          {},
+	"not_executed":                 {},
 	ReasonOther:                    {},
 }
 
@@ -138,6 +156,26 @@ func RecordBudgetBlock(layer, scope string) {
 	BudgetBlocksByLayerTotal.WithLabelValues(layer, scope).Inc()
 }
 
+// RecordDiagnosticOutcome records aggregate and per-pool/profile diagnostic
+// outcome counters and optional job duration histograms with bounded labels.
+func RecordDiagnosticOutcome(pool, profile, verdict, reason string, durationSeconds float64, observeDuration bool) {
+	pool = strings.TrimSpace(pool)
+	if pool == "" {
+		pool = defaultPoolMetricLabel
+	}
+	profile = strings.TrimSpace(profile)
+	if profile == "" {
+		profile = defaultProfileMetricLabel
+	}
+	normReason := NormalizeReason(reason)
+	DiagnosticsTotal.WithLabelValues(verdict).Inc()
+	DiagnosticProfileResultsTotal.WithLabelValues(pool, profile, verdict, normReason).Inc()
+	if observeDuration && durationSeconds >= 0 {
+		DiagnosticDurationSeconds.WithLabelValues(verdict).Observe(durationSeconds)
+		DiagnosticProfileDurationSeconds.WithLabelValues(pool, profile, verdict).Observe(durationSeconds)
+	}
+}
+
 var (
 	// BuildInfo exposes static controller build metadata (always 1).
 	BuildInfo = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -162,7 +200,14 @@ var (
 	DiagnosticsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nodehealth_diagnostics_total",
 		Help: "Total number of completed node diagnostic verdicts.",
-	}, []string{"verdict"})
+	}, []string{labelVerdict})
+
+	// DiagnosticProfileResultsTotal counts completed diagnostic verdicts partitioned
+	// by managed pool, diagnostic profile name, verdict, and bounded outcome reason.
+	DiagnosticProfileResultsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nodehealth_diagnostic_profile_results_total",
+		Help: "Total number of completed node diagnostic verdicts by pool, profile, verdict, and reason.",
+	}, []string{labelPool, labelProfile, labelVerdict, labelReason})
 
 	// DiagnosticInconclusiveTotal counts diagnostic Jobs that could not execute
 	// partitioned by the non-execution failure reason.
@@ -182,7 +227,15 @@ var (
 		Name:    "nodehealth_diagnostic_duration_seconds",
 		Help:    "Duration of completed node diagnostic jobs in seconds.",
 		Buckets: []float64{10, 30, 60, 120, 300, 600, 1200},
-	}, []string{"verdict"})
+	}, []string{labelVerdict})
+
+	// DiagnosticProfileDurationSeconds observes diagnostic job duration in seconds
+	// partitioned by managed pool, diagnostic profile name, and verdict.
+	DiagnosticProfileDurationSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "nodehealth_diagnostic_profile_duration_seconds",
+		Help:    "Duration of completed node diagnostic jobs in seconds by pool, profile, and verdict.",
+		Buckets: []float64{10, 30, 60, 120, 300, 600, 1200},
+	}, []string{labelPool, labelProfile, labelVerdict})
 
 	// ReportsGCTotal counts garbage-collected terminal NodeReports partitioned by phase.
 	ReportsGCTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -327,6 +380,8 @@ func RegisteredMetricNames() []string {
 		"nodehealth_build_info",
 		"nodehealth_diagnostic_duration_seconds",
 		"nodehealth_diagnostic_inconclusive_total",
+		"nodehealth_diagnostic_profile_duration_seconds",
+		"nodehealth_diagnostic_profile_results_total",
 		"nodehealth_diagnostics_total",
 		"nodehealth_drain_evictions_total",
 		"nodehealth_drains_total",
@@ -390,9 +445,11 @@ func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider, opts
 			BudgetBlocksTotal,
 			BudgetBlocksByLayerTotal,
 			DiagnosticsTotal,
+			DiagnosticProfileResultsTotal,
 			DiagnosticInconclusiveTotal,
 			QuarantineActionsTotal,
 			DiagnosticDurationSeconds,
+			DiagnosticProfileDurationSeconds,
 			ReportsGCTotal,
 			NodeFlappingTotal,
 			DrainsTotal,

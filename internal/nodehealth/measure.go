@@ -46,13 +46,14 @@ const (
 	// DefaultTmpSizeLimit is the default /tmp EmptyDir size limit mounted in diagnostic Jobs.
 	DefaultTmpSizeLimit = "256Mi"
 
-	ncclSummaryLabel = "Avg bus bandwidth"
-	defaultNCCLUnit  = "GB/s"
-	maxK8sNameLen    = 63
-	maxMetricNameLen = 64
-	maxMetricUnitLen = 32
-	maxParsedMetrics = 64
-	floatEqEpsilon   = 1e-9
+	ncclSummaryLabel  = "Avg bus bandwidth"
+	streamTriadPrefix = "Triad:"
+	defaultNCCLUnit   = "GB/s"
+	maxK8sNameLen     = 63
+	maxMetricNameLen  = 64
+	maxMetricUnitLen  = 32
+	maxParsedMetrics  = 64
+	floatEqEpsilon    = 1e-9
 )
 
 // SanitizeMetricField strips non-printable ASCII and control characters
@@ -396,9 +397,32 @@ func parseNCCLSummary(line string) (*nhv1alpha1.DiagnosticMetric, bool) {
 	}, true
 }
 
+func parseSTREAMTriad(line string) (*nhv1alpha1.DiagnosticMetric, bool) {
+	rest, ok := strings.CutPrefix(line, streamTriadPrefix)
+	if !ok {
+		return nil, false
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return nil, false
+	}
+	mbps, ok := ParseFloat(fields[0])
+	if !ok || mbps < 0 {
+		return nil, false
+	}
+	// STREAM prints Triad rate in MB/s; convert to GB/s (1e3 MB/s) to match host_mem_bw_gbps.
+	gbps := math.Round(mbps/10.0) / 100.0
+	return &nhv1alpha1.DiagnosticMetric{
+		Name:  "host_mem_bw_gbps",
+		Value: strconv.FormatFloat(gbps, 'f', -1, 64),
+		Unit:  defaultNCCLUnit,
+	}, true
+}
+
 // ParseAllDiagnosticMetrics extracts all reported diagnostic measurements (JSON
-// metric markers or nccl-tests summary lines) from container output in chronological order,
-// capping the returned slice to the last maxParsedMetrics entries to bound etcd status size.
+// metric markers, nccl-tests summary lines, or STREAM Triad lines) from container
+// output in chronological order, capping the returned slice to the last
+// maxParsedMetrics entries to bound etcd status size.
 func ParseAllDiagnosticMetrics(output string) []nhv1alpha1.DiagnosticMetric {
 	var metrics []nhv1alpha1.DiagnosticMetric
 	rem := output
@@ -423,6 +447,12 @@ func ParseAllDiagnosticMetrics(output string) []nhv1alpha1.DiagnosticMetric {
 		if raw[start] == '{' {
 			line := strings.TrimRight(raw[start:], " \t\r")
 			if m, ok := parseJSONMarker(line); ok {
+				metrics = append(metrics, *m)
+			}
+			continue
+		}
+		if raw[start] == 'T' && strings.HasPrefix(raw[start:], streamTriadPrefix) {
+			if m, ok := parseSTREAMTriad(raw[start:]); ok {
 				metrics = append(metrics, *m)
 			}
 			continue
