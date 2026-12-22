@@ -25,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,8 +39,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+	"github.com/scclabs/nodehealth/internal/metrics"
 	"github.com/scclabs/nodehealth/internal/notify"
 )
+
+func readPromCounter(t *testing.T, c prometheus.Counter) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := c.Write(&m); err != nil {
+		t.Fatalf("read prometheus counter: %v", err)
+	}
+	return m.GetCounter().GetValue()
+}
 
 func TestB30ZeroBudgetPercentFreezesOrEnforcesExactFloor(t *testing.T) {
 	if allowed, pct := BudgetLimit(1000, 0, 0); allowed != 0 || pct != 0 {
@@ -578,9 +590,13 @@ func TestB31DrainRespectsGlobalAndPerPoolDryRun(t *testing.T) {
 				Policies: store,
 				DryRun:   tc.globalDryRun,
 			}
+			beforeDryRun := readPromCounter(t, metrics.DrainsTotal.WithLabelValues(drainResultDryRun))
 			res, err := r.Reconcile(context.Background(), ctrl.Request{Name: testNode1})
 			if err != nil {
 				t.Fatalf("Reconcile: %v", err)
+			}
+			if gotDelta := readPromCounter(t, metrics.DrainsTotal.WithLabelValues(drainResultDryRun)) - beforeDryRun; gotDelta != 1 {
+				t.Fatalf("expected DrainsTotal{result=%q} delta 1, got %v", drainResultDryRun, gotDelta)
 			}
 			if res.RequeueAfter != 0 {
 				t.Fatalf("expected no requeue in dry-run, got %v", res.RequeueAfter)

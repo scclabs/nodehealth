@@ -96,9 +96,10 @@ BW_BIN=$(find_tool ib_write_bw || true)
 LAT_BIN=$(find_tool ib_write_lat || true)
 if [[ -z "${BW_BIN}" || -z "${LAT_BIN}" || "${ACTIVE_PORTS}" -eq 0 ]]; then
   log_warn "perftest binaries unavailable or no active RDMA ports (active=${ACTIVE_PORTS})"
-  emit_metric "rdma_min_bw_gbps" 0 "Gbps"
-  emit_metric "rdma_max_lat_us"  9999 "us"
-  emit_metric "rdma_err_delta"   0 "count"
+  emit_metric "rdma_min_bw_gbps"    0 "Gbps"
+  emit_metric "rdma_max_lat_us"     9999 "us"
+  emit_metric "rdma_max_lat_p99_us" 9999 "us"
+  emit_metric "rdma_err_delta"      0 "count"
   exit 0
 fi
 
@@ -107,8 +108,11 @@ HCA_LIST="${RDMA_HCAS:-${DETECTED_HCAS}}"
 IFS=',' read -r -a HCAS <<< "${HCA_LIST}"
 
 RDMA_USE_CUDA="${RDMA_USE_CUDA:-auto}"
+RDMA_PORT_BASE="${RDMA_PORT_BASE:-18515}"
+RDMA_LAT_STAT="${RDMA_LAT_STAT:-avg}"
 MIN_BW_GBPS=999999
 MAX_LAT_US=0
+MAX_LAT_P99_US=0
 RUN_PAIRS=0
 NGPU="${DIAG_GPU_COUNT:-0}"
 
@@ -159,19 +163,26 @@ run_bw_lat_once() {
     sleep 1
   fi
 
-  local lat=9999
+  local lat_avg=9999 lat_p99=9999
   if "${LAT_BIN}" -d "${cli_hca}" -p "$((port + 100))" "${cli_extra[@]}" \
       -s 64 -n 1000 --out_json --out_json_file="${lat_out}" "${peer_host}" >/dev/null 2>&1; then
-    lat=$(jq -r '.results.t_avg // 9999' "${lat_out}" 2>/dev/null || echo 9999)
+    lat_avg=$(jq -r '.results.t_avg // 9999' "${lat_out}" 2>/dev/null || echo 9999)
+    lat_p99=$(jq -r '.results.percentile_99 // .results["99%_percentile"] // .results.t_avg // 9999' "${lat_out}" 2>/dev/null || echo "${lat_avg}")
   fi
   if [[ -n "${srv_pid}" ]]; then
     kill "${srv_pid}" 2>/dev/null || true
     wait "${srv_pid}" 2>/dev/null || true
   fi
 
-  log_info "perftest cli_hca=${cli_hca} srv_hca=${srv_hca:-responder} cuda=${use_cuda} bw=${bw}Gbps lat=${lat}us"
+  local lat_selected="${lat_avg}"
+  if [[ "${RDMA_LAT_STAT}" == "p99" ]]; then
+    lat_selected="${lat_p99}"
+  fi
+
+  log_info "perftest cli_hca=${cli_hca} srv_hca=${srv_hca:-responder} cuda=${use_cuda} bw=${bw}Gbps lat_avg=${lat_avg}us lat_p99=${lat_p99}us"
   MIN_BW_GBPS=$(awk -v a="${MIN_BW_GBPS}" -v b="${bw}" 'BEGIN{print (b<a)?b:a}')
-  MAX_LAT_US=$(awk -v a="${MAX_LAT_US}" -v b="${lat}" 'BEGIN{print (b>a)?b:a}')
+  MAX_LAT_US=$(awk -v a="${MAX_LAT_US}" -v b="${lat_selected}" 'BEGIN{print (b>a)?b:a}')
+  MAX_LAT_P99_US=$(awk -v a="${MAX_LAT_P99_US}" -v b="${lat_p99}" 'BEGIN{print (b>a)?b:a}')
   RUN_PAIRS=$((RUN_PAIRS + 1))
   return 0
 }
@@ -182,6 +193,7 @@ run_pair() {
     run_bw_lat_once "${srv_hca}" "${srv_gpu}" "${cli_hca}" "${cli_gpu}" "${port}" "${peer_host}" "true" || {
       MIN_BW_GBPS=0
       MAX_LAT_US=9999
+      MAX_LAT_P99_US=9999
       RUN_PAIRS=$((RUN_PAIRS + 1))
     }
   elif [[ "${RDMA_USE_CUDA}" == "auto" && "${NGPU}" -gt 0 ]]; then
@@ -190,6 +202,7 @@ run_pair() {
       run_bw_lat_once "${srv_hca}" "${srv_gpu}" "${cli_hca}" "${cli_gpu}" "${port}" "${peer_host}" "false" || {
         MIN_BW_GBPS=0
         MAX_LAT_US=9999
+        MAX_LAT_P99_US=9999
         RUN_PAIRS=$((RUN_PAIRS + 1))
       }
     fi
@@ -197,6 +210,7 @@ run_pair() {
     run_bw_lat_once "${srv_hca}" "${srv_gpu}" "${cli_hca}" "${cli_gpu}" "${port}" "${peer_host}" "false" || {
       MIN_BW_GBPS=0
       MAX_LAT_US=9999
+      MAX_LAT_P99_US=9999
       RUN_PAIRS=$((RUN_PAIRS + 1))
     }
   fi
@@ -204,29 +218,31 @@ run_pair() {
 
 if [[ "${MODE}" == "loopback" ]]; then
   if (( ${#HCAS[@]} == 1 )) && [[ "${RDMA_ALLOW_SELF_LOOPBACK:-true}" == "true" ]]; then
-    run_pair "${HCAS[0]}" 0 "${HCAS[0]}" 0 18515 "127.0.0.1"
+    run_pair "${HCAS[0]}" 0 "${HCAS[0]}" 0 "${RDMA_PORT_BASE}" "127.0.0.1"
   else
     for ((i = 0; i + 1 < ${#HCAS[@]}; i += 2)); do
       local_gpu_a=$(( NGPU > 0 ? i % NGPU : 0 ))
       local_gpu_b=$(( NGPU > 0 ? (i + 1) % NGPU : 0 ))
-      run_pair "${HCAS[$i]}" "${local_gpu_a}" "${HCAS[$((i + 1))]}" "${local_gpu_b}" "$((18515 + i))" "127.0.0.1"
+      run_pair "${HCAS[$i]}" "${local_gpu_a}" "${HCAS[$((i + 1))]}" "${local_gpu_b}" "$((RDMA_PORT_BASE + i))" "127.0.0.1"
     done
   fi
 elif [[ "${MODE}" == "responder" && -n "${RDMA_RESPONDER_HOST:-}" ]]; then
   for ((i = 0; i < ${#HCAS[@]}; i++)); do
     local_gpu=$(( NGPU > 0 ? i % NGPU : 0 ))
-    run_pair "" "" "${HCAS[$i]}" "${local_gpu}" "$((18515 + i))" "${RDMA_RESPONDER_HOST}"
+    run_pair "" "" "${HCAS[$i]}" "${local_gpu}" "$((RDMA_PORT_BASE + i))" "${RDMA_RESPONDER_HOST}"
   done
 fi
 
 if (( RUN_PAIRS == 0 )); then
   MIN_BW_GBPS=0
   MAX_LAT_US=9999
+  MAX_LAT_P99_US=9999
 fi
 
 ERR_AFTER=$(sum_rdma_errors)
 ERR_DELTA=$(( ERR_AFTER >= ERR_BEFORE ? ERR_AFTER - ERR_BEFORE : 0 ))
 
-emit_metric "rdma_min_bw_gbps" "${MIN_BW_GBPS}" "Gbps"
-emit_metric "rdma_max_lat_us"  "${MAX_LAT_US}"  "us"
-emit_metric "rdma_err_delta"   "${ERR_DELTA}"   "count"
+emit_metric "rdma_min_bw_gbps"    "${MIN_BW_GBPS}"    "Gbps"
+emit_metric "rdma_max_lat_us"     "${MAX_LAT_US}"     "us"
+emit_metric "rdma_max_lat_p99_us" "${MAX_LAT_P99_US}" "us"
+emit_metric "rdma_err_delta"      "${ERR_DELTA}"      "count"

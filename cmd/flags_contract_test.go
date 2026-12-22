@@ -548,6 +548,29 @@ func TestMetricsMatchPrometheusRules(t *testing.T) {
 	}
 }
 
+func TestMetricsMatchGrafanaDashboard(t *testing.T) {
+	dashPath := filepath.Join("..", "charts", "nodehealth", "dashboards", "nodehealth-overview.json")
+	raw, err := os.ReadFile(dashPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", dashPath, err)
+	}
+	registered := registeredMetricSet()
+	seen := make(map[string]struct{})
+	for _, name := range metricNamePattern.FindAllString(string(raw), -1) {
+		base := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(name, "_bucket"), "_sum"), "_count")
+		if _, dup := seen[base]; dup {
+			continue
+		}
+		seen[base] = struct{}{}
+		if _, ok := registered[base]; !ok {
+			t.Errorf("nodehealth-overview.json references unregistered metric %q (raw %q)", base, name)
+		}
+	}
+	if len(seen) == 0 {
+		t.Fatalf("no nodehealth_* metrics found in %s", dashPath)
+	}
+}
+
 func TestObservabilityDocMetricsMatchCode(t *testing.T) {
 	docPath := filepath.Join("..", "docs", "observability.md")
 	raw, err := os.ReadFile(docPath)

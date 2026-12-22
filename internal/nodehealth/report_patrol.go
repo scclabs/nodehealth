@@ -46,14 +46,22 @@ func (r *NodeReportReconciler) reconcilePatrol(
 	// Job; retry budget-gated quarantine escalation without creating a second Job.
 	if report.Status.Phase == nhv1alpha1.ReportPhaseBlockedByBudget {
 		failReason := "DiagnosticFailed"
+		metricReason := "job_failed"
 		if len(report.Status.Metrics) > 0 || report.Status.Metric != nil { //nolint:staticcheck // Backward-compatible v1alpha1 metric mirror.
 			failReason = "ThresholdFailed"
+			if len(prof.MetricRules) > 0 {
+				metricReason = "metric_rule_failed"
+			} else {
+				metricReason = "threshold_failed"
+			}
 		}
 		msg := fmt.Sprintf("Patrol diagnostic on node %s failed; node permanently quarantined", node.Name)
 		if report.Status.DiagnosticJob != "" {
 			msg = fmt.Sprintf("Patrol diagnostic job %s failed; node permanently quarantined", report.Status.DiagnosticJob)
 		}
-		return r.escalatePatrolFailure(ctx, report, beforeStatus, node, eff, failReason, msg, report.Status.Metric, nil, now) //nolint:staticcheck // Backward-compatible v1alpha1 metric mirror.
+		return r.escalatePatrolFailure(
+			ctx, report, beforeStatus, node, eff, prof.Name, failReason, metricReason, msg,
+			report.Status.Metric, report.Status.Metrics, nil, now) //nolint:staticcheck // Backward-compatible v1alpha1 metric mirror.
 	}
 
 	if report.Status.DiagnosticJob == "" {
@@ -144,8 +152,10 @@ func (r *NodeReportReconciler) escalatePatrolFailure(
 	beforeStatus *nhv1alpha1.NodeReportStatus,
 	node *corev1.Node,
 	eff ResolvedPolicy,
-	failReason, msg string,
+	profileName string,
+	failReason, metricReason, msg string,
 	metric *nhv1alpha1.DiagnosticMetric,
+	allMetrics []nhv1alpha1.DiagnosticMetric,
 	job *batchv1.Job,
 	now time.Time,
 ) (ctrl.Result, error) {
@@ -168,6 +178,7 @@ func (r *NodeReportReconciler) escalatePatrolFailure(
 			Reason:    report.Spec.Reason,
 			Report:    report.Name,
 			Metric:    metric,
+			Metrics:   allMetrics,
 			Message:   budgetReason,
 		})
 		if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
@@ -194,10 +205,8 @@ func (r *NodeReportReconciler) escalatePatrolFailure(
 		return ctrl.Result{}, err
 	}
 	metrics.RecordQuarantineAction("L3", "escalate_unhealthy", report.Spec.Reason, false)
-	metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
-	if job != nil && !job.CreationTimestamp.IsZero() {
-		metrics.DiagnosticDurationSeconds.WithLabelValues("confirmed_unhealthy").Observe(now.Sub(job.CreationTimestamp.Time).Seconds())
-	}
+	dur, hasDur := jobDurationSeconds(job, now)
+	metrics.RecordDiagnosticOutcome(eff.PolicyName, profileName, "confirmed_unhealthy", metricReason, dur, hasDur)
 	r.notify(notify.EventPayload{
 		Event:     notify.EventDiagnosticFailed,
 		Timestamp: now.UTC(),
@@ -207,6 +216,7 @@ func (r *NodeReportReconciler) escalatePatrolFailure(
 		Reason:    report.Spec.Reason,
 		Report:    report.Name,
 		Metric:    metric,
+		Metrics:   allMetrics,
 		Message:   msg,
 	})
 	return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, failReason, msg, now, false)

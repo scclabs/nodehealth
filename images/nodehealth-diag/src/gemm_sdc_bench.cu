@@ -1,13 +1,16 @@
 // Copyright 2026.
 // SPDX-License-Identifier: Apache-2.0
 //
-// gemm_sdc_bench: lightweight multi-GPU concurrent BF16/FP16 Tensor Core GEMM
-// benchmark with deterministic GPU-side bit-exact SDC verification and NVML
-// thermal/power throttling monitoring. Outputs NodeHealth JSON metric markers.
+// gemm_sdc_bench: lightweight multi-GPU concurrent BF16/FP16/FP8 Tensor Core
+// GEMM benchmark with deterministic GPU-side bit-exact SDC verification and
+// NVML thermal/power throttling monitoring. Outputs NodeHealth JSON metric
+// markers.
 
+#include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <nvml.h>
 
@@ -65,6 +68,11 @@ __device__ inline __half from_float<__half>(float v) {
   return __float2half(v);
 }
 
+template <>
+__device__ inline __nv_fp8_e4m3 from_float<__nv_fp8_e4m3>(float v) {
+  return __nv_fp8_e4m3(v);
+}
+
 template <typename T>
 __global__ void init_deterministic_kernel(T* out, size_t n, uint32_t seed) {
   size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -103,12 +111,41 @@ __global__ void flip_one_bit_kernel(float* buf) {
   }
 }
 
+__global__ void check_finite_bf16_kernel(const __nv_bfloat16* buf, size_t n,
+                                         unsigned long long* err_count) {
+  size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  if (!isfinite(__bfloat162float(buf[idx]))) {
+    atomicAdd(err_count, 1ULL);
+  }
+}
+
+__global__ void compare_exact_bf16_kernel(const __nv_bfloat16* a, const __nv_bfloat16* b, size_t n,
+                                          unsigned long long* err_count) {
+  size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  float fa = __bfloat162float(a[idx]);
+  float fb = __bfloat162float(b[idx]);
+  if (!isfinite(fa) || !isfinite(fb) || __bfloat16_as_ushort(a[idx]) != __bfloat16_as_ushort(b[idx])) {
+    atomicAdd(err_count, 1ULL);
+  }
+}
+
+__global__ void flip_one_bit_bf16_kernel(__nv_bfloat16* buf) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    unsigned short bits = __bfloat16_as_ushort(buf[0]);
+    bits ^= static_cast<unsigned short>(0x0001u);
+    buf[0] = __ushort_as_bfloat16(bits);
+  }
+}
+
 struct WorkerResult {
   int gpu_id = 0;
   bool ok = false;
   double tflops = 0.0;
   uint64_t iters = 0;
   uint64_t sdc_errors = 0;
+  std::string actual_dtype;
   std::string err_msg;
 };
 
@@ -126,8 +163,10 @@ void emit_metric_int(const char* name, uint64_t val, const char* unit) {
 
 template <typename ElemT>
 void run_gpu_worker(int gpu_id, int duration_sec, int size, int check_interval, bool inject_sdc,
-                    cudaDataType_t elem_type, SimpleBarrier* barrier, WorkerResult* out) {
+                    cudaDataType_t elem_type, const char* dtype_label, SimpleBarrier* barrier,
+                    WorkerResult* out) {
   out->gpu_id = gpu_id;
+  out->actual_dtype = dtype_label;
   cudaError_t ce = cudaSetDevice(gpu_id);
   if (ce != cudaSuccess) {
     out->err_msg = std::string("cudaSetDevice: ") + cudaGetErrorString(ce);
@@ -250,6 +289,215 @@ void run_gpu_worker(int gpu_id, int duration_sec, int size, int check_interval, 
   cleanup();
 }
 
+void run_fp8_gpu_worker(int gpu_id, int duration_sec, int size, int check_interval, bool inject_sdc,
+                        bool fallback_to_bf16, SimpleBarrier* barrier, WorkerResult* out) {
+  out->gpu_id = gpu_id;
+  out->actual_dtype = "fp8";
+  cudaError_t ce = cudaSetDevice(gpu_id);
+  if (ce != cudaSuccess) {
+    out->err_msg = std::string("cudaSetDevice: ") + cudaGetErrorString(ce);
+    barrier->wait();
+    return;
+  }
+
+  cudaDeviceProp prop{};
+  if (cudaGetDeviceProperties(&prop, gpu_id) != cudaSuccess) {
+    out->err_msg = "cudaGetDeviceProperties failed";
+    barrier->wait();
+    return;
+  }
+  const bool supports_fp8 = (prop.major > 8) || (prop.major == 8 && prop.minor >= 9);
+  if (!supports_fp8) {
+    if (fallback_to_bf16) {
+      std::fprintf(stderr,
+                   "[WARN] gpu=%d compute capability %d.%d does not support native FP8; falling back to bf16\n",
+                   gpu_id, prop.major, prop.minor);
+      run_gpu_worker<__nv_bfloat16>(gpu_id, duration_sec, size, check_interval, inject_sdc,
+                                    CUDA_R_16BF, "bf16", barrier, out);
+      return;
+    }
+    out->err_msg = "FP8 requires compute capability >= 8.9";
+    barrier->wait();
+    return;
+  }
+
+  // Align matrix dimension to 16 for FP8 Tensor Core layouts.
+  const int aligned_size = ((size + 15) / 16) * 16;
+  const size_t elems = static_cast<size_t>(aligned_size) * static_cast<size_t>(aligned_size);
+
+  cublasLtHandle_t lt_handle = nullptr;
+  cublasLtMatmulDesc_t op_desc = nullptr;
+  cublasLtMatrixLayout_t layout_a = nullptr;
+  cublasLtMatrixLayout_t layout_b = nullptr;
+  cublasLtMatrixLayout_t layout_d = nullptr;
+  cublasLtMatmulPreference_t pref = nullptr;
+
+  __nv_fp8_e4m3* d_a = nullptr;
+  __nv_fp8_e4m3* d_b = nullptr;
+  __nv_bfloat16* d_golden = nullptr;
+  __nv_bfloat16* d_cur = nullptr;
+  float* d_a_scale = nullptr;
+  float* d_b_scale = nullptr;
+  void* d_workspace = nullptr;
+  unsigned long long* d_err = nullptr;
+
+  auto cleanup = [&]() {
+    if (d_workspace) cudaFree(d_workspace);
+    if (d_a) cudaFree(d_a);
+    if (d_b) cudaFree(d_b);
+    if (d_golden) cudaFree(d_golden);
+    if (d_cur) cudaFree(d_cur);
+    if (d_a_scale) cudaFree(d_a_scale);
+    if (d_b_scale) cudaFree(d_b_scale);
+    if (d_err) cudaFree(d_err);
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (layout_a) cublasLtMatrixLayoutDestroy(layout_a);
+    if (layout_b) cublasLtMatrixLayoutDestroy(layout_b);
+    if (layout_d) cublasLtMatrixLayoutDestroy(layout_d);
+    if (op_desc) cublasLtMatmulDescDestroy(op_desc);
+    if (lt_handle) cublasLtDestroy(lt_handle);
+  };
+
+  if (cublasLtCreate(&lt_handle) != CUBLAS_STATUS_SUCCESS) {
+    out->err_msg = "cublasLtCreate failed";
+    cleanup();
+    barrier->wait();
+    return;
+  }
+
+  if (cudaMalloc(&d_a, elems * sizeof(__nv_fp8_e4m3)) != cudaSuccess ||
+      cudaMalloc(&d_b, elems * sizeof(__nv_fp8_e4m3)) != cudaSuccess ||
+      cudaMalloc(&d_golden, elems * sizeof(__nv_bfloat16)) != cudaSuccess ||
+      cudaMalloc(&d_cur, elems * sizeof(__nv_bfloat16)) != cudaSuccess ||
+      cudaMalloc(&d_a_scale, sizeof(float)) != cudaSuccess ||
+      cudaMalloc(&d_b_scale, sizeof(float)) != cudaSuccess ||
+      cudaMalloc(&d_err, sizeof(unsigned long long)) != cudaSuccess) {
+    out->err_msg = "cudaMalloc failed for FP8 buffers";
+    cleanup();
+    barrier->wait();
+    return;
+  }
+
+  const float h_scale = 1.0f;
+  if (cudaMemcpy(d_a_scale, &h_scale, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+      cudaMemcpy(d_b_scale, &h_scale, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+    out->err_msg = "cudaMemcpy failed for FP8 scales";
+    cleanup();
+    barrier->wait();
+    return;
+  }
+
+  const int threads = 256;
+  const int blocks = static_cast<int>((elems + threads - 1) / threads);
+  init_deterministic_kernel<__nv_fp8_e4m3><<<blocks, threads>>>(d_a, elems, 0x12345678u + gpu_id * 17u);
+  init_deterministic_kernel<__nv_fp8_e4m3><<<blocks, threads>>>(d_b, elems, 0x87654321u + gpu_id * 31u);
+
+  // TN layout (TRANSA=T, TRANSB=N) with BF16 output is natively supported on
+  // Ada (SM89), Hopper (SM90), and Blackwell (SM120) FP8 Tensor Cores.
+  cublasOperation_t trans_a = CUBLAS_OP_T;
+  cublasOperation_t trans_b = CUBLAS_OP_N;
+  const size_t max_workspace = 32ULL * 1024ULL * 1024ULL;
+  cublasLtMatmulHeuristicResult_t heuristic{};
+  int returned_results = 0;
+
+  if (cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_a_scale, sizeof(d_a_scale)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_b_scale, sizeof(d_b_scale)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&layout_a, CUDA_R_8F_E4M3, aligned_size, aligned_size, aligned_size) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&layout_b, CUDA_R_8F_E4M3, aligned_size, aligned_size, aligned_size) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&layout_d, CUDA_R_16BF, aligned_size, aligned_size, aligned_size) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_workspace, sizeof(max_workspace)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulAlgoGetHeuristic(lt_handle, op_desc, layout_a, layout_b, layout_d, layout_d, pref, 1, &heuristic, &returned_results) != CUBLAS_STATUS_SUCCESS ||
+      returned_results == 0) {
+    out->err_msg = "cublasLt FP8 heuristic initialization failed";
+    cleanup();
+    barrier->wait();
+    return;
+  }
+
+  size_t ws_size = heuristic.workspaceSize;
+  if (ws_size > 0 && cudaMalloc(&d_workspace, ws_size) != cudaSuccess) {
+    out->err_msg = "cudaMalloc failed for FP8 workspace";
+    cleanup();
+    barrier->wait();
+    return;
+  }
+
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  auto do_gemm = [&](__nv_bfloat16* dst) -> cublasStatus_t {
+    return cublasLtMatmul(lt_handle, op_desc,
+                          &alpha, d_a, layout_a,
+                          d_b, layout_b,
+                          &beta, dst, layout_d,
+                          dst, layout_d,
+                          &heuristic.algo,
+                          d_workspace, ws_size,
+                          0);
+  };
+
+  if (do_gemm(d_golden) != CUBLAS_STATUS_SUCCESS || cudaDeviceSynchronize() != cudaSuccess) {
+    out->err_msg = "FP8 golden GEMM failed";
+    cleanup();
+    barrier->wait();
+    return;
+  }
+
+  unsigned long long h_err = 0;
+  cudaMemset(d_err, 0, sizeof(unsigned long long));
+  check_finite_bf16_kernel<<<blocks, threads>>>(d_golden, elems, d_err);
+  cudaMemcpy(&h_err, d_err, sizeof(unsigned long long), cudaMemcpyDeviceToHost);
+  uint64_t sdc_errors = (h_err > 0) ? 1 : 0;
+
+  barrier->wait();
+
+  const auto t_start = std::chrono::steady_clock::now();
+  uint64_t iters = 0;
+  while (true) {
+    if (do_gemm(d_cur) != CUBLAS_STATUS_SUCCESS) {
+      out->err_msg = "cublasLtMatmul FP8 failed during loop";
+      cleanup();
+      return;
+    }
+    iters++;
+    if (check_interval > 0 && (iters % static_cast<uint64_t>(check_interval) == 0)) {
+      if (inject_sdc && gpu_id == 0 && iters == static_cast<uint64_t>(check_interval)) {
+        flip_one_bit_bf16_kernel<<<1, 1>>>(d_cur);
+      }
+      cudaMemset(d_err, 0, sizeof(unsigned long long));
+      compare_exact_bf16_kernel<<<blocks, threads>>>(d_cur, d_golden, elems, d_err);
+      if (cudaMemcpy(&h_err, d_err, sizeof(unsigned long long), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        out->err_msg = "cudaMemcpy FP8 SDC counter failed";
+        cleanup();
+        return;
+      }
+      if (h_err > 0) {
+        sdc_errors++;
+      }
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+      out->err_msg = "cudaDeviceSynchronize failed during FP8 loop";
+      cleanup();
+      return;
+    }
+    const double elapsed =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    if (elapsed >= static_cast<double>(duration_sec)) {
+      const double flops = 2.0 * static_cast<double>(aligned_size) * static_cast<double>(aligned_size) *
+                           static_cast<double>(aligned_size) * static_cast<double>(iters);
+      out->tflops = flops / elapsed / 1e12;
+      out->iters = iters;
+      out->sdc_errors = sdc_errors;
+      out->ok = true;
+      break;
+    }
+  }
+  cleanup();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -258,6 +506,13 @@ int main(int argc, char** argv) {
   int check_interval = 10;
   std::string dtype = "bf16";
   bool inject_sdc = false;
+  bool fp8_fallback = true;
+
+  if (const char* env_fb = std::getenv("GEMM_FP8_FALLBACK")) {
+    if (std::strcmp(env_fb, "strict") == 0 || std::strcmp(env_fb, "false") == 0) {
+      fp8_fallback = false;
+    }
+  }
 
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
@@ -270,6 +525,8 @@ int main(int argc, char** argv) {
       check_interval = std::max(0, std::atoi(argv[++i]));
     } else if (std::strcmp(argv[i], "--inject-sdc") == 0) {
       inject_sdc = true;
+    } else if (std::strcmp(argv[i], "--strict-fp8") == 0) {
+      fp8_fallback = false;
     }
   }
 
@@ -304,12 +561,15 @@ int main(int argc, char** argv) {
 
   for (int g = 0; g < ngpu; ++g) {
     workers.emplace_back([&, g]() {
-      if (dtype == "fp16") {
+      if (dtype == "fp8") {
+        run_fp8_gpu_worker(g, duration_sec, size, check_interval, inject_sdc,
+                           fp8_fallback, &barrier, &results[g]);
+      } else if (dtype == "fp16") {
         run_gpu_worker<__half>(g, duration_sec, size, check_interval, inject_sdc,
-                               CUDA_R_16F, &barrier, &results[g]);
+                               CUDA_R_16F, "fp16", &barrier, &results[g]);
       } else {
         run_gpu_worker<__nv_bfloat16>(g, duration_sec, size, check_interval, inject_sdc,
-                                      CUDA_R_16BF, &barrier, &results[g]);
+                                      CUDA_R_16BF, "bf16", &barrier, &results[g]);
       }
       finished.fetch_add(1);
     });
@@ -361,7 +621,7 @@ int main(int argc, char** argv) {
     max_tf = std::max(max_tf, r.tflops);
     total_sdc += r.sdc_errors;
     std::fprintf(stderr, "[INFO] gpu=%d dtype=%s size=%d iters=%llu tflops=%.2f sdc_errors=%llu\n",
-                 r.gpu_id, dtype.c_str(), size,
+                 r.gpu_id, r.actual_dtype.c_str(), size,
                  static_cast<unsigned long long>(r.iters), r.tflops,
                  static_cast<unsigned long long>(r.sdc_errors));
   }

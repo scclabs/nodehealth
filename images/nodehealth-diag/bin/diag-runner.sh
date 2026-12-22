@@ -61,6 +61,9 @@ case "${SUITE}" in
       run_step "storage-fio" 90  "${SCRIPT_DIR}/check_storage_fio.sh" --dir "${DIAG_STORAGE_PATH}"
     fi
     ;;
+  rdma-responder)
+    exec "${SCRIPT_DIR}/rdma-responder.sh"
+    ;;
   *)
     log_warn "Unsupported diagnostic suite=${SUITE}"
     exit 1

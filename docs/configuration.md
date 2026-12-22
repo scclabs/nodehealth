@@ -64,7 +64,7 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 
 ### 指标输出格式与阈值校验
 
-诊断容器退出成功后，控制器从 Pod 日志按时间顺序提取全部指标写入 `NodeReport.status.metrics`，并将最后一项写入主指标 `NodeReport.status.metric`（当诊断 `Job` 失败或超时时，控制器亦会以 Best-Effort 方式采集已输出的部分指标写入 `NodeReport.status.metrics` 并在 Webhook 中透传，便于定位故障现场），支持两种日志格式：
+诊断容器退出成功后，控制器从 Pod 日志按时间顺序提取全部指标写入 `NodeReport.status.metrics`，并将最后一项写入主指标 `NodeReport.status.metric`（当诊断 `Job` 失败或超时时，控制器亦会以 Best-Effort 方式采集已输出的部分指标写入 `NodeReport.status.metrics` 并在 Webhook 的 `metrics` 数组与 `metric` 字段中透传，便于定位故障现场），支持三种日志格式：
 
 1. **JSON Marker**（单行 JSON，推荐用于自定义压测脚本与多指标输出）：
    ```json
@@ -73,6 +73,10 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 2. **`nccl-tests` 标准汇总行**：
    ```text
    # Avg bus bandwidth    : 185.62
+   ```
+3. **`STREAM` 主机内存 Triad 汇总行**（自动换算为 `host_mem_bw_gbps` / `GB/s`）：
+   ```text
+   Triad:          215400.0     0.0110     0.0109     0.0112
    ```
 
 当配置了 `--min-metric-value`（或 `DiagnosticProfile.minMetricValue`）时，控制器按 `--diagnostic-metric-operator`（`controller.diagnosticMetricOperator`，默认 `gte`）执行阈值判定：
@@ -100,7 +104,7 @@ Safe Drain 默认关闭（`--enable-drain=false` / `controller.drain.enabled=fal
 
 - **默认订阅事件**：`NodeQuarantined`、`QuarantineBlockedByBudget`、`DiagnosticFailed`、`DiagnosticInconclusive`、`NodeDrained`、`NodeDrainTimeout`、`NodeRecovered`（涵盖 L1 条件自愈、L3 `Verify` 复检通过及 L3 疑似压测通过解除 `node-suspected` 污点）、`NodeFlappingDetected`（可通过 `controller.webhook.events` 自定义过滤，另可选订阅 `NodeSuspected`）。
 - **请求头与鉴权**：`Content-Type: application/json`、`X-NodeHealth-Event: <event>`；配置签名密钥时附加 `X-NodeHealth-Signature: sha256=<hex>`；配置 `--webhook-auth-header-file`（`controller.webhook.authHeaderSecretName`）时热加载并附加 `Authorization` 请求头。
-- **载荷字段**：包含 `cluster`（由 `controller.clusterName` 填充）、`policy`（所属节点池策略名）、`node`、`layer`、`reason`、`report`、`metric`、`message`。如需对接飞书/企微/Slack/PagerDuty，建议通过外部轻量 Webhook Adapter 转换报文格式，保持控制器与 IM 厂商协议解耦。
+- **载荷字段**：包含 `cluster`（由 `controller.clusterName` 填充）、`policy`（所属节点池策略名）、`node`、`layer`、`reason`、`report`、`metric`（兼容主指标）、`metrics`（完整多指标列表）、`message`。如需对接飞书/企微/Slack/PagerDuty，建议通过外部轻量 Webhook Adapter 转换报文格式，保持控制器与 IM 厂商协议解耦。
 
 Webhook 的 HTTPS 强制校验与 SSRF IP 阻断机制见 [安全与隔离架构](security.md#webhook-ssrf-防护与凭据安全)。
 
@@ -110,13 +114,13 @@ Webhook 的 HTTPS 强制校验与 SSRF IP 阻断机制见 [安全与隔离架构
 
 NodeHealth 与 `node-problem-detector`（NPD）、DCGM、训练/推理工作负载算子、告警系统及外部调度器完全解耦，不内嵌任何外部 Chart 或组件：
 
-- **L1 内核事件（NPD / DCGM）**：独立部署官方 NPD Chart，并参考 [docs/integrations/npd-rules-example.yaml](integrations/npd-rules-example.yaml) 加载 GPU Xid / RDMA 断链等内核日志监控规则；任意可写入标准 `NodeCondition` 的检测器只需将条件名与状态写入 `--unhealthy-conditions`（或 `NodeHealthPolicy.spec.unhealthyConditions`）即可接入 L1 快路。
+- **L1 内核事件（NPD / DCGM）**：独立部署官方 NPD Chart，并参考 [docs/integrations/npd-rules-example.yaml](integrations/npd-rules-example.yaml)（以及 [docs/integrations/npd-plugins/](integrations/npd-plugins/) 中的参考自定义插件脚本）加载 GPU Xid / RDMA 断链与降级 / 存储挂载监控规则；任意可写入标准 `NodeCondition` 的检测器只需将条件名与状态写入 `--unhealthy-conditions`（或 `NodeHealthPolicy.spec.unhealthyConditions`）即可接入 L1 快路。
 - **L2 疑似故障事件桥接（`SuspectedNodeFault`）**：默认开启（`--enable-event-bridge=true` / `controller.eventBridge.enabled=true`），使用服务端 `FieldSelector`（`reason=SuspectedNodeFault`）仅监听匹配的 `events.k8s.io/v1` Warning Event，自动将其归一化翻译为 `severity: Suspected`、`action: Report` 的 `NodeReport` 进入 L2 交叉聚合与 L3 压测闭环：
   - **节点识别**：优先读取 `related`（`kind: Node`），其次兼容直接挂载在节点上的 `regarding`（`kind: Node`，此时不提取 `taskRef` 防止绕过 `minDistinctTasks`）。
   - **字段提取与证据溯源**：`taskRef` 自动取 `regarding.namespace/regarding.name`，`source` 取 `reportingController`；若 Event 携带 `training.scclabs.dev/evidence-source`（或通用 `evidence-source`）注解，自动透传至 `NodeReport` 的 `nodehealth.scclabs.dev/evidence-source` 注解；若 `note` 采用 `node=<n> source=<s> reason=<r> ...: <detail>` 结构化前缀（如 `scclabs/training`），自动提取 `reason=<r>` 作为 `NodeReport.spec.reason`（便于配合 `DiagnosticProfile.matchReasons` 路由压测），否则回退为 `SuspectedNodeFault`。
   - **多租户防刷与跨命名空间聚合**：通过 `--require-distinct-namespaces`（Helm：`controller.requireDistinctNamespaces`）或在 `NodeHealthPolicy.spec.aggregation.requireDistinctNamespaces: true` 开启跨命名空间去重计数；启用后，携带 `evidence-source=tenant-pod` 或由事件桥接生成的 `Suspected` 报告按 `taskRef` 命名空间前缀去重，防止单一租户在同一命名空间内批量提交失败任务触发 L2 临时隔离。
   - **去重与防护**：按 Event UID 生成确定性报告名并在同节点同 `taskRef` 存在活跃报告时自动去重；跳过不存在、控制面、豁免、池外及已确诊不健康节点；支持 `--event-bridge-allowed-controllers`、`--event-bridge-allowed-kinds`、`--event-bridge-allowed-namespaces` 白名单与 `--event-bridge-max-age`（默认 `30m`）过滤。
-- **周期复检、空闲巡检与多 Profile 样板**：参考 [docs/integrations/scheduled-verify-cronjob-example.yaml](integrations/scheduled-verify-cronjob-example.yaml) 定期复检已隔离节点、参考 [docs/integrations/idle-patrol-cronjob-example.yaml](integrations/idle-patrol-cronjob-example.yaml) 对健康空闲 GPU 池周期执行 `action: Patrol` 体检，以及参考 [docs/integrations/policy-gpu-rdma-example.yaml](integrations/policy-gpu-rdma-example.yaml) 配置多 Profile 生产策略。
+- **周期复检、空闲巡检、跨节点 RDMA 锚点与多 Profile 样板**：参考 [docs/integrations/scheduled-verify-cronjob-example.yaml](integrations/scheduled-verify-cronjob-example.yaml) 定期复检已隔离节点、参考 [docs/integrations/idle-patrol-cronjob-example.yaml](integrations/idle-patrol-cronjob-example.yaml) 对健康空闲 GPU 池周期执行 `action: Patrol` 体检、参考 [docs/integrations/rdma-responder-example.yaml](integrations/rdma-responder-example.yaml) 部署跨机架 RDMA Responder 锚点，以及参考 [docs/integrations/policy-gpu-rdma-example.yaml](integrations/policy-gpu-rdma-example.yaml) 配置多 Profile 生产策略。
 
 ---
 

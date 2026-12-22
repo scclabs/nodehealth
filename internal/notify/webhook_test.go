@@ -273,6 +273,60 @@ func TestWebhookPayloadFormatAndHMACSignature(t *testing.T) {
 	}
 }
 
+func TestWebhookPayloadMultiMetricsDefensiveCopy(t *testing.T) {
+	gotCh := make(chan EventPayload, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p EventPayload
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		gotCh <- p
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	notifier, err := NewWebhookNotifier(WebhookConfig{
+		URL:             srv.URL,
+		AllowHTTP:       true,
+		AllowPrivateIPs: true,
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- notifier.Start(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Start returned error: %v", err)
+		}
+	}()
+
+	src := []nhv1alpha1.DiagnosticMetric{
+		{Name: "dcgm_diag_pass", Value: "1", Unit: "bool"},
+		{Name: "gemm_min_tflops", Value: "412.5", Unit: "TFLOPS"},
+	}
+	notifier.Notify(EventPayload{
+		Event:   EventDiagnosticFailed,
+		Node:    "gpu-node-01",
+		Metric:  &src[1],
+		Metrics: src,
+	})
+	src[0].Value = "mutated"
+
+	select {
+	case got := <-gotCh:
+		if len(got.Metrics) != 2 || got.Metrics[0].Value != "1" || got.Metrics[1].Name != "gemm_min_tflops" {
+			t.Fatalf("unexpected decoded multi-metrics payload: %+v", got.Metrics)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for multi-metrics webhook")
+	}
+}
+
 func TestWebhookEventFiltering(t *testing.T) {
 	var received []string
 	var mu sync.Mutex

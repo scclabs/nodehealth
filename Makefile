@@ -103,6 +103,11 @@ helm-push: helm-package ## Push the packaged nodehealth chart to GHCR.
 test: manifests generate fmt vet ## Run unit tests with race detector.
 	go test ./... -race -count=1 -coverprofile cover.out
 
+.PHONY: test-scripts
+test-scripts: ## Run offline contract tests for diagnostic image scripts and NPD plugins.
+	$(MAKE) -C images/nodehealth-diag test-scripts
+	docs/integrations/npd-plugins/test_npd_plugins.sh
+
 .PHONY: test-contract
 test-contract: manifests setup-envtest ## Run envtest contract and integration tests against a real apiserver.
 	KUBEBUILDER_ASSETS="$$("$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" \
