@@ -138,6 +138,8 @@
         "poolSelector": { "type": "string" },
         "maxUnhealthyPercent": { "type": "integer", "minimum": 0, "maximum": 100 },
         "maxUnhealthyMin": { "type": "integer", "minimum": 0 },
+        "maxSuspectedPercent": { "type": "integer", "minimum": -1, "maximum": 100 },
+        "maxSuspectedMin": { "type": "integer", "minimum": 0 },
         "autoClearHealthy": { "type": "boolean" },
         "enableAutoVerify": { "type": "boolean" },
         "allowControlPlane": { "type": "boolean" },

@@ -180,13 +180,13 @@ func (r *NodeConditionReconciler) reconcileUnhealthy(
 		}
 	}
 
-	ok, reason, err := eff.Budget.CanQuarantine(node)
+	ok, scope, reason, err := eff.Budget.canQuarantineWithScope(node, QuarantineTierUnhealthy)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if !ok {
-		metrics.BudgetBlocksTotal.Inc()
-		logger.Info("Skipping Node quarantine due to budget", "node", node.Name, "reason", reason)
+		metrics.RecordBudgetBlock("L1", scope)
+		logger.Info("Skipping Node quarantine due to budget", "node", node.Name, "scope", scope, "reason", reason)
 		r.event(node, corev1.EventTypeWarning, "QuarantineBlockedByBudget", reason)
 		r.notify(notify.EventPayload{
 			Event:   notify.EventQuarantineBlockedByBudget,

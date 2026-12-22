@@ -33,17 +33,24 @@
       "type": "stat",
       "title": "Budget Blocks (1h)",
       "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
-      "targets": [{ "expr": "increase(nodehealth_budget_blocks_total[1h])", "legendFormat": "blocks" }]
+      "targets": [
+        { "expr": "increase(nodehealth_budget_blocks_total[1h])", "legendFormat": "total blocks" },
+        { "expr": "sum by (layer, scope) (increase(nodehealth_budget_blocks_by_layer_total[1h]))", "legendFormat": "{{layer}}/{{scope}}" }
+      ]
     },
     {
       "id": 5,
       "type": "timeseries",
-      "title": "Per-Pool Quarantine Budget Utilization",
+      "title": "Per-Pool Quarantine & Suspected Budget Utilization",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
       "targets": [
         {
           "expr": "sum by (pool) (nodehealth_pool_quarantined_nodes) / clamp_min(nodehealth_pool_budget_limit, 1)",
-          "legendFormat": "{{pool}}"
+          "legendFormat": "{{pool}} total"
+        },
+        {
+          "expr": "nodehealth_pool_quarantined_nodes{state=\"suspected\"} / clamp_min(nodehealth_pool_suspected_budget_limit, 1)",
+          "legendFormat": "{{pool}} suspected"
         }
       ]
     },

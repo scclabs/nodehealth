@@ -157,12 +157,23 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	curVer := r.Policies.StatsVersion()
 	origStatus := policy.Status.DeepCopy()
-	poolNodes, quarantined, budgetLimit := r.Policies.PolicyPoolStats(policy.Name)
-	policy.Status.PoolNodes = int32(poolNodes)
-	policy.Status.QuarantinedNodes = int32(quarantined)
-	policy.Status.BudgetLimit = int32(budgetLimit)
+	stats := r.Policies.PolicyPoolDetailedStats(policy.Name)
+	policy.Status.PoolNodes = int32(stats.PoolNodes)
+	policy.Status.QuarantinedNodes = int32(stats.Quarantined)
+	policy.Status.UnhealthyNodes = int32(stats.Unhealthy)
+	policy.Status.SuspectedNodes = int32(stats.Suspected)
+	policy.Status.BudgetLimit = int32(stats.BudgetLimit)
+	policy.Status.SuspectedBudgetLimit = int32(stats.SuspectedBudgetLimit)
 	policy.Status.ObservedGeneration = policy.Generation
-	msg := fmt.Sprintf("policy active for %d pool nodes (%d quarantined, budget limit %d)", poolNodes, quarantined, budgetLimit)
+	var msg string
+	if stats.SuspectedCapped {
+		msg = fmt.Sprintf(
+			"policy active for %d pool nodes (%d quarantined: %d unhealthy, %d suspected; budget limit %d, suspected limit %d)",
+			stats.PoolNodes, stats.Quarantined, stats.Unhealthy, stats.Suspected, stats.BudgetLimit, stats.SuspectedBudgetLimit)
+	} else {
+		msg = fmt.Sprintf("policy active for %d pool nodes (%d quarantined, budget limit %d)",
+			stats.PoolNodes, stats.Quarantined, stats.BudgetLimit)
+	}
 	if r.Shard.Enabled() {
 		msg = fmt.Sprintf("shard 0/%d: %s", r.Shard.Count, msg)
 	}
@@ -181,9 +192,12 @@ func (r *NodeHealthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		logger.Info("Updated NodeHealthPolicy status",
 			"policy", policy.Name,
-			"poolNodes", poolNodes,
-			"quarantinedNodes", quarantined,
-			"budgetLimit", budgetLimit)
+			"poolNodes", stats.PoolNodes,
+			"quarantinedNodes", stats.Quarantined,
+			"unhealthyNodes", stats.Unhealthy,
+			"suspectedNodes", stats.Suspected,
+			"budgetLimit", stats.BudgetLimit,
+			"suspectedBudgetLimit", stats.SuspectedBudgetLimit)
 	}
 	r.lastVersion.Store(policy.Name, curVer)
 

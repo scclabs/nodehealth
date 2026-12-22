@@ -126,6 +126,16 @@ func RecordQuarantineAction(layer, action, reason string, dryRun bool) {
 	).Inc()
 }
 
+// RecordBudgetBlock increments both the aggregate BudgetBlocksTotal counter and
+// the layer/scope-partitioned BudgetBlocksByLayerTotal counter.
+func RecordBudgetBlock(layer, scope string) {
+	if scope == "" {
+		scope = "total"
+	}
+	BudgetBlocksTotal.Inc()
+	BudgetBlocksByLayerTotal.WithLabelValues(layer, scope).Inc()
+}
+
 var (
 	// BuildInfo exposes static controller build metadata (always 1).
 	BuildInfo = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -138,6 +148,13 @@ var (
 		Name: "nodehealth_budget_blocks_total",
 		Help: "Total number of node quarantine attempts blocked by the blast-radius budget.",
 	})
+
+	// BudgetBlocksByLayerTotal counts quarantine attempts blocked by budget,
+	// partitioned by triggering layer (L1/L2/L3) and budget scope (total/suspected).
+	BudgetBlocksByLayerTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nodehealth_budget_blocks_by_layer_total",
+		Help: "Total number of node quarantine attempts blocked by budget, partitioned by layer and scope.",
+	}, []string{"layer", "scope"})
 
 	// DiagnosticsTotal counts completed diagnostic verdicts partitioned by verdict.
 	DiagnosticsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -209,11 +226,12 @@ func init() {
 
 // PoolSnapshot holds point-in-time counters for one managed node pool.
 type PoolSnapshot struct {
-	Pool        string
-	TotalNodes  int
-	BudgetLimit int
-	Unhealthy   int
-	Suspected   int
+	Pool                 string
+	TotalNodes           int
+	BudgetLimit          int
+	SuspectedBudgetLimit int
+	Unhealthy            int
+	Suspected            int
 }
 
 // NodeStatsProvider returns point-in-time quarantined node counts without
@@ -262,6 +280,7 @@ type ReportStatsProvider interface {
 func RegisteredMetricNames() []string {
 	names := []string{
 		"nodehealth_active_drains",
+		"nodehealth_budget_blocks_by_layer_total",
 		"nodehealth_budget_blocks_total",
 		"nodehealth_budget_limit",
 		"nodehealth_build_info",
@@ -276,6 +295,7 @@ func RegisteredMetricNames() []string {
 		"nodehealth_pool_nodes_total",
 		"nodehealth_pool_quarantined_nodes",
 		"nodehealth_pool_size",
+		"nodehealth_pool_suspected_budget_limit",
 		"nodehealth_quarantine_actions_total",
 		"nodehealth_quarantined_nodes",
 		"nodehealth_reports",
@@ -314,6 +334,7 @@ func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider, opts
 		ctrlmetrics.Registry.MustRegister(
 			BuildInfo,
 			BudgetBlocksTotal,
+			BudgetBlocksByLayerTotal,
 			DiagnosticsTotal,
 			QuarantineActionsTotal,
 			DiagnosticDurationSeconds,
@@ -385,6 +406,11 @@ var (
 		"Current maximum number of nodes allowed to be quarantined in each managed node pool.",
 		[]string{labelPool}, nil,
 	)
+	poolSuspectedBudgetLimitDesc = prometheus.NewDesc(
+		"nodehealth_pool_suspected_budget_limit",
+		"Current effective maximum number of nodes allowed to hold the suspected taint in each managed node pool.",
+		[]string{labelPool}, nil,
+	)
 	policiesInvalidDesc = prometheus.NewDesc(
 		"nodehealth_policies_invalid",
 		"Current number of NodeHealthPolicies failing compilation or security ceiling checks.",
@@ -426,6 +452,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- poolQuarantinedNodesDesc
 	ch <- poolSizeDesc
 	ch <- poolBudgetLimitDesc
+	ch <- poolSuspectedBudgetLimitDesc
 	ch <- policiesInvalidDesc
 	ch <- activeDrainsDesc
 	ch <- webhookQueueLengthDesc
@@ -447,6 +474,8 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			for _, ps := range breakdown.PoolSnapshots() {
 				ch <- prometheus.MustNewConstMetric(poolSizeDesc, prometheus.GaugeValue, float64(ps.TotalNodes), ps.Pool)
 				ch <- prometheus.MustNewConstMetric(poolBudgetLimitDesc, prometheus.GaugeValue, float64(ps.BudgetLimit), ps.Pool)
+				ch <- prometheus.MustNewConstMetric(
+					poolSuspectedBudgetLimitDesc, prometheus.GaugeValue, float64(ps.SuspectedBudgetLimit), ps.Pool)
 				ch <- prometheus.MustNewConstMetric(poolQuarantinedNodesDesc, prometheus.GaugeValue, float64(ps.Unhealthy), ps.Pool, "unhealthy")
 				ch <- prometheus.MustNewConstMetric(poolQuarantinedNodesDesc, prometheus.GaugeValue, float64(ps.Suspected), ps.Pool, "suspected")
 			}

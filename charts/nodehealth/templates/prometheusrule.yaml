@@ -15,13 +15,21 @@ spec:
     - name: nodehealth.rules
       rules:
         - alert: NodeHealthBudgetBlocked
-          expr: increase(nodehealth_budget_blocks_total[15m]) > 0
+          expr: increase(nodehealth_budget_blocks_by_layer_total{scope="total"}[15m]) > 0
           for: 5m
           labels:
             severity: critical
           annotations:
             summary: NodeHealth quarantine budget circuit breaker triggered
-            description: NodeHealth blocked one or more node quarantine attempts in the last 15 minutes because the blast-radius budget limit was reached.
+            description: NodeHealth blocked one or more node quarantine attempts in the last 15 minutes because the overall blast-radius budget limit was reached.
+        - alert: NodeHealthSuspectedBudgetBlocked
+          expr: increase(nodehealth_budget_blocks_by_layer_total{scope="suspected"}[15m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: NodeHealth suspected sub-budget cap reached
+            description: NodeHealth blocked one or more L2 suspected node quarantine attempts in the last 15 minutes because the suspected sub-budget cap was reached (remaining pool capacity is reserved for L1/confirmed faults).
         - alert: NodeHealthQuarantineBudgetNearLimit
           expr: nodehealth_pool_budget_limit > 0 and (sum without (state) (nodehealth_pool_quarantined_nodes) / nodehealth_pool_budget_limit) >= 0.8
           for: 10m

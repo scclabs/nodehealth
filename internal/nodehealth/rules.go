@@ -301,6 +301,49 @@ func BudgetLimit(total, maxPercent, minAllowed int) (allowed, pct int) {
 	return max((total*pct+99)/100, floor), pct
 }
 
+// SuspectedBudgetLimit computes the effective maximum number of nodes that may
+// hold the suspected taint simultaneously within a pool whose overall
+// quarantine cap is totalLimit.
+//
+// A negative maxSuspectedPercent disables the separate suspected sub-cap so
+// suspected nodes share totalLimit (capped=false). Non-negative values (0..100)
+// compute a ceiling/floor sub-cap using BudgetLimit semantics and clamp the
+// result to totalLimit so suspected quota can never exceed the overall
+// blast-radius budget.
+func SuspectedBudgetLimit(total, totalLimit, maxSuspectedPercent, maxSuspectedMin int) (allowed int, capped bool) {
+	if totalLimit <= 0 {
+		return 0, maxSuspectedPercent >= 0
+	}
+	if maxSuspectedPercent < 0 {
+		return totalLimit, false
+	}
+	raw, _ := BudgetLimit(total, maxSuspectedPercent, maxSuspectedMin)
+	if raw > totalLimit {
+		return totalLimit, true
+	}
+	return raw, true
+}
+
+// QuarantineTier distinguishes permanent confirmed-unhealthy quarantines
+// (L1 deterministic conditions, L2 Confirmed reports, L3 Patrol failure) from
+// temporary suspected quarantines (L2 Suspected reports awaiting active
+// diagnostic verification) when enforcing per-pool suspected sub-budgets.
+type QuarantineTier uint8
+
+const (
+	// QuarantineTierUnhealthy represents a high-priority confirmed/L1 quarantine,
+	// bounded only by the pool's overall quarantine budget.
+	QuarantineTierUnhealthy QuarantineTier = iota
+	// QuarantineTierSuspected represents a temporary L2 suspected quarantine,
+	// bounded by both the pool's overall budget and its optional suspected sub-cap.
+	QuarantineTierSuspected
+)
+
+const (
+	budgetBlockScopeTotal     = "total"
+	budgetBlockScopeSuspected = "suspected"
+)
+
 // ConditionRule matches a deterministic NodeCondition marking a node unhealthy.
 // Format: "ConditionType" (unhealthy when True) or "ConditionType=True|False|Unknown".
 type ConditionRule struct {
@@ -393,6 +436,14 @@ type QuarantineBudget struct {
 	// MinAllowed is the floor on allowed quarantined nodes so small pools (e.g. 3 nodes)
 	// can still isolate at least 1 faulty node (default 1). Set 0 to disable the floor.
 	MinAllowed int
+	// MaxSuspectedPercent optionally caps suspected nodes as a percentage of pool
+	// size (0-100), reserving remaining budget headroom for L1/confirmed faults.
+	// Nil disables the separate suspected sub-cap (suspected shares total budget).
+	MaxSuspectedPercent *int
+	// MaxSuspectedMin is the floor on allowed suspected nodes when
+	// MaxSuspectedPercent is set (or exact fixed suspected cap when
+	// MaxSuspectedPercent is 0). Clamped to the overall budget limit.
+	MaxSuspectedMin int
 	// PoolSelector optionally restricts the pool to matching nodes (e.g. GPU nodes).
 	PoolSelector labels.Selector
 	// UnhealthyTaintKey and SuspectedTaintKey count toward the quarantined total.
@@ -401,6 +452,13 @@ type QuarantineBudget struct {
 	// Tracker optionally backs O(1) budget checks and optimistic reservations
 	// across concurrent reconcilers without scanning all cluster Nodes.
 	Tracker *PoolTracker
+}
+
+func (b QuarantineBudget) effectiveMaxSuspectedPercent() int {
+	if b.MaxSuspectedPercent == nil {
+		return -1
+	}
+	return *b.MaxSuspectedPercent
 }
 
 func (b QuarantineBudget) unhealthyKey() string {
@@ -423,25 +481,48 @@ func (b QuarantineBudget) ReleaseReservation(nodeName string) {
 	}
 }
 
-// CanQuarantine checks whether quarantining targetNode stays within budget in
-// O(1) via Tracker. Already-quarantined nodes always pass (escalating suspected
-// -> unhealthy does not consume an additional slot). Fails closed if Tracker is
-// nil rather than scanning cluster-wide Nodes.
+// CanQuarantine checks whether quarantining targetNode at the high-priority
+// unhealthy tier stays within budget in O(1) via Tracker. Already-quarantined
+// nodes always pass (escalating suspected -> unhealthy does not consume an
+// additional slot). Fails closed if Tracker is nil rather than scanning
+// cluster-wide Nodes.
 func (b QuarantineBudget) CanQuarantine(targetNode *corev1.Node) (bool, string, error) {
+	return b.CanQuarantineFor(targetNode, QuarantineTierUnhealthy)
+}
+
+// CanQuarantineFor checks whether quarantining targetNode at the specified tier
+// stays within the pool's total quarantine budget (and optional suspected
+// sub-cap when tier is QuarantineTierSuspected) in O(1) via Tracker.
+func (b QuarantineBudget) CanQuarantineFor(targetNode *corev1.Node, tier QuarantineTier) (bool, string, error) {
+	ok, _, reason, err := b.canQuarantineWithScope(targetNode, tier)
+	return ok, reason, err
+}
+
+func (b QuarantineBudget) canQuarantineWithScope(
+	targetNode *corev1.Node,
+	tier QuarantineTier,
+) (bool, string, string, error) {
 	if targetNode == nil {
-		return false, "target node is nil", nil
+		return false, budgetBlockScopeTotal, "target node is nil", nil
 	}
 	if b.IsQuarantined(targetNode) {
-		return true, "", nil
+		return true, "", "", nil
 	}
 	if b.PoolSelector != nil && !b.PoolSelector.Matches(labels.Set(targetNode.Labels)) {
-		return false, fmt.Sprintf("node %s does not match pool selector", targetNode.Name), nil
+		return false, budgetBlockScopeTotal, fmt.Sprintf("node %s does not match pool selector", targetNode.Name), nil
 	}
 	if b.Tracker == nil {
-		return false, "", fmt.Errorf("quarantine budget tracker is nil; refusing to bypass blast-radius protection")
+		return false, budgetBlockScopeTotal, "", fmt.Errorf("quarantine budget tracker is nil; refusing to bypass blast-radius protection")
 	}
-	ok, reason := b.Tracker.Reserve(targetNode, b.MaxUnhealthyPercent, b.MinAllowed)
-	return ok, reason, nil
+	ok, scope, reason := b.Tracker.reserveWithScope(
+		targetNode,
+		tier,
+		b.MaxUnhealthyPercent,
+		b.MinAllowed,
+		b.effectiveMaxSuspectedPercent(),
+		b.MaxSuspectedMin,
+	)
+	return ok, scope, reason, nil
 }
 
 // HasTaint reports whether node has a taint with the given key.

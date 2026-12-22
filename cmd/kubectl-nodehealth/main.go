@@ -154,12 +154,15 @@ Commands:
 }
 
 type statusPolicySummary struct {
-	Name        string `json:"name"`
-	Priority    int32  `json:"priority"`
-	PoolNodes   int32  `json:"poolNodes"`
-	Quarantined int32  `json:"quarantined"`
-	BudgetLimit int32  `json:"budgetLimit"`
-	Ready       string `json:"ready"`
+	Name                 string `json:"name"`
+	Priority             int32  `json:"priority"`
+	PoolNodes            int32  `json:"poolNodes"`
+	Quarantined          int32  `json:"quarantined"`
+	Unhealthy            int32  `json:"unhealthy,omitempty"`
+	Suspected            int32  `json:"suspected,omitempty"`
+	BudgetLimit          int32  `json:"budgetLimit"`
+	SuspectedBudgetLimit int32  `json:"suspectedBudgetLimit,omitempty"`
+	Ready                string `json:"ready"`
 }
 
 type statusNodeSummary struct {
@@ -256,12 +259,15 @@ func collectStatusPolicies(ctx context.Context, cl client.Client, policyFilter s
 			ready = string(c.Status)
 		}
 		out = append(out, statusPolicySummary{
-			Name:        p.Name,
-			Priority:    p.Spec.Priority,
-			PoolNodes:   p.Status.PoolNodes,
-			Quarantined: p.Status.QuarantinedNodes,
-			BudgetLimit: p.Status.BudgetLimit,
-			Ready:       ready,
+			Name:                 p.Name,
+			Priority:             p.Spec.Priority,
+			PoolNodes:            p.Status.PoolNodes,
+			Quarantined:          p.Status.QuarantinedNodes,
+			Unhealthy:            p.Status.UnhealthyNodes,
+			Suspected:            p.Status.SuspectedNodes,
+			BudgetLimit:          p.Status.BudgetLimit,
+			SuspectedBudgetLimit: p.Status.SuspectedBudgetLimit,
+			Ready:                ready,
 		})
 	}
 	return out, nil
@@ -328,10 +334,10 @@ func collectStatusNodes(
 func renderStatusTable(stdout io.Writer, result statusOutput) {
 	_, _ = fmt.Fprintln(stdout, "POLICIES")
 	pw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(pw, "NAME\tPRIORITY\tPOOL_NODES\tQUARANTINED\tBUDGET_LIMIT\tREADY")
+	_, _ = fmt.Fprintln(pw, "NAME\tPRIORITY\tPOOL_NODES\tQUARANTINED\tBUDGET_LIMIT\tSUSPECTED_LIMIT\tREADY")
 	for _, p := range result.Policies {
-		_, _ = fmt.Fprintf(pw, "%s\t%d\t%d\t%d\t%d\t%s\n",
-			p.Name, p.Priority, p.PoolNodes, p.Quarantined, p.BudgetLimit, p.Ready)
+		_, _ = fmt.Fprintf(pw, "%s\t%d\t%d\t%d\t%d\t%d\t%s\n",
+			p.Name, p.Priority, p.PoolNodes, p.Quarantined, p.BudgetLimit, p.SuspectedBudgetLimit, p.Ready)
 	}
 	_ = pw.Flush()
 

@@ -145,6 +145,33 @@ func BenchmarkQuarantineBudget_CanQuarantine(b *testing.B) {
 			}
 		})
 	}
+	b.Run("10000_nodes_suspected_subcap_o1", func(b *testing.B) {
+		nodes := makeHeavyNodes(10000)
+		tracker := NewPoolTracker(nil, DefaultUnhealthyTaintKey, DefaultSuspectedTaintKey)
+		tracker.SetBudgetParams(10, 1)
+		tracker.SetSuspectedBudgetParams(5, 1)
+		for _, obj := range nodes {
+			tracker.UpdateNode(obj.(*corev1.Node))
+		}
+		budget := QuarantineBudget{
+			MaxUnhealthyPercent: 10,
+			MinAllowed:          1,
+			MaxSuspectedPercent: new(5),
+			MaxSuspectedMin:     1,
+			Tracker:             tracker,
+		}
+		target := nodes[len(nodes)-1].(*corev1.Node)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			ok, _, err := budget.CanQuarantineFor(target, QuarantineTierSuspected)
+			if err != nil || !ok {
+				b.Fatalf("unexpected result: ok=%v err=%v", ok, err)
+			}
+			budget.ReleaseReservation(target.Name)
+		}
+	})
 }
 
 func BenchmarkNodeCondition_HeartbeatSteadyState(b *testing.B) {

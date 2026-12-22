@@ -48,7 +48,10 @@ func (s *PolicyStore) compilePolicyLocked(pol *nhv1alpha1.NodeHealthPolicy, exis
 		return nil, false, err
 	}
 
-	budget := resolvePolicyBudget(pol, s.defaults.Budget, selector)
+	budget, err := resolvePolicyBudget(pol, s.defaults.Budget, selector)
+	if err != nil {
+		return nil, false, err
+	}
 
 	if err := compilePolicyDiagnostics(pol, &resolved, s.defaults.DefaultProfile, s.security); err != nil {
 		return nil, false, err
@@ -59,10 +62,12 @@ func (s *PolicyStore) compilePolicyLocked(pol *nhv1alpha1.NodeHealthPolicy, exis
 	if existing != nil && existing.selectorKey == selectorKey {
 		tracker = existing.tracker
 		tracker.SetBudgetParams(budget.MaxUnhealthyPercent, budget.MinAllowed)
+		tracker.SetSuspectedBudgetParams(budget.effectiveMaxSuspectedPercent(), budget.MaxSuspectedMin)
 		needsReindex = existing.priority != pol.Spec.Priority
 	} else {
 		tracker = NewPoolTracker(selector, budget.UnhealthyTaintKey, budget.SuspectedTaintKey)
 		tracker.SetBudgetParams(budget.MaxUnhealthyPercent, budget.MinAllowed)
+		tracker.SetSuspectedBudgetParams(budget.effectiveMaxSuspectedPercent(), budget.MaxSuspectedMin)
 		needsReindex = true
 	}
 	budget.Tracker = tracker
@@ -174,18 +179,62 @@ func applyPolicyDrainSpec(policyName string, drain *nhv1alpha1.DrainSpec, resolv
 	return nil
 }
 
-func resolvePolicyBudget(pol *nhv1alpha1.NodeHealthPolicy, base QuarantineBudget, selector labels.Selector) QuarantineBudget {
+func resolvePolicyBudget(pol *nhv1alpha1.NodeHealthPolicy, base QuarantineBudget, selector labels.Selector) (QuarantineBudget, error) {
 	budget := base
 	budget.PoolSelector = selector
+	if base.MaxSuspectedPercent != nil {
+		v := *base.MaxSuspectedPercent
+		budget.MaxSuspectedPercent = &v
+	}
 	if pol.Spec.Budget != nil {
 		if pol.Spec.Budget.MaxUnhealthyPercent != nil {
-			budget.MaxUnhealthyPercent = int(*pol.Spec.Budget.MaxUnhealthyPercent)
+			v := int(*pol.Spec.Budget.MaxUnhealthyPercent)
+			if v < 0 || v > 100 {
+				return QuarantineBudget{}, fmt.Errorf(
+					"invalid budget.maxUnhealthyPercent=%d in policy %q: must be between 0 and 100", v, pol.Name)
+			}
+			budget.MaxUnhealthyPercent = v
 		}
 		if pol.Spec.Budget.MinAllowed != nil {
-			budget.MinAllowed = int(*pol.Spec.Budget.MinAllowed)
+			v := int(*pol.Spec.Budget.MinAllowed)
+			if v < 0 {
+				return QuarantineBudget{}, fmt.Errorf(
+					"invalid budget.minAllowed=%d in policy %q: must be >= 0", v, pol.Name)
+			}
+			budget.MinAllowed = v
+		}
+		if pol.Spec.Budget.MaxSuspectedPercent != nil {
+			v := int(*pol.Spec.Budget.MaxSuspectedPercent)
+			if v < 0 || v > 100 {
+				return QuarantineBudget{}, fmt.Errorf(
+					"invalid budget.maxSuspectedPercent=%d in policy %q: must be between 0 and 100", v, pol.Name)
+			}
+			budget.MaxSuspectedPercent = &v
+		}
+		if pol.Spec.Budget.MaxSuspectedMin != nil {
+			v := int(*pol.Spec.Budget.MaxSuspectedMin)
+			if v < 0 {
+				return QuarantineBudget{}, fmt.Errorf(
+					"invalid budget.maxSuspectedMin=%d in policy %q: must be >= 0", v, pol.Name)
+			}
+			if budget.MaxSuspectedPercent == nil {
+				return QuarantineBudget{}, fmt.Errorf(
+					"invalid budget.maxSuspectedMin=%d in policy %q: requires budget.maxSuspectedPercent (or global --max-suspected-percent) to be set",
+					v, pol.Name)
+			}
+			budget.MaxSuspectedMin = v
+		}
+		if pol.Spec.Budget.MaxSuspectedPercent != nil && pol.Spec.Budget.MaxUnhealthyPercent != nil {
+			susPct := int(*pol.Spec.Budget.MaxSuspectedPercent)
+			totPct := int(*pol.Spec.Budget.MaxUnhealthyPercent)
+			if totPct > 0 && susPct > totPct && susPct != 100 {
+				return QuarantineBudget{}, fmt.Errorf(
+					"invalid budget.maxSuspectedPercent=%d in policy %q: must be <= budget.maxUnhealthyPercent (%d) or 100",
+					susPct, pol.Name, totPct)
+			}
 		}
 	}
-	return budget
+	return budget, nil
 }
 
 func compilePolicyDiagnostics(

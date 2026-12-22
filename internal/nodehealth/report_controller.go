@@ -300,8 +300,13 @@ func (r *NodeReportReconciler) reconcileFaultReport(
 		return ctrl.Result{}, r.updateStatusIfChanged(ctx, beforeStatus, report)
 	}
 
-	// Step 3: Enforce blast-radius circuit breaker and dry-run before adding any new quarantine taint.
-	done, res, err := r.checkBudgetAndDryRun(ctx, report, beforeStatus, node, eff, now)
+	// Step 3: Enforce blast-radius circuit breaker (including optional suspected
+	// sub-cap for Suspected reports) and dry-run before adding any new quarantine taint.
+	tier := QuarantineTierSuspected
+	if severity == nhv1alpha1.SeverityConfirmed {
+		tier = QuarantineTierUnhealthy
+	}
+	done, res, err := r.checkBudgetAndDryRun(ctx, report, beforeStatus, node, eff, tier, now)
 	if done || err != nil {
 		return res, err
 	}

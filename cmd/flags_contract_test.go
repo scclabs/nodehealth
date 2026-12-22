@@ -198,6 +198,51 @@ func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
 	}
 }
 
+func TestSuspectedBudgetFlagValidation(t *testing.T) {
+	fs := flag.NewFlagSet("nodehealth", flag.ContinueOnError)
+	var cfg managerConfig
+	registerFlags(fs, &cfg)
+
+	if cfg.maxSuspectedPercent != -1 || cfg.maxSuspectedMin != 0 {
+		t.Fatalf("expected default max-suspected-percent=-1 max-suspected-min=0, got (%d, %d)",
+			cfg.maxSuspectedPercent, cfg.maxSuspectedMin)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		unhPct   int
+		susPct   int
+		susMin   int
+		wantFail bool
+	}{
+		{"disabled default", 5, -1, 0, false},
+		{"valid percentage sub-cap", 10, 5, 0, false},
+		{"valid fixed suspected cap", 10, 0, 2, false},
+		{"valid freeze suspected", 10, 0, 0, false},
+		{"valid explicit 100 share", 10, 100, 0, false},
+		{"valid fixed total with pct suspected", 0, 5, 1, false},
+		{"invalid negative pct below -1", 10, -2, 0, true},
+		{"invalid pct over 100", 10, 101, 0, true},
+		{"invalid negative suspected min", 10, 5, -1, true},
+		{"invalid suspected min without pct", 10, -1, 2, true},
+		{"invalid suspected pct exceeding total pct", 10, 20, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cfg
+			c.maxUnhealthyPercent = tc.unhPct
+			c.maxSuspectedPercent = tc.susPct
+			c.maxSuspectedMin = tc.susMin
+			_, err := validateAndParseConfig(c)
+			if tc.wantFail && err == nil {
+				t.Fatalf("expected error for (%d, %d, %d), got nil", tc.unhPct, tc.susPct, tc.susMin)
+			}
+			if !tc.wantFail && err != nil {
+				t.Fatalf("unexpected error for (%d, %d, %d): %v", tc.unhPct, tc.susPct, tc.susMin, err)
+			}
+		})
+	}
+}
+
 func TestEventBridgeFlagValidation(t *testing.T) {
 	fs := flag.NewFlagSet("nodehealth", flag.ContinueOnError)
 	var cfg managerConfig

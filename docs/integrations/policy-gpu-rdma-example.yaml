@@ -33,8 +33,12 @@ spec:
     - StorageMountUnhealthy=True
   conditionHoldDuration: 30s
   budget:
-    maxUnhealthyPercent: 5
+    maxUnhealthyPercent: 10
     minAllowed: 1
+    # Cap L2 suspected nodes at 5% so at least half of the pool budget remains
+    # reserved for L1 deterministic hardware faults and confirmed escalations.
+    maxSuspectedPercent: 5
+    maxSuspectedMin: 0
   aggregation:
     minDistinctTasks: 2
     window: 30m

@@ -102,6 +102,8 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.poolSelector` | `""` | 默认节点池标签选择器（如 `node-role.kubernetes.io/gpu=true`） |
 | `controller.maxUnhealthyPercent` | `5` | 池内同时隔离节点比例上限（`0`-`100`） |
 | `controller.maxUnhealthyMin` | `1` | 小节点池隔离保底台数 |
+| `controller.maxSuspectedPercent` | `-1` | 可选疑似节点（`scclabs.dev/node-suspected`）比例子上限（`0`-`100`，`-1` 关闭子上限并与确诊节点共享总额度；启用后将剩余池预算预留给 L1/确诊故障） |
+| `controller.maxSuspectedMin` | `0` | 启用 `maxSuspectedPercent >= 0` 时的疑似节点保底台数（`maxSuspectedPercent=0` 时为精确固定台数封顶；始终被总预算上限钳位） |
 | `controller.autoClearHealthy` | `false` | L1 故障条件全部恢复后是否自动移除永久污点 |
 | `controller.enableAutoVerify` | `false` | 是否为带永久污点且标注 `nodehealth.scclabs.dev/auto-verify=true` 的节点自动发起上线验收 `Verify` 报告 |
 | `controller.allowControlPlane` | `false` | 是否允许隔离控制面节点（默认禁用） |

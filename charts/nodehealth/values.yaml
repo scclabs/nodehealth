@@ -80,6 +80,8 @@ controller:
   poolSelector: ""
   maxUnhealthyPercent: 5
   maxUnhealthyMin: 1
+  maxSuspectedPercent: -1
+  maxSuspectedMin: 0
   autoClearHealthy: false
   enableAutoVerify: false
   allowControlPlane: false

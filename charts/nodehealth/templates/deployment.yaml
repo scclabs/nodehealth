@@ -72,6 +72,12 @@ spec:
             {{- end }}
             - --max-unhealthy-percent={{ .Values.controller.maxUnhealthyPercent }}
             - --max-unhealthy-min={{ .Values.controller.maxUnhealthyMin }}
+            {{- if and (hasKey .Values.controller "maxSuspectedPercent") (not (kindIs "invalid" .Values.controller.maxSuspectedPercent)) }}
+            - --max-suspected-percent={{ .Values.controller.maxSuspectedPercent }}
+            {{- end }}
+            {{- if and (hasKey .Values.controller "maxSuspectedMin") (not (kindIs "invalid" .Values.controller.maxSuspectedMin)) }}
+            - --max-suspected-min={{ .Values.controller.maxSuspectedMin }}
+            {{- end }}
             - --auto-clear-healthy={{ .Values.controller.autoClearHealthy }}
             - --enable-auto-verify={{ default false .Values.controller.enableAutoVerify }}
             - --allow-control-plane={{ default false .Values.controller.allowControlPlane }}

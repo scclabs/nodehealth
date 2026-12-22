@@ -35,6 +35,10 @@ spec:
     - jsonPath: .status.budgetLimit
       name: BudgetLimit
       type: integer
+    - jsonPath: .status.suspectedBudgetLimit
+      name: SuspectedLimit
+      priority: 1
+      type: integer
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -97,10 +101,31 @@ spec:
                 description: Budget configures the quarantine blast-radius circuit
                   breaker for this pool.
                 properties:
+                  maxSuspectedMin:
+                    description: |-
+                      MaxSuspectedMin is the floor on the number of suspected nodes allowed when
+                      maxSuspectedPercent is active (or the exact fixed suspected node cap when
+                      maxSuspectedPercent is 0). Clamped to the pool's overall quarantine budget
+                      limit. Defaults to 0 when omitted.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxSuspectedPercent:
+                    description: |-
+                      MaxSuspectedPercent is the optional maximum percentage of pool nodes that
+                      may hold the suspected taint simultaneously, reserving remaining pool
+                      budget headroom for L1/confirmed unhealthy faults. Omit to inherit the
+                      controller default (shared full budget when unset); set 0 with
+                      maxSuspectedMin for an exact fixed suspected node cap, or 100 to
+                      explicitly share the full pool budget.
+                    format: int32
+                    maximum: 100
+                    minimum: 0
+                    type: integer
                   maxUnhealthyPercent:
                     description: |-
                       MaxUnhealthyPercent is the maximum percentage of pool nodes that may be
-                      quarantined simultaneously.
+                      quarantined simultaneously (unhealthy + suspected combined).
                     format: int32
                     maximum: 100
                     minimum: 0
@@ -113,6 +138,12 @@ spec:
                     minimum: 0
                     type: integer
                 type: object
+                x-kubernetes-validations:
+                - message: maxSuspectedPercent must be <= maxUnhealthyPercent (or
+                    100 to share the full pool budget)
+                  rule: '!has(self.maxSuspectedPercent) || !has(self.maxUnhealthyPercent)
+                    || self.maxUnhealthyPercent == 0 || self.maxSuspectedPercent <=
+                    self.maxUnhealthyPercent || self.maxSuspectedPercent == 100'
               conditionHoldDuration:
                 description: |-
                   ConditionHoldDuration is the minimum time an unhealthy NodeCondition must
@@ -547,6 +578,25 @@ spec:
               quarantinedNodes:
                 description: QuarantinedNodes is the number of pool nodes currently
                   quarantined.
+                format: int32
+                type: integer
+              suspectedBudgetLimit:
+                description: |-
+                  SuspectedBudgetLimit is the current effective maximum number of pool nodes
+                  allowed to hold the suspected taint simultaneously (equals BudgetLimit when
+                  no separate suspected sub-cap is configured).
+                format: int32
+                type: integer
+              suspectedNodes:
+                description: |-
+                  SuspectedNodes is the number of pool nodes currently holding the temporary
+                  suspected taint.
+                format: int32
+                type: integer
+              unhealthyNodes:
+                description: |-
+                  UnhealthyNodes is the number of pool nodes currently holding the permanent
+                  unhealthy taint.
                 format: int32
                 type: integer
             type: object
