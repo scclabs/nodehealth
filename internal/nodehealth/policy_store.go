@@ -257,6 +257,61 @@ func (s *PolicyStore) RelevantConditionsEqual(oldConds, newConds []corev1.NodeCo
 	return true
 }
 
+// RelevantAllocatableEqual compares only Allocatable extended resource quantities
+// monitored by at least one active ExpectedAllocatable guard in O(K) zero-alloc.
+func (s *PolicyStore) RelevantAllocatableEqual(oldAlloc, newAlloc corev1.ResourceList) bool {
+	snap := s.loadSnap()
+	if len(snap.watchedAllocatableKeys) == 0 {
+		return true
+	}
+	for _, rk := range snap.watchedAllocatableKeys {
+		ov, oOK := oldAlloc[rk]
+		nv, nOK := newAlloc[rk]
+		if oOK != nOK || ov.Cmp(nv) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// CountDomainPoolNodes counts shard-owned Nodes in the attached informer store
+// belonging to policyName (or default pool when policyName == "") that match
+// labelKey=labelVal. Used for MaxDomainPercent calculation in O(N) only when
+// correlated faults are actively arriving.
+func (s *PolicyStore) CountDomainPoolNodes(policyName, labelKey, labelVal string) int {
+	if labelKey == "" || labelVal == "" {
+		return 0
+	}
+	storePtr := s.nodeStore.Load()
+	if storePtr == nil || *storePtr == nil {
+		return 0
+	}
+	snap := s.loadSnap()
+	var sel labels.Selector
+	if policyName == "" {
+		sel = s.defaults.Budget.PoolSelector
+	} else if cp, ok := snap.byName[policyName]; ok {
+		sel = cp.selector
+	} else {
+		return 0
+	}
+	objs := (*storePtr).List()
+	count := 0
+	for _, obj := range objs {
+		node, ok := obj.(*corev1.Node)
+		if !ok || node == nil || !s.OwnsNode(node.Name) {
+			continue
+		}
+		if node.Labels[labelKey] != labelVal {
+			continue
+		}
+		if sel == nil || sel.Matches(labels.Set(node.Labels)) {
+			count++
+		}
+	}
+	return count
+}
+
 func findConditionStatus(conds []corev1.NodeCondition, condType corev1.NodeConditionType) corev1.ConditionStatus {
 	for i := range conds {
 		if conds[i].Type == condType {
@@ -1071,14 +1126,33 @@ func (s *PolicyStore) publishSnapshotLocked() {
 	for _, rule := range s.defaults.UnhealthyConditions {
 		condSet[rule.Type] = struct{}{}
 	}
+	allocSet := make(map[corev1.ResourceName]struct{})
+	for _, k := range s.defaults.DomainCorrelation.TopologyLabels {
+		keySet[k] = struct{}{}
+	}
+	if s.defaults.ExpectedAllocatable.Enabled() {
+		condSet[corev1.NodeReady] = struct{}{}
+		for rk := range s.defaults.ExpectedAllocatable.Resources {
+			allocSet[rk] = struct{}{}
+		}
+	}
 
 	for _, cp := range s.byName {
 		list = append(list, cp)
 		if !collectSelectorKeys(cp.selector, keySet) {
 			watchAll = true
 		}
+		for _, k := range cp.resolved.DomainCorrelation.TopologyLabels {
+			keySet[k] = struct{}{}
+		}
 		for _, rule := range cp.resolved.UnhealthyConditions {
 			condSet[rule.Type] = struct{}{}
+		}
+		if cp.resolved.ExpectedAllocatable.Enabled() {
+			condSet[corev1.NodeReady] = struct{}{}
+			for rk := range cp.resolved.ExpectedAllocatable.Resources {
+				allocSet[rk] = struct{}{}
+			}
 		}
 	}
 	slices.SortFunc(list, func(a, b *compiledPolicy) int {
@@ -1103,16 +1177,23 @@ func (s *PolicyStore) publishSnapshotLocked() {
 	}
 	slices.Sort(watchedConds)
 
+	watchedAlloc := make([]corev1.ResourceName, 0, len(allocSet))
+	for rk := range allocSet {
+		watchedAlloc = append(watchedAlloc, rk)
+	}
+	slices.Sort(watchedAlloc)
+
 	eqBuckets, fallbackPolicies := buildPolicySelectorIndex(list)
 
 	s.snap.Store(&policySnapshot{
-		version:           s.snapSeq.Add(1),
-		policies:          list,
-		byName:            byNameCopy,
-		eqBuckets:         eqBuckets,
-		fallbackPolicies:  fallbackPolicies,
-		watchedLabelKeys:  watchedKeys,
-		watchAllLabels:    watchAll,
-		watchedConditions: watchedConds,
+		version:                s.snapSeq.Add(1),
+		policies:               list,
+		byName:                 byNameCopy,
+		eqBuckets:              eqBuckets,
+		fallbackPolicies:       fallbackPolicies,
+		watchedLabelKeys:       watchedKeys,
+		watchAllLabels:         watchAll,
+		watchedConditions:      watchedConds,
+		watchedAllocatableKeys: watchedAlloc,
 	})
 }

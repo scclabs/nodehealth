@@ -83,11 +83,14 @@ spec:
             - --max-reports-per-eval={{ default 4 $sd.maxReportsPerEval }}
             - --report-cooldown={{ default "30m" $sd.reportCooldown }}
             - --sm-clock-ratio={{ ternary $sd.smClockRatio 0.80 (hasKey $sd "smClockRatio") }}
+            - --intra-node-sm-skew-ratio={{ ternary $sd.intraNodeSMSkewRatio 0.80 (hasKey $sd "intraNodeSMSkewRatio") }}
             - --rdma-bw-ratio={{ ternary $sd.rdmaBWRatio 0.60 (hasKey $sd "rdmaBWRatio") }}
             - --rdma-min-peer-gbps={{ ternary $sd.rdmaMinPeerGbps 10 (hasKey $sd "rdmaMinPeerGbps") }}
             - --rdma-err-per-sec={{ ternary $sd.rdmaErrPerSec 20 (hasKey $sd "rdmaErrPerSec") }}
             - --gpu-util-ratio={{ ternary $sd.gpuUtilRatio 0.50 (hasKey $sd "gpuUtilRatio") }}
             - --gpu-util-min-peer-pct={{ ternary $sd.gpuUtilMinPeerPct 70 (hasKey $sd "gpuUtilMinPeerPct") }}
+            - --tensor-active-ratio={{ ternary $sd.tensorActiveRatio 0.50 (hasKey $sd "tensorActiveRatio") }}
+            - --tensor-active-min-peer={{ ternary $sd.tensorActiveMinPeer 0.20 (hasKey $sd "tensorActiveMinPeer") }}
             - --mad-z-score={{ ternary $sd.madZScore 3.5 (hasKey $sd "madZScore") }}
             - --target-resources={{ default "nvidia.com/gpu,amd.com/gpu,huawei.com/Ascend910" $fo.targetResources }}
             - --stable-owner-labels={{ default "training.scclabs.dev/task,jobset.sigs.k8s.io/jobset-name,leaderworkerset.sigs.k8s.io/name,ray.io/cluster,training.kubeflow.org/job-name" $fo.stableOwnerLabels }}

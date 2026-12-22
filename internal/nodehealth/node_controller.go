@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,12 +94,40 @@ type NodeConditionReconciler struct {
 	// quarantined Nodes when L1 applies the permanent unhealthy taint.
 	VictimTracker *NodeVictimTracker
 
+	// DomainTracker detects correlated multi-node faults within shared topology
+	// domains (ToR/rack/CDU/storage) to suppress cascading quarantines.
+	DomainTracker *DomainCorrelationTracker
+
 	// Now returns the current time; defaults to time.Now when nil.
 	Now func() time.Time
 
 	// exemptNotified deduplicates NodeQuarantineExempted events per node while
 	// the node remains both unhealthy and exempt.
 	exemptNotified sync.Map
+
+	// capacityDeficitSince tracks when an ExpectedAllocatable deficit was first
+	// observed on each Ready Node to enforce HoldDuration without Node patch churn.
+	capacityDeficitSince sync.Map
+
+	domainTrackerMu sync.Mutex
+}
+
+const (
+	// CapacityDeficitConditionType is the synthetic condition type reported when
+	// a Ready Node's allocatable GPU/RDMA devices fall below ExpectedAllocatable.
+	CapacityDeficitConditionType corev1.NodeConditionType = "CapacityDeficit"
+)
+
+func (r *NodeConditionReconciler) domainTracker() *DomainCorrelationTracker {
+	if r.DomainTracker != nil {
+		return r.DomainTracker
+	}
+	r.domainTrackerMu.Lock()
+	defer r.domainTrackerMu.Unlock()
+	if r.DomainTracker == nil {
+		r.DomainTracker = NewDomainCorrelationTracker()
+	}
+	return r.DomainTracker
 }
 
 // Reconcile inspects one Node's deterministic hardware conditions.
@@ -115,12 +144,15 @@ func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.Get(ctx, req.NamespacedName, &node); err != nil {
 		if client.IgnoreNotFound(err) == nil {
 			r.exemptNotified.Delete(req.Name)
+			r.capacityDeficitSince.Delete(req.Name)
+			r.domainTracker().ForgetNode(req.Name)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
 	eff, matched := r.Policies.ResolveForNode(&node)
 	if !matched {
+		r.capacityDeficitSince.Delete(node.Name)
 		return ctrl.Result{}, nil
 	}
 	if !r.AllowControlPlane && IsControlPlaneNode(&node) {
@@ -129,26 +161,40 @@ func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	taintKey := r.unhealthyKey()
 	dryRun := r.DryRun || eff.DryRun
+	now := r.now()
 
+	var eval ConditionEvaluation
 	if len(eff.UnhealthyConditions) > 0 {
-		eval := EvaluateConditionRules(&node, eff.UnhealthyConditions, eff.ConditionHoldDuration, r.now())
-		if eval.ReadyUnhealthy != nil {
-			return r.reconcileUnhealthy(ctx, &node, eff, eval.ReadyUnhealthy.Rule, eval.ReadyUnhealthy.Cond, taintKey, dryRun)
+		eval = EvaluateConditionRules(&node, eff.UnhealthyConditions, eff.ConditionHoldDuration, now)
+	}
+	capEval := r.evaluateExpectedAllocatable(&node, eff.ExpectedAllocatable, now)
+	if eval.ReadyUnhealthy == nil {
+		eval.ReadyUnhealthy = capEval.ReadyUnhealthy
+	}
+	eval.UnhealthyWait = minPositiveDuration(eval.UnhealthyWait, capEval.UnhealthyWait)
+	if eval.ReadySuspected == nil {
+		eval.ReadySuspected = capEval.ReadySuspected
+	}
+	eval.SuspectedWait = minPositiveDuration(eval.SuspectedWait, capEval.SuspectedWait)
+
+	if eval.ReadyUnhealthy != nil {
+		return r.reconcileUnhealthy(ctx, &node, eff, eval.ReadyUnhealthy.Rule, eval.ReadyUnhealthy.Cond, taintKey, dryRun)
+	}
+	if eval.ReadySuspected != nil {
+		requeueAfter, err := r.reconcileSuspectedCondition(ctx, &node, eff, eval.ReadySuspected.Rule, eval.ReadySuspected.Cond, dryRun)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
-		if eval.ReadySuspected != nil {
-			if err := r.reconcileSuspectedCondition(ctx, &node, eff, eval.ReadySuspected.Rule, eval.ReadySuspected.Cond, dryRun); err != nil {
-				return ctrl.Result{}, err
-			}
-			if eval.UnhealthyWait > 0 {
-				return ctrl.Result{RequeueAfter: eval.UnhealthyWait}, nil
-			}
-			return ctrl.Result{}, nil
-		}
-		if waitDur := minPositiveDuration(eval.UnhealthyWait, eval.SuspectedWait); waitDur > 0 {
-			logger.Info("Delaying Node condition action until hold duration elapses",
-				"node", node.Name, "remaining", waitDur)
+		waitDur := minPositiveDuration(eval.UnhealthyWait, requeueAfter)
+		if waitDur > 0 {
 			return ctrl.Result{RequeueAfter: waitDur}, nil
 		}
+		return ctrl.Result{}, nil
+	}
+	if waitDur := minPositiveDuration(eval.UnhealthyWait, eval.SuspectedWait); waitDur > 0 {
+		logger.Info("Delaying Node condition action until hold duration elapses",
+			"node", node.Name, "remaining", waitDur)
+		return ctrl.Result{RequeueAfter: waitDur}, nil
 	}
 
 	r.exemptNotified.Delete(node.Name)
@@ -203,6 +249,36 @@ func (r *NodeConditionReconciler) reconcileUnhealthy(
 			logger.Info("Delaying Node quarantine until condition hold duration elapses",
 				"node", node.Name, "condition", rule.Type, "remaining", remaining)
 			return ctrl.Result{RequeueAfter: remaining}, nil
+		}
+	}
+
+	if eff.DomainCorrelation.Enabled() {
+		dec := r.domainTracker().CheckAndRecord(
+			eff.PolicyName,
+			eff.DomainCorrelation,
+			node,
+			string(rule.Type),
+			r.Policies.CountDomainPoolNodes,
+			now,
+		)
+		if dec.Suppressed {
+			metrics.RecordDomainCorrelationBlock(dec.DomainLabel, string(rule.Type))
+			metrics.RecordL1ConditionAction(string(rule.Type), "unhealthy", "domain_suppressed")
+			logger.Info("Suppressed Node quarantine due to correlated topology domain fault",
+				"node", node.Name, "domainLabel", dec.DomainLabel, "domainValue", dec.DomainValue,
+				"condition", rule.Type, "affectedCount", len(dec.AffectedNodes))
+			r.event(node, corev1.EventTypeWarning, "DomainFaultCorrelated", dec.Message)
+			if dec.NewlyTripped {
+				r.notify(notify.EventPayload{
+					Event:   notify.EventDomainFaultDetected,
+					Policy:  eff.PolicyName,
+					Node:    node.Name,
+					Layer:   "L1",
+					Reason:  string(rule.Type),
+					Message: dec.Message,
+				})
+			}
+			return ctrl.Result{RequeueAfter: min(dec.CooldownRemaining, budgetRetryRequeue)}, nil
 		}
 	}
 
@@ -349,6 +425,93 @@ func L1ConditionReportName(nodeName, condType string, transitionUnix int64) stri
 	return "l1-" + nodeSlug + "-" + condSlug + "-" + hex.EncodeToString(sum[:])[:10]
 }
 
+func (r *NodeConditionReconciler) evaluateExpectedAllocatable(
+	node *corev1.Node,
+	cfg ExpectedAllocatableConfig,
+	now time.Time,
+) ConditionEvaluation {
+	if !cfg.Enabled() || node == nil {
+		if node != nil {
+			r.capacityDeficitSince.Delete(node.Name)
+		}
+		return ConditionEvaluation{}
+	}
+	if !isNodeReady(node) {
+		// Do not misclassify booting or unreachable nodes as hardware capacity drift.
+		r.capacityDeficitSince.Delete(node.Name)
+		return ConditionEvaluation{}
+	}
+	deficitMsg, hasDeficit := checkExpectedAllocatableDeficit(node, cfg)
+	if !hasDeficit {
+		r.capacityDeficitSince.Delete(node.Name)
+		return ConditionEvaluation{}
+	}
+	firstSeenAny, _ := r.capacityDeficitSince.LoadOrStore(node.Name, now)
+	firstSeen, ok := firstSeenAny.(time.Time)
+	if !ok || firstSeen.IsZero() {
+		firstSeen = now
+		r.capacityDeficitSince.Store(node.Name, now)
+	}
+	hold := cfg.HoldDuration
+	var remaining time.Duration
+	if hold > 0 {
+		if elapsed := now.Sub(firstSeen); elapsed < hold {
+			remaining = hold - elapsed
+		}
+	}
+	rule := ConditionRule{
+		Type:            CapacityDeficitConditionType,
+		UnhealthyStatus: corev1.ConditionTrue,
+		Action:          cfg.Action,
+		HoldDuration:    &hold,
+		ReportReason:    string(CapacityDeficitConditionType),
+	}
+	cond := corev1.NodeCondition{
+		Type:               CapacityDeficitConditionType,
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(firstSeen),
+		Message:            deficitMsg,
+	}
+	var out ConditionEvaluation
+	if rule.EffectiveAction() == nhv1alpha1.ConditionActionSuspected {
+		if remaining > 0 {
+			out.SuspectedWait = remaining
+		} else {
+			out.ReadySuspected = &MatchedCondition{Rule: rule, Cond: cond}
+		}
+	} else {
+		if remaining > 0 {
+			out.UnhealthyWait = remaining
+		} else {
+			out.ReadyUnhealthy = &MatchedCondition{Rule: rule, Cond: cond}
+		}
+	}
+	return out
+}
+
+func checkExpectedAllocatableDeficit(node *corev1.Node, cfg ExpectedAllocatableConfig) (string, bool) {
+	if node == nil || !cfg.Enabled() {
+		return "", false
+	}
+	keys := make([]corev1.ResourceName, 0, len(cfg.Resources))
+	for rk := range cfg.Resources {
+		keys = append(keys, rk)
+	}
+	slices.Sort(keys)
+	var deficits []string
+	for _, rk := range keys {
+		want := cfg.Resources[rk]
+		got := node.Status.Allocatable[rk]
+		if got.Cmp(want) < 0 {
+			deficits = append(deficits, fmt.Sprintf("%s=%s<%s", rk, got.String(), want.String()))
+		}
+	}
+	if len(deficits) == 0 {
+		return "", false
+	}
+	return "allocatable capacity below expected baseline (" + strings.Join(deficits, ", ") + ")", true
+}
+
 func (r *NodeConditionReconciler) reconcileSuspectedCondition(
 	ctx context.Context,
 	node *corev1.Node,
@@ -356,7 +519,7 @@ func (r *NodeConditionReconciler) reconcileSuspectedCondition(
 	rule ConditionRule,
 	cond corev1.NodeCondition,
 	dryRun bool,
-) error {
+) (time.Duration, error) {
 	logger := log.FromContext(ctx)
 	if IsExemptNode(node) {
 		if _, already := r.exemptNotified.LoadOrStore(node.Name, struct{}{}); !already {
@@ -366,25 +529,55 @@ func (r *NodeConditionReconciler) reconcileSuspectedCondition(
 				fmt.Sprintf("skipped suspected condition %s=%s because annotation %s=true is set",
 					rule.Type, rule.UnhealthyStatus, ExemptAnnotation))
 		}
-		return nil
+		return 0, nil
 	}
 	r.exemptNotified.Delete(node.Name)
 
 	if HasTaint(node, r.unhealthyKey()) || HasTaint(node, r.suspectedKey()) || NeedsManualIntervention(node) {
-		return nil
+		return 0, nil
 	}
 
 	now := r.now()
 	if eff.DiagnosticCooldown > 0 {
 		if lastCleared, ok := LastClearedAt(node); ok && now.Sub(lastCleared) < eff.DiagnosticCooldown {
 			metrics.RecordL1ConditionAction(string(rule.Type), "suspected", "cooldown")
-			return nil
+			return 0, nil
 		}
 	}
 	if eff.MaxDiagnosticsPerWindow > 0 && eff.FlappingWindow > 0 {
 		if RecentDiagnosticCount(node, now, eff.FlappingWindow) >= eff.MaxDiagnosticsPerWindow {
 			metrics.RecordL1ConditionAction(string(rule.Type), "suspected", "flapping")
-			return nil
+			return 0, nil
+		}
+	}
+
+	if eff.DomainCorrelation.Enabled() {
+		dec := r.domainTracker().CheckAndRecord(
+			eff.PolicyName,
+			eff.DomainCorrelation,
+			node,
+			string(rule.Type),
+			r.Policies.CountDomainPoolNodes,
+			now,
+		)
+		if dec.Suppressed {
+			metrics.RecordDomainCorrelationBlock(dec.DomainLabel, string(rule.Type))
+			metrics.RecordL1ConditionAction(string(rule.Type), "suspected", "domain_suppressed")
+			logger.Info("Suppressed suspected Node report due to correlated topology domain fault",
+				"node", node.Name, "domainLabel", dec.DomainLabel, "domainValue", dec.DomainValue,
+				"condition", rule.Type, "affectedCount", len(dec.AffectedNodes))
+			r.event(node, corev1.EventTypeWarning, "DomainFaultCorrelated", dec.Message)
+			if dec.NewlyTripped {
+				r.notify(notify.EventPayload{
+					Event:   notify.EventDomainFaultDetected,
+					Policy:  eff.PolicyName,
+					Node:    node.Name,
+					Layer:   "L1",
+					Reason:  string(rule.Type),
+					Message: dec.Message,
+				})
+			}
+			return min(dec.CooldownRemaining, budgetRetryRequeue), nil
 		}
 	}
 
@@ -396,7 +589,7 @@ func (r *NodeConditionReconciler) reconcileSuspectedCondition(
 		r.event(node, corev1.EventTypeWarning, "DryRunNodeSuspectedCondition",
 			fmt.Sprintf("dry-run: would create suspected NodeReport (reason=%s) because condition %s=%s",
 				reason, rule.Type, rule.UnhealthyStatus))
-		return nil
+		return 0, nil
 	}
 
 	var transitionUnix int64
@@ -406,16 +599,16 @@ func (r *NodeConditionReconciler) reconcileSuspectedCondition(
 	reportName := L1ConditionReportName(node.Name, string(rule.Type), transitionUnix)
 	var existing nhv1alpha1.NodeReport
 	if err := r.Get(ctx, types.NamespacedName{Name: reportName}, &existing); err == nil {
-		return nil
+		return 0, nil
 	} else if !apierrors.IsNotFound(err) {
-		return err
+		return 0, err
 	}
 
 	evidence := fmt.Sprintf("L1 degraded condition %s=%s", rule.Type, rule.UnhealthyStatus)
 	if !cond.LastTransitionTime.IsZero() {
 		evidence = fmt.Sprintf("%s persisted %s", evidence, now.Sub(cond.LastTransitionTime.Time).Truncate(time.Second))
 	}
-	if msg := sanitizeSingleLine(cond.Message, 512); msg != "" {
+	if msg := sanitizeEvidence(cond.Message, 512); msg != "" {
 		evidence = evidence + ": " + msg
 	}
 
@@ -439,9 +632,9 @@ func (r *NodeConditionReconciler) reconcileSuspectedCondition(
 	}
 	if err := r.Create(ctx, rep); err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			return nil
+			return 0, nil
 		}
-		return err
+		return 0, err
 	}
 
 	metrics.RecordL1ConditionAction(string(rule.Type), "suspected", "report_created")
@@ -450,7 +643,7 @@ func (r *NodeConditionReconciler) reconcileSuspectedCondition(
 	logger.Info("Created suspected NodeReport for degraded Node condition",
 		"node", node.Name, "report", reportName, "condition", rule.Type, "reason", reason)
 	r.event(node, corev1.EventTypeWarning, "NodeSuspectedConditionReported", msg)
-	return nil
+	return 0, nil
 }
 
 // AutoVerifyReportName returns a deterministic <=63 char NodeReport name for
@@ -600,6 +793,9 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 			if unhealthy || (eff.AutoClearHealthy && HasTaint(node, taintKey)) {
 				return true
 			}
+			if _, deficit := checkExpectedAllocatableDeficit(node, eff.ExpectedAllocatable); deficit && isNodeReady(node) {
+				return true
+			}
 			return r.EnableAutoVerify && HasTaint(node, taintKey) && IsAutoVerifyNode(node)
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
@@ -610,7 +806,9 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 			}
 			condsEqual := r.Policies.RelevantConditionsEqual(oldNode.Status.Conditions, newNode.Status.Conditions)
 			labelsEqual := r.Policies.RelevantLabelsEqual(oldNode.Labels, newNode.Labels)
+			allocEqual := r.Policies.RelevantAllocatableEqual(oldNode.Status.Allocatable, newNode.Status.Allocatable)
 			if condsEqual &&
+				allocEqual &&
 				HasTaint(oldNode, taintKey) == HasTaint(newNode, taintKey) &&
 				HasTaint(oldNode, suspectedKey) == HasTaint(newNode, suspectedKey) &&
 				IsExemptNode(oldNode) == IsExemptNode(newNode) &&
@@ -621,10 +819,7 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 			if !r.matchesPoolAndScope(newNode) {
 				return false
 			}
-			if !labelsEqual {
-				return true
-			}
-			if !condsEqual {
+			if !labelsEqual || !condsEqual || !allocEqual {
 				return true
 			}
 			if IsExemptNode(oldNode) != IsExemptNode(newNode) {
@@ -639,6 +834,8 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 		DeleteFunc: func(e event.DeleteEvent) bool {
 			if node, ok := e.Object.(*corev1.Node); ok {
 				r.exemptNotified.Delete(node.Name)
+				r.capacityDeficitSince.Delete(node.Name)
+				r.domainTracker().ForgetNode(node.Name)
 			}
 			return false
 		},

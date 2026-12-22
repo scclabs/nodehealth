@@ -86,14 +86,18 @@ const (
 	// Standard webhook event names.
 	EventNodeQuarantined           = "NodeQuarantined"
 	EventQuarantineBlockedByBudget = "QuarantineBlockedByBudget"
+	EventDomainFaultDetected       = "DomainFaultDetected"
 	EventDiagnosticFailed          = "DiagnosticFailed"
 	EventDiagnosticInconclusive    = "DiagnosticInconclusive"
+	EventNodeDrainPending          = "NodeDrainPending"
 	EventNodeDrained               = "NodeDrained"
 	EventNodeDrainTimeout          = "NodeDrainTimeout"
 	EventNodeRecovered             = "NodeRecovered"
 	EventNodeFlappingDetected      = "NodeFlappingDetected"
 	EventNodeSuspected             = "NodeSuspected"
 	EventStandbyUnavailable        = "StandbyUnavailable"
+	EventNodeRemediationRequested  = "NodeRemediationRequested"
+	EventNodeRepairRequired        = "NodeRepairRequired"
 
 	// Delivery result labels passed to OnSent.
 	ResultSucceeded   = "succeeded"
@@ -138,13 +142,17 @@ func DefaultEvents() []string {
 	return []string{
 		EventNodeQuarantined,
 		EventQuarantineBlockedByBudget,
+		EventDomainFaultDetected,
 		EventDiagnosticFailed,
 		EventDiagnosticInconclusive,
+		EventNodeDrainPending,
 		EventNodeDrained,
 		EventNodeDrainTimeout,
 		EventNodeRecovered,
 		EventNodeFlappingDetected,
 		EventStandbyUnavailable,
+		EventNodeRemediationRequested,
+		EventNodeRepairRequired,
 	}
 }
 

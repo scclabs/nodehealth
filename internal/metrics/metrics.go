@@ -33,6 +33,7 @@ import (
 const (
 	labelResult  = "result"
 	labelReason  = "reason"
+	labelAction  = "action"
 	labelGPUType = "gpu_type"
 	labelProfile = "profile"
 	labelVerdict = "verdict"
@@ -49,10 +50,15 @@ const (
 
 var builtinAllowedReasons = map[string]struct{}{
 	"GPUXidError":                  {},
+	"GPUXidResettable":             {},
 	"GPUThrottled":                 {},
 	"RDMALinkDown":                 {},
 	"RDMADegraded":                 {},
 	"GPUHealthy":                   {},
+	"DCGMHealthError":              {},
+	"HostHardwareError":            {},
+	"GPUZombieProcess":             {},
+	"CapacityDeficit":              {},
 	"StorageMountUnhealthy":        {},
 	"StorageSlowIO":                {},
 	"NCCLTimeout":                  {},
@@ -86,6 +92,7 @@ var builtinAllowedReasons = map[string]struct{}{
 	"pending_timeout":              {},
 	"unschedulable":                {},
 	"job_create_rejected":          {},
+	"no_golden_peer":               {},
 	"not_executed":                 {},
 	ReasonOther:                    {},
 }
@@ -159,6 +166,22 @@ func RecordL1ConditionAction(condition, action, result string) {
 	).Inc()
 }
 
+// RecordDomainCorrelationBlock increments DomainCorrelationBlocksTotal with a bounded reason label.
+func RecordDomainCorrelationBlock(domainLabel, reason string) {
+	if strings.TrimSpace(domainLabel) == "" {
+		domainLabel = "unknown"
+	}
+	DomainCorrelationBlocksTotal.WithLabelValues(domainLabel, NormalizeReason(reason)).Inc()
+}
+
+// RecordRemediationAction increments RemediationActionsTotal for decoupled auto-remediation steps.
+func RecordRemediationAction(action, result string) {
+	if strings.TrimSpace(action) == "" {
+		action = "none"
+	}
+	RemediationActionsTotal.WithLabelValues(action, result).Inc()
+}
+
 // RecordBudgetBlock increments both the aggregate BudgetBlocksTotal counter and
 // the layer/scope-partitioned BudgetBlocksByLayerTotal counter.
 func RecordBudgetBlock(layer, scope string) {
@@ -209,6 +232,19 @@ var (
 		Help: "Total number of node quarantine attempts blocked by budget, partitioned by layer and scope.",
 	}, []string{"layer", "scope"})
 
+	// DomainCorrelationBlocksTotal counts quarantine attempts suppressed because
+	// multiple nodes in the same topology domain reported the same fault simultaneously.
+	DomainCorrelationBlocksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nodehealth_domain_correlation_blocks_total",
+		Help: "Total number of node quarantine attempts suppressed by topology-domain correlated failure protection.",
+	}, []string{"domain_label", labelReason})
+
+	// RemediationActionsTotal counts decoupled tiered auto-remediation state transitions.
+	RemediationActionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nodehealth_remediation_actions_total",
+		Help: "Total number of tiered auto-remediation actions partitioned by action and result.",
+	}, []string{labelAction, labelResult})
+
 	// DiagnosticsTotal counts completed diagnostic verdicts partitioned by verdict.
 	DiagnosticsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nodehealth_diagnostics_total",
@@ -233,13 +269,13 @@ var (
 	QuarantineActionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nodehealth_quarantine_actions_total",
 		Help: "Total number of node quarantine actions by layer, action, reason, and dry-run mode.",
-	}, []string{"layer", "action", labelReason, "dry_run"})
+	}, []string{"layer", labelAction, labelReason, "dry_run"})
 
 	// L1ConditionActionsTotal counts L1 condition evaluations resulting in an unhealthy or suspected action.
 	L1ConditionActionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nodehealth_l1_condition_actions_total",
 		Help: "Total number of L1 condition actions partitioned by condition, action, and result.",
-	}, []string{"condition", "action", labelResult})
+	}, []string{"condition", labelAction, labelResult})
 
 	// DiagnosticDurationSeconds observes diagnostic job duration in seconds partitioned by verdict.
 	DiagnosticDurationSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -363,6 +399,11 @@ type DrainStatsProvider interface {
 	ActiveDrainCount() int
 }
 
+// RemediationStatsProvider exposes the current number of nodes actively undergoing remediation in O(1).
+type RemediationStatsProvider interface {
+	ActiveRemediationCount() int
+}
+
 // WebhookStatsProvider exposes live webhook queue depth and circuit breaker state in O(1).
 type WebhookStatsProvider interface {
 	WebhookQueueLength() int
@@ -393,6 +434,7 @@ type ReportStatsProvider interface {
 func RegisteredMetricNames() []string {
 	names := []string{
 		"nodehealth_active_drains",
+		"nodehealth_active_remediations",
 		"nodehealth_budget_blocks_by_layer_total",
 		"nodehealth_budget_blocks_total",
 		"nodehealth_budget_limit",
@@ -402,6 +444,7 @@ func RegisteredMetricNames() []string {
 		"nodehealth_diagnostic_profile_duration_seconds",
 		"nodehealth_diagnostic_profile_results_total",
 		"nodehealth_diagnostics_total",
+		"nodehealth_domain_correlation_blocks_total",
 		"nodehealth_drain_evictions_total",
 		"nodehealth_drains_total",
 		"nodehealth_event_bridge_events_total",
@@ -418,6 +461,7 @@ func RegisteredMetricNames() []string {
 		"nodehealth_pool_suspected_budget_limit",
 		"nodehealth_quarantine_actions_total",
 		"nodehealth_quarantined_nodes",
+		"nodehealth_remediation_actions_total",
 		"nodehealth_reports",
 		"nodehealth_reports_gc_total",
 		"nodehealth_reserved_nodes",
@@ -458,6 +502,13 @@ func WithFailoverStats(p FailoverStatsProvider) CollectorOption {
 	}
 }
 
+// WithRemediationStats attaches a RemediationStatsProvider to the live Collector.
+func WithRemediationStats(p RemediationStatsProvider) CollectorOption {
+	return func(c *Collector) {
+		c.RemediationStats = p
+	}
+}
+
 // Register registers counters, build metadata, and the live node/report collector
 // on the controller-runtime Prometheus registry.
 func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider, opts ...CollectorOption) {
@@ -467,6 +518,8 @@ func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider, opts
 			BuildInfo,
 			BudgetBlocksTotal,
 			BudgetBlocksByLayerTotal,
+			DomainCorrelationBlocksTotal,
+			RemediationActionsTotal,
 			DiagnosticsTotal,
 			DiagnosticProfileResultsTotal,
 			DiagnosticInconclusiveTotal,
@@ -496,7 +549,7 @@ func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider, opts
 		}
 		if collector.NodeStats != nil || collector.ReportStats != nil ||
 			collector.DrainStats != nil || collector.WebhookStats != nil ||
-			collector.FailoverStats != nil {
+			collector.FailoverStats != nil || collector.RemediationStats != nil {
 			ctrlmetrics.Registry.MustRegister(collector)
 		}
 	})
@@ -562,6 +615,11 @@ var (
 		"Current number of confirmed unhealthy nodes actively undergoing safe drain.",
 		nil, nil,
 	)
+	activeRemediationsDesc = prometheus.NewDesc(
+		"nodehealth_active_remediations",
+		"Current number of confirmed unhealthy nodes actively undergoing decoupled tiered auto-remediation.",
+		nil, nil,
+	)
 	webhookQueueLengthDesc = prometheus.NewDesc(
 		"nodehealth_webhook_queue_length",
 		"Current number of webhook notification events buffered in the delivery queue.",
@@ -588,11 +646,12 @@ const labelPool = "pool"
 
 // Collector emits point-in-time gauges from O(1) trackers.
 type Collector struct {
-	NodeStats     NodeStatsProvider
-	ReportStats   ReportStatsProvider
-	DrainStats    DrainStatsProvider
-	WebhookStats  WebhookStatsProvider
-	FailoverStats FailoverStatsProvider
+	NodeStats        NodeStatsProvider
+	ReportStats      ReportStatsProvider
+	DrainStats       DrainStatsProvider
+	RemediationStats RemediationStatsProvider
+	WebhookStats     WebhookStatsProvider
+	FailoverStats    FailoverStatsProvider
 }
 
 // Describe implements prometheus.Collector.
@@ -607,6 +666,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- poolSuspectedBudgetLimitDesc
 	ch <- policiesInvalidDesc
 	ch <- activeDrainsDesc
+	ch <- activeRemediationsDesc
 	ch <- webhookQueueLengthDesc
 	ch <- webhookCircuitOpenDesc
 	ch <- standbyNodesDesc
@@ -650,6 +710,12 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 		activeDrains = c.DrainStats.ActiveDrainCount()
 	}
 	ch <- prometheus.MustNewConstMetric(activeDrainsDesc, prometheus.GaugeValue, float64(activeDrains))
+
+	activeRemediations := 0
+	if c.RemediationStats != nil {
+		activeRemediations = c.RemediationStats.ActiveRemediationCount()
+	}
+	ch <- prometheus.MustNewConstMetric(activeRemediationsDesc, prometheus.GaugeValue, float64(activeRemediations))
 
 	queueLen := 0
 	circuitOpen := 0.0

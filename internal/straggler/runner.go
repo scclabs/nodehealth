@@ -56,16 +56,21 @@ type TelemetrySource interface {
 
 // QueryTemplates holds the PromQL queries used to fetch per-node runtime metrics.
 type QueryTemplates struct {
-	SMClockQuery string
-	GPUUtilQuery string
-	RDMABWQuery  string
-	RDMAErrQuery string
-	DCGMNodeLbl  string
-	RDMANodeLbl  string
+	SMClockQuery         string
+	IntraNodeSMSkewQuery string
+	GPUUtilQuery         string
+	TensorActiveQuery    string
+	RDMABWQuery          string
+	RDMAErrQuery         string
+	DCGMNodeLbl          string
+	RDMANodeLbl          string
 }
 
 // DefaultQueryTemplates returns default PromQL expressions matching standard
 // NVIDIA DCGM Exporter and Prometheus Node Exporter deployments.
+// SMClockQuery uses min-by-node so a single degraded GPU out of 8 is never
+// masked by node-level averaging; RDMAErrQuery aggregates both standard IB
+// link errors and RoCEv2 out-of-sequence/retransmit counters.
 func DefaultQueryTemplates(dcgmNodeLabel, rdmaNodeLabel string) QueryTemplates {
 	dcgmLbl := strings.TrimSpace(dcgmNodeLabel)
 	if dcgmLbl == "" {
@@ -78,13 +83,17 @@ func DefaultQueryTemplates(dcgmNodeLabel, rdmaNodeLabel string) QueryTemplates {
 	return QueryTemplates{
 		DCGMNodeLbl:  dcgmLbl,
 		RDMANodeLbl:  rdmaLbl,
-		SMClockQuery: fmt.Sprintf("avg by (%s) (avg_over_time(DCGM_FI_DEV_SM_CLOCK[5m]))", dcgmLbl),
-		GPUUtilQuery: fmt.Sprintf("avg by (%s) (avg_over_time(DCGM_FI_DEV_GPU_UTIL[5m]))", dcgmLbl),
+		SMClockQuery: fmt.Sprintf("min by (%s) (avg_over_time(DCGM_FI_DEV_SM_CLOCK[5m]))", dcgmLbl),
+		IntraNodeSMSkewQuery: fmt.Sprintf(
+			"min by (%s) (avg_over_time(DCGM_FI_DEV_SM_CLOCK[5m])) / clamp_min(max by (%s) (avg_over_time(DCGM_FI_DEV_SM_CLOCK[5m])), 1)",
+			dcgmLbl, dcgmLbl),
+		GPUUtilQuery:      fmt.Sprintf("avg by (%s) (avg_over_time(DCGM_FI_DEV_GPU_UTIL[5m]))", dcgmLbl),
+		TensorActiveQuery: fmt.Sprintf("avg by (%s) (avg_over_time(DCGM_FI_PROF_PIPE_TENSOR_ACTIVE[5m]))", dcgmLbl),
 		RDMABWQuery: fmt.Sprintf(
 			"sum by (%s) (rate(node_infiniband_port_data_transmitted_bytes_total[5m]) + rate(node_infiniband_port_data_received_bytes_total[5m]))",
 			rdmaLbl),
 		RDMAErrQuery: fmt.Sprintf(
-			"sum by (%s) (rate(node_infiniband_port_rcv_errors_total[5m]) + rate(node_infiniband_port_xmit_discards_total[5m]))",
+			`sum by (%s) (rate({__name__=~"node_infiniband_(port_rcv_errors|port_xmit_discards|symbol_error|link_downed|hw_out_of_sequence|hw_packet_seq_err|hw_rnr_nak_retry_err)_total"}[5m]))`,
 			rdmaLbl),
 	}
 }
@@ -175,8 +184,9 @@ func (r *Runner) RunOnce(ctx context.Context) {
 	}
 
 	groups, ipToNode, nodeStates := BuildPeerGroups(podList.Items, nodeList.Items, r.Config.Group, now)
+	activeNodes := CollectActiveWorkloadNodes(podList.Items, nodeStates, r.Config.Group, now)
 	metrics.StragglerPeerGroupsActive.Set(float64(len(groups)))
-	if len(groups) == 0 {
+	if len(groups) == 0 && len(activeNodes) == 0 {
 		r.detector.Reset()
 		metrics.StragglerEvaluationsTotal.WithLabelValues("skipped_small_group").Inc()
 		return
@@ -189,7 +199,10 @@ func (r *Runner) RunOnce(ctx context.Context) {
 		return
 	}
 
-	detections, summary := r.detector.Evaluate(groups, telemetry)
+	detections, summary := r.detector.EvaluateWithIntraNode(groups, activeNodes, telemetry)
+	if len(groups) == 0 && len(activeNodes) > 0 && summary.Evaluated == 0 {
+		summary.Evaluated = 1
+	}
 	recordEvalSummary(summary)
 	if len(detections) == 0 {
 		return
@@ -282,7 +295,7 @@ func (r *Runner) fetchTelemetry(ctx context.Context, ipToNode map[string]string)
 	dcgmLabels := uniqueNonEmpty(q.DCGMNodeLbl, "Hostname", "node", "exported_node", "instance")
 	rdmaLabels := uniqueNonEmpty(q.RDMANodeLbl, "node", "Hostname", "instance")
 
-	smClocks, err := r.Telemetry.QueryByNode(ctx, q.SMClockQuery, dcgmLabels, ipToNode, AggAvg)
+	smClocks, err := r.Telemetry.QueryByNode(ctx, q.SMClockQuery, dcgmLabels, ipToNode, AggMin)
 	if err != nil {
 		return nil, fmt.Errorf("query SM clock: %w", err)
 	}
@@ -291,7 +304,15 @@ func (r *Runner) fetchTelemetry(ctx context.Context, ipToNode map[string]string)
 		return nil, fmt.Errorf("query GPU util: %w", err)
 	}
 
-	// RDMA queries are best-effort so clusters without InfiniBand exporters still get GPU straggler detection.
+	// Best-effort queries so clusters without profiling/RDMA exporters still get core SM/GPU straggler detection.
+	var intraSkew map[string]float64
+	if strings.TrimSpace(q.IntraNodeSMSkewQuery) != "" {
+		intraSkew, _ = r.Telemetry.QueryByNode(ctx, q.IntraNodeSMSkewQuery, dcgmLabels, ipToNode, AggMin)
+	}
+	var tensorActive map[string]float64
+	if strings.TrimSpace(q.TensorActiveQuery) != "" {
+		tensorActive, _ = r.Telemetry.QueryByNode(ctx, q.TensorActiveQuery, dcgmLabels, ipToNode, AggAvg)
+	}
 	rdmaBW, _ := r.Telemetry.QueryByNode(ctx, q.RDMABWQuery, rdmaLabels, ipToNode, AggSum)
 	rdmaErr, _ := r.Telemetry.QueryByNode(ctx, q.RDMAErrQuery, rdmaLabels, ipToNode, AggSum)
 
@@ -302,10 +323,22 @@ func (r *Runner) fetchTelemetry(ctx context.Context, ipToNode map[string]string)
 		t.HasSMClock = true
 		out[n] = t
 	}
+	for n, v := range intraSkew {
+		t := out[n]
+		t.IntraNodeSMRatio = v
+		t.HasIntraNodeSMRatio = true
+		out[n] = t
+	}
 	for n, v := range gpuUtils {
 		t := out[n]
 		t.GPUUtilPct = v
 		t.HasGPUUtil = true
+		out[n] = t
+	}
+	for n, v := range tensorActive {
+		t := out[n]
+		t.TensorActive = v
+		t.HasTensorActive = true
 		out[n] = t
 	}
 	for n, v := range rdmaBW {

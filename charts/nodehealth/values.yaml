@@ -130,7 +130,10 @@ controller:
     enabled: false
     maxConcurrentDrains: 2
     timeout: "30m"
+    preDrainGracePeriod: "0s"
     skipNamespaces: "kube-system,nodehealth-system"
+  remediation:
+    enabled: false
   eventBridge:
     enabled: true
     allowedControllers: ""
@@ -149,6 +152,7 @@ controller:
     topologyLabels: "topology.kubernetes.io/zone"
     allowCrossTopologyFallback: false
     standbyTargetPerTopology: 0
+    minWorkloadPriority: ""
     webhook:
       enabled: false
       port: 9443
@@ -213,11 +217,14 @@ stragglerDetector:
   maxReportsPerEval: 4
   reportCooldown: "30m"
   smClockRatio: 0.80
+  intraNodeSMSkewRatio: 0.80
   rdmaBWRatio: 0.60
   rdmaMinPeerGbps: 10
   rdmaErrPerSec: 20
   gpuUtilRatio: 0.50
   gpuUtilMinPeerPct: 70
+  tensorActiveRatio: 0.50
+  tensorActiveMinPeer: 0.20
   madZScore: 3.5
   roleLabels: "training.scclabs.dev/role,jobset.sigs.k8s.io/replicatedjob-name,ray.io/node-type"
   gpuModelLabel: "nvidia.com/gpu.product"

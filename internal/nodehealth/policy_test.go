@@ -430,12 +430,21 @@ func TestRulesAnnotationsExemptAndHistory(t *testing.T) {
 	}
 }
 
+const testKubeletReadyMsg = "kubelet is posting ready status"
+
 func TestRulesConditionDetailAndCacheTransitionTime(t *testing.T) {
 	transitionTime := metav1.NewTime(time.Date(2026, 12, 10, 11, 55, 0, 0, time.UTC))
 	raw := &corev1.Node{
 		Name: testGPUNode1,
 		Status: corev1.NodeStatus{
 			Conditions: []corev1.NodeCondition{
+				{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: transitionTime,
+					Reason:             "KubeletReady",
+					Message:            testKubeletReadyMsg,
+				},
 				{
 					Type:               testXidCond,
 					Status:             corev1.ConditionTrue,
@@ -456,7 +465,10 @@ func TestRulesConditionDetailAndCacheTransitionTime(t *testing.T) {
 		t.Fatalf("expected LastTransitionTime preserved, got %v", tn.Status.Conditions[0].LastTransitionTime)
 	}
 	if tn.Status.Conditions[0].Reason != "" || tn.Status.Conditions[0].Message != "" {
-		t.Fatalf("expected Reason/Message stripped, got %+v", tn.Status.Conditions[0])
+		t.Fatalf("expected nominal condition Reason/Message stripped, got %+v", tn.Status.Conditions[0])
+	}
+	if tn.Status.Conditions[1].Reason != "" || tn.Status.Conditions[1].Message != "GPU has fallen off the bus" {
+		t.Fatalf("expected abnormal condition Reason stripped and Message preserved, got %+v", tn.Status.Conditions[1])
 	}
 
 	rules, err := ParseConditionRules([]string{testXidTrueCond})

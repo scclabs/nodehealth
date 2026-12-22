@@ -29,7 +29,11 @@ case "${1:-}" in
     fi
     ;;
   *)
-    if [[ "$*" == *"clocks.current.sm"* ]]; then
+    if [[ "$*" == *"query-compute-apps"* ]]; then
+      if [[ "${MOCK_ZOMBIE_PID:-}" != "" ]]; then
+        printf '%s, 4096\n' "${MOCK_ZOMBIE_PID}"
+      fi
+    elif [[ "$*" == *"clocks.current.sm"* ]]; then
       if [[ "${MOCK_THROTTLE_THERMAL:-false}" == "true" ]]; then
         printf '0, 90, 1800, 1980, 88, Active, Not Active, Not Active\n'
       elif [[ "${MOCK_CLOCK_DROP_LOADED:-false}" == "true" ]]; then
@@ -40,24 +44,51 @@ case "${1:-}" in
         printf '0, 92, 1850, 1980, 72, Not Active, Not Active, Not Active\n1, 90, 1840, 1980, 71, Not Active, Not Active, Not Active\n'
       fi
     elif [[ "${MOCK_ECC_FAIL:-false}" == "true" ]]; then
-      printf '0, 5, 5, 16, 16, 2, 0\n'
+      printf '0, 5, 5, 16, 16, 2, 0, 0\n'
+    elif [[ "${MOCK_REMAP_PENDING:-false}" == "true" ]]; then
+      printf '0, 5, 5, 16, 16, 0, 0, Yes\n'
     elif [[ "${MOCK_PCIE_DEGRADED:-false}" == "true" ]]; then
-      printf '0, 3, 5, 8, 16, 0, 0\n'
+      printf '0, 3, 5, 8, 16, 0, 0, 0\n'
     else
-      printf '0, 5, 5, 16, 16, 0, 0\n1, 5, 5, 16, 16, 0, 0\n'
+      printf '0, 5, 5, 16, 16, 0, 0, 0\n1, 5, 5, 16, 16, 0, 0, 0\n'
     fi
     ;;
 esac
 EOF
 chmod +x "${MOCK_BIN}/nvidia-smi"
 
+cat > "${MOCK_BIN}/lspci" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${MOCK_ACS_ENABLED:-false}" == "true" ]]; then
+  printf '00:01.0 PCI bridge\n\tACSCtl:\t+SrcValid -TransBlk +ReqRedir -CmpltRedir\n'
+else
+  printf '00:01.0 PCI bridge\n\tACSCtl:\t-SrcValid -TransBlk -ReqRedir -CmpltRedir\n'
+fi
+EOF
+chmod +x "${MOCK_BIN}/lspci"
+
 OUT=$(PATH="${MOCK_BIN}:${PATH}" DCGM_PLUGIN_SKIP_DCGMI=true \
-  "${ROOT_DIR}/check_dcgm_health.sh" --fail-on-nvlink --fail-on-ecc-remap --fail-on-pcie-degraded)
+  "${ROOT_DIR}/check_dcgm_health.sh" --fail-on-nvlink --fail-on-ecc-remap --fail-on-remap-pending --fail-on-pcie-degraded --check-pcie-acs)
 (( ${#OUT} <= 256 ))
 
 if PATH="${MOCK_BIN}:${PATH}" DCGM_PLUGIN_SKIP_DCGMI=true MOCK_ECC_FAIL=true \
   "${ROOT_DIR}/check_dcgm_health.sh" --fail-on-ecc-remap >/dev/null; then
   echo "expected check_dcgm_health.sh to fail on ECC errors" >&2
+  exit 1
+fi
+if PATH="${MOCK_BIN}:${PATH}" DCGM_PLUGIN_SKIP_DCGMI=true MOCK_REMAP_PENDING=true \
+  "${ROOT_DIR}/check_dcgm_health.sh" --fail-on-remap-pending >/dev/null; then
+  echo "expected check_dcgm_health.sh to fail on row remap pending" >&2
+  exit 1
+fi
+if PATH="${MOCK_BIN}:${PATH}" DCGM_PLUGIN_SKIP_DCGMI=true MOCK_ACS_ENABLED=true \
+  "${ROOT_DIR}/check_dcgm_health.sh" --check-pcie-acs >/dev/null; then
+  echo "expected check_dcgm_health.sh to fail when PCIe ACS is enabled" >&2
+  exit 1
+fi
+if PATH="${MOCK_BIN}:${PATH}" DCGM_PLUGIN_SKIP_DCGMI=true DCGM_FABRIC_MANAGER_CHECK_CMD="false" \
+  "${ROOT_DIR}/check_dcgm_health.sh" --check-fabric-manager >/dev/null; then
+  echo "expected check_dcgm_health.sh to fail when fabric manager is inactive" >&2
   exit 1
 fi
 if PATH="${MOCK_BIN}:${PATH}" DCGM_PLUGIN_SKIP_DCGMI=true MOCK_PCIE_DEGRADED=true \
@@ -68,6 +99,22 @@ fi
 if PATH="${MOCK_BIN}:${PATH}" DCGM_PLUGIN_SKIP_DCGMI=true MOCK_NVLINK_DOWN=true \
   "${ROOT_DIR}/check_dcgm_health.sh" --fail-on-nvlink >/dev/null; then
   echo "expected check_dcgm_health.sh to fail on inactive NVLink" >&2
+  exit 1
+fi
+
+# --- 1b. check_gpu_zombie.sh ---
+MOCK_PROC="${TMP_DIR}/proc"
+mkdir -p "${MOCK_PROC}/1001" "${MOCK_PROC}/1002"
+printf '1001 (python3) R 1 1 1 0\n' > "${MOCK_PROC}/1001/stat"
+printf '1002 (python3) D 1 1 1 0\n' > "${MOCK_PROC}/1002/stat"
+OUT=$(PATH="${MOCK_BIN}:${PATH}" MOCK_ZOMBIE_PID=1001 "${ROOT_DIR}/check_gpu_zombie.sh" --proc-root "${MOCK_PROC}" --min-mem-mib 512)
+(( ${#OUT} <= 256 ))
+if PATH="${MOCK_BIN}:${PATH}" MOCK_ZOMBIE_PID=1002 "${ROOT_DIR}/check_gpu_zombie.sh" --proc-root "${MOCK_PROC}" --min-mem-mib 512 >/dev/null; then
+  echo "expected check_gpu_zombie.sh to fail on D-state GPU memory holder" >&2
+  exit 1
+fi
+if PATH="${MOCK_BIN}:${PATH}" MOCK_ZOMBIE_PID=9999 "${ROOT_DIR}/check_gpu_zombie.sh" --proc-root "${MOCK_PROC}" --min-mem-mib 512 >/dev/null; then
+  echo "expected check_gpu_zombie.sh to fail on missing /proc GPU memory holder" >&2
   exit 1
 fi
 

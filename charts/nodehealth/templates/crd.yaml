@@ -112,6 +112,52 @@ spec:
                 description: Budget configures the quarantine blast-radius circuit
                   breaker for this pool.
                 properties:
+                  domainCorrelation:
+                    description: |-
+                      DomainCorrelation configures optional topology-domain correlated failure
+                      suppression to prevent switch/rack/CDU/storage bursts from exhausting pool
+                      quarantine budgets and standby reserves.
+                    properties:
+                      cooldown:
+                        description: |-
+                          Cooldown is how long a tripped domain remains suppressed after correlated
+                          faults stop arriving (defaults to 10m).
+                        type: string
+                      maxDomainPercent:
+                        description: |-
+                          MaxDomainPercent optionally trips domain correlation when the fraction of
+                          affected nodes in a topology domain reaches this percentage (1-100; 0 disables).
+                        format: int32
+                        maximum: 100
+                        minimum: 0
+                        type: integer
+                      minAffectedNodes:
+                        description: |-
+                          MinAffectedNodes is the minimum number of distinct nodes in the same
+                          topology domain reporting the same fault within Window to trip domain
+                          correlation suppression (defaults to 3).
+                        format: int32
+                        maximum: 1000
+                        minimum: 2
+                        type: integer
+                      topologyLabels:
+                        description: |-
+                          TopologyLabels lists Node label keys defining shared failure domains
+                          (e.g. "network.scclabs.dev/tor", "topology.kubernetes.io/rack").
+                        items:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        maxItems: 4
+                        minItems: 1
+                        type: array
+                      window:
+                        description: Window is the rolling burst detection window
+                          (defaults to 2m).
+                        type: string
+                    required:
+                    - topologyLabels
+                    type: object
                   maxSuspectedMin:
                     description: |-
                       MaxSuspectedMin is the floor on the number of suspected nodes allowed when
@@ -416,6 +462,31 @@ spec:
                           maxLength: 63
                           minLength: 1
                           type: string
+                        peerFallbackMode:
+                          description: |-
+                            PeerFallbackMode controls behavior when PeerMode is GoldenPeer but no
+                            healthy idle standby peer is available ("FallbackLocal" default, or "Inconclusive").
+                          enum:
+                          - FallbackLocal
+                          - Inconclusive
+                          type: string
+                        peerMode:
+                          description: |-
+                            PeerMode controls whether diagnostics execute purely on the target node
+                            ("SingleNode", default) or borrow a healthy standby node as a temporary
+                            Golden Peer ("GoldenPeer") for real cross-node RDMA/fabric benchmarks.
+                          enum:
+                          - SingleNode
+                          - GoldenPeer
+                          type: string
+                        peerPort:
+                          description: |-
+                            PeerPort specifies the base TCP port used by the Golden Peer responder
+                            Job when PeerMode is GoldenPeer (defaults to 18515).
+                          format: int32
+                          maximum: 65535
+                          minimum: 0
+                          type: integer
                         pendingTimeoutSeconds:
                           description: |-
                             PendingTimeoutSeconds optionally bounds how long a Patrol diagnostic Job
@@ -503,6 +574,12 @@ spec:
                     description: Enabled controls whether confirmed unhealthy nodes
                       in this pool are drained.
                     type: boolean
+                  preDrainGracePeriod:
+                    description: |-
+                      PreDrainGracePeriod optionally delays Pod eviction after quarantine so
+                      training workloads notified via NodeDrainPending can flush an emergency
+                      checkpoint and exit gracefully before eviction begins (0s disables).
+                    type: string
                   skipNamespaces:
                     description: SkipNamespaces overrides the list of namespaces skipped
                       during safe drain.
@@ -522,10 +599,47 @@ spec:
                   mutating Node taints or launching diagnostic Jobs. Global --dry-run=true
                   always takes precedence and cannot be overridden to false by a policy.
                 type: boolean
+              expectedAllocatable:
+                description: |-
+                  ExpectedAllocatable enforces minimum allocatable GPU/RDMA device counts on
+                  Ready nodes to detect missing devices (capacity drift).
+                properties:
+                  action:
+                    default: QuarantineUnhealthy
+                    description: |-
+                      Action selects QuarantineUnhealthy (default) or QuarantineSuspected when
+                      allocatable capacity stays below the expected baseline past HoldDuration.
+                    enum:
+                    - QuarantineUnhealthy
+                    - QuarantineSuspected
+                    type: string
+                  holdDuration:
+                    description: |-
+                      HoldDuration is how long a capacity deficit on a Ready node must persist
+                      before triggering isolation (defaults to 2m).
+                    type: string
+                  resources:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      Resources maps Node status.allocatable resource names to minimum required
+                      quantities (e.g. {"nvidia.com/gpu": "8", "rdma/hca": "8"}).
+                    maxProperties: 8
+                    minProperties: 1
+                    type: object
+                required:
+                - resources
+                type: object
               failover:
                 description: Failover configures per-pool standby node failover and
                   replenishment settings.
                 properties:
+                  minWorkloadPriority:
+                    description: |-
+                      MinWorkloadPriority optionally requires the displaced primary workload's
+                      Pod priority to be >= this value before reserving a scarce standby node.
+                    format: int32
+                    type: integer
                   standbyTargetPerTopology:
                     description: |-
                       StandbyTargetPerTopology is the target number of standby (plus active
@@ -592,6 +706,82 @@ spec:
                 maximum: 10000
                 minimum: -10000
                 type: integer
+              remediation:
+                description: |-
+                  Remediation configures the optional decoupled tiered auto-remediation state
+                  machine for confirmed unhealthy nodes (requires global --enable-remediation=true).
+                properties:
+                  enabled:
+                    description: Enabled activates tiered auto-remediation requests
+                      for confirmed unhealthy nodes.
+                    type: boolean
+                  matchReasons:
+                    description: |-
+                      MatchReasons optionally limits auto-remediation to unhealthy nodes whose
+                      quarantine reason matches one of these values (empty allows any reason).
+                    items:
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    maxItems: 32
+                    type: array
+                  maxAttemptsPerWindow:
+                    description: |-
+                      MaxAttemptsPerWindow caps total remediation attempts per node within Window
+                      before escalating to repair-required/RMA (defaults to 2).
+                    format: int32
+                    maximum: 10
+                    minimum: 1
+                    type: integer
+                  maxConcurrent:
+                    description: |-
+                      MaxConcurrent caps how many nodes in this pool may undergo remediation
+                      simultaneously (defaults to 1).
+                    format: int32
+                    maximum: 100
+                    minimum: 1
+                    type: integer
+                  requireDrained:
+                    description: |-
+                      RequireDrained waits until nodehealth.scclabs.dev/drain-state == Drained
+                      before issuing remediation requests (defaults to true when drain is enabled).
+                    type: boolean
+                  steps:
+                    description: Steps defines the ordered escalation ladder (e.g.
+                      [GPUReset, NodeReboot]).
+                    items:
+                      description: RemediationStep configures one stage of the tiered
+                        remediation ladder.
+                      properties:
+                        action:
+                          description: Action is the remediation operation requested
+                            at this ladder stage.
+                          enum:
+                          - GPUReset
+                          - RestartRuntime
+                          - NodeReboot
+                          type: string
+                        timeout:
+                          description: |-
+                            Timeout bounds how long the controller waits for an external agent to
+                            report Succeeded/Failed before advancing to the next step (defaults to 10m).
+                          type: string
+                      required:
+                      - action
+                      type: object
+                    maxItems: 4
+                    type: array
+                  triggerVerifyAfterRemediation:
+                    description: |-
+                      TriggerVerifyAfterRemediation automatically creates an action=Verify
+                      NodeReport after the external agent marks a step Succeeded (defaults to true).
+                    type: boolean
+                  window:
+                    description: |-
+                      Window is the rolling anti-loop window for counting remediation attempts
+                      per node (defaults to 24h).
+                    type: string
+                type: object
               unhealthyConditions:
                 description: |-
                   UnhealthyConditions lists NodeCondition rules (e.g. "GPUXidError=True")

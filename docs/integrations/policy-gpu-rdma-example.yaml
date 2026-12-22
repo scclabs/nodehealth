@@ -43,6 +43,15 @@ spec:
       unhealthyStatus: "True"
       action: QuarantineUnhealthy
       holdDuration: 0s
+    - type: GPUXidResettable
+      unhealthyStatus: "True"
+      action: QuarantineSuspected
+      holdDuration: 30s
+      reportReason: GPUXidResettable
+    - type: HostHardwareError
+      unhealthyStatus: "True"
+      action: QuarantineUnhealthy
+      holdDuration: 30s
     - type: RDMALinkDown
       unhealthyStatus: "True"
       action: QuarantineUnhealthy
@@ -59,6 +68,11 @@ spec:
       unhealthyStatus: "True"
       action: QuarantineUnhealthy
       holdDuration: 2m
+    - type: GPUZombieProcess
+      unhealthyStatus: "True"
+      action: QuarantineSuspected
+      holdDuration: 2m
+      reportReason: GPUZombieProcess
     - type: GPUThrottled
       unhealthyStatus: "True"
       action: QuarantineSuspected
@@ -74,6 +88,13 @@ spec:
       action: QuarantineSuspected
       holdDuration: 3m
       reportReason: StorageSlowIO
+  # Guard against missing GPUs/HCAs on Ready nodes (e.g. 8-GPU node dropping to 7 GPUs).
+  expectedAllocatable:
+    resources:
+      nvidia.com/gpu: "8"
+      rdma/hca: "8"
+    action: QuarantineUnhealthy
+    holdDuration: 2m
   budget:
     maxUnhealthyPercent: 10
     minAllowed: 1
@@ -81,6 +102,15 @@ spec:
     # reserved for L1 deterministic hardware faults and confirmed escalations.
     maxSuspectedPercent: 5
     maxSuspectedMin: 0
+    # Suppress cascading quarantines when a shared ToR switch or rack bursts.
+    domainCorrelation:
+      topologyLabels:
+        - network.scclabs.dev/tor
+        - topology.kubernetes.io/rack
+      window: 2m
+      minAffectedNodes: 3
+      maxDomainPercent: 30
+      cooldown: 10m
   aggregation:
     minDistinctTasks: 2
     window: 30m
@@ -195,7 +225,8 @@ spec:
             operator: gte
             threshold: "300"
 
-      # 3. RDMA / collective fabric verification (3-5 min).
+      # 3. RDMA / collective fabric verification (3-5 min; borrows a healthy
+      #    Standby Golden Peer when available, falling back to local loopback).
       - name: rdma-fabric-check
         matchReasons:
           - PreflightCommFault
@@ -203,6 +234,9 @@ spec:
         image: registry.example.com/scclabs/nodehealth-diag:v1.0.0
         command: ["/opt/diag/bin/diag-runner.sh"]
         args: ["--suite", "rdma-fabric-check"]
+        peerMode: GoldenPeer
+        peerFallbackMode: FallbackLocal
+        peerPort: 18515
         gpuCount: 8
         cpuLimit: "16"
         memoryLimit: "32Gi"

@@ -127,8 +127,10 @@ spec:
 | `conditionHoldDuration` | L1 异常条件持续保持时长，避免瞬时抖动误隔离 |
 | `autoClearHealthy` | L1 条件全部恢复后是否自动清除永久污点 |
 | `dryRun` | 单池灰度演练开关（为 `true` 时该池仅记录事件/指标不打污点也不建诊断 `Job`；全局 `--dry-run=true` 始终优先不可被覆盖为 `false`） |
-| `drain` | 单池安全驱逐覆盖：`enabled`（开启需受全局 `--enable-drain=true` 安全上限保护）、`timeout`、`skipNamespaces` |
-| `budget` | 独立 `QuarantineBudget`：`maxUnhealthyPercent`（`0`-`100`，`0` 表示严格 `0%`，配合 `minAllowed: 0` 可冻结自动隔离）、`minAllowed`（`>=0`），以及可选的疑似子上限 `maxSuspectedPercent`（`0`-`100`，限制 `scclabs.dev/node-suspected` 同时占用名额，将剩余总预算预留给 L1/确诊故障；留空继承控制器默认，`0` 配合 `maxSuspectedMin` 可设固定台数封顶，`100` 显式共享全部池预算）与 `maxSuspectedMin`（`>=0`，疑似子上限保底台数，始终被池总预算上限钳位） |
+| `drain` | 单池安全驱逐覆盖：`enabled`（开启需受全局 `--enable-drain=true` 安全上限保护）、`timeout`、`preDrainGracePeriod`（驱逐前紧急 Checkpoint 宽限时长）、`skipNamespaces` |
+| `budget` | 独立 `QuarantineBudget`：`maxUnhealthyPercent`（`0`-`100`，`0` 表示严格 `0%`，配合 `minAllowed: 0` 可冻结自动隔离）、`minAllowed`（`>=0`），可选疑似子上限 `maxSuspectedPercent`（`0`-`100`）与 `maxSuspectedMin`（`>=0`），以及可选拓扑域关联熔断 `domainCorrelation` |
+| `expectedAllocatable` | 可选 GPU/RDMA 容量漂移守卫：要求 `Ready` 节点的 `status.allocatable` 满足 `resources` 最小数量基线（如 `{"nvidia.com/gpu": "8"}`），持续低于基线超过 `holdDuration`（默认 `2m`）后按 `action`（`QuarantineUnhealthy` 默认 | `QuarantineSuspected`）处置 |
+| `remediation` | 可选解耦式分级自愈编排配置（开启需受全局 `--enable-remediation=true` 安全上限保护）：`enabled`、`steps`（有序 `action` 与 `timeout`）、`matchReasons`、`requireDrained`、`maxConcurrent`、`maxAttemptsPerWindow`、`window`、`triggerVerifyAfterRemediation` |
 | `aggregation` | L2 聚合参数：`minDistinctTasks`（`>=1`）、`window`（必须 `> 0`）、`requireDistinctNamespaces`（可选布尔值，默认 `false`；为 `true` 时，携带 `evidence-source=tenant-pod` 或事件桥接生成的报告按 `taskRef` 命名空间前缀去重计数）与 `trustedSources`（最多 16 项可信基础设施 `NodeReport.spec.source` 白名单，如 `nodehealth-l1-condition`、`nodehealth-straggler`；命中且未携带租户/事件桥接标记的 `Suspected` 报告单条即触发 L2 疑似封锁并跳过 `minDistinctTasks`） |
 | `cooldown` | 防震荡参数：`diagnosticCooldown`（`>=0`）、`flappingWindow`（`>=0`）、`maxDiagnosticsPerWindow`（`>=0`） |
 | `diagnostics` | 诊断套件配置：`defaultProfile`（CRD CEL 准入校验必须存在于 `profiles` 中）与 `profiles`（最多 32 个 `DiagnosticProfile`，`name` 全局唯一） |
@@ -174,6 +176,40 @@ spec:
 | `metricRules` | 结构化多指标联合阈值规则列表（最多 16 条，每条含 `name`、`operator`（`gte` / `lte` / `eq`）、`threshold`、`required`）；非空时优先生效 |
 | `minMetricValue` | **Deprecated（`v1beta1` 计划收口至 `metricRules`）**：单指标阈值（字符串形式的十进制数） |
 | `metricOperator` | **Deprecated（`v1beta1` 计划收口至 `metricRules`）**：单指标阈值比较方向 `gte` 或 `lte` |
+| `peerMode` | 可选诊断对端模式：`SingleNode`（默认，仅在目标节点运行）或 `GoldenPeer`（从热备池临时借用一台健康空闲同机型 Standby 节点作为 RDMA/Fabric 联机压测对端） |
+| `peerFallbackMode` | 当 `peerMode: GoldenPeer` 但无可用健康 Standby 节点时的回退策略：`FallbackLocal`（默认，自动回退至单机本地压测）或 `Inconclusive`（结束为 `Inconclusive(NoGoldenPeerAvailable)` 转人工） |
+| `peerPort` | `GoldenPeer` 模式下对端 Responder 监听的起始 TCP 端口（`0`–`65535`，默认 `18515`） |
+
+#### `domainCorrelation`（拓扑域关联故障熔断配置）
+
+| 字段 | 说明 |
+| --- | --- |
+| `topologyLabels` | 标识共享故障域的 Node 标签键列表（1–4 项，如 `network.scclabs.dev/tor`、`topology.kubernetes.io/rack`、`nvidia.com/superpod-su`） |
+| `window` | 滑窗突发关联统计窗口（默认 `2m`） |
+| `minAffectedNodes` | 窗口内同域同类故障触发域熔断的最小独立节点数（`2`–`1000`，默认 `3`） |
+| `maxDomainPercent` | 可选同域受影响节点占比触发阈值（`0`–`100`，`0` 关闭；需至少 2 台节点同时受影响才生效） |
+| `cooldown` | 域级熔断触发后的抑制冷却时长（默认 `10m`） |
+
+#### `expectedAllocatable`（GPU / RDMA 容量漂移守卫）
+
+| 字段 | 说明 |
+| --- | --- |
+| `resources` | 必填最小可分配扩展资源映射（1–8 项，如 `{"nvidia.com/gpu": "8", "rdma/hca": "8"}`） |
+| `action` | 持续缺卡后的动作：`QuarantineUnhealthy`（默认）或 `QuarantineSuspected` |
+| `holdDuration` | 缺卡在 `Ready` 节点上需持续多久才触发隔离（默认 `2m`） |
+
+#### `remediation`（解耦式分级自愈编排）
+
+| 字段 | 说明 |
+| --- | --- |
+| `enabled` | 是否启用分级自愈编排（受全局 `--enable-remediation=true` 安全上限约束） |
+| `steps` | 有序自愈阶梯（最多 4 步，每步含 `action` 枚举 `GPUReset` / `RestartRuntime` / `NodeReboot` 与单步 `timeout` 默认 `10m`） |
+| `matchReasons` | 可选限制触发自愈的故障原因白名单（留空允许任意确诊隔离原因） |
+| `requireDrained` | 下发自愈请求前是否必须等待 `drain-state == Drained`（开启 Drain 时默认 `true`） |
+| `maxConcurrent` | 该池允许同时自愈的最大节点数（`1`–`100`，默认 `1`） |
+| `maxAttemptsPerWindow` | 单节点在 `window` 内允许的最大自愈尝试次数（`1`–`10`，默认 `2`），超限即标 `repair-required=true` |
+| `window` | 单节点自愈防循环滑动窗口（默认 `24h`） |
+| `triggerVerifyAfterRemediation` | 外部 Agent 将自愈状态置为 `Succeeded` 且节点恢复后，是否自动创建 `action: Verify` 复检报告（默认 `true`） |
 
 #### `failover`（备机补位配置）
 
@@ -181,6 +217,7 @@ spec:
 | --- | --- |
 | `failover` | 节点池级备机补位与修好回池配置（可选） |
 | `standbyTargetPerTopology` | 节点经 `Verify` 验收通过摘除永久污点后，同机型+同拓扑域维持的目标热备节点数（含在途 `reserved` 节点，`0`~`100`，`0` 关闭自动回填） |
+| `minWorkloadPriority` | 可选最小 Workload Pod `priority` 门槛：低于该优先级的故障作业不抢占稀缺热备节点 |
 
 ### `status` 字段
 

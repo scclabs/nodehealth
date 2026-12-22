@@ -103,6 +103,35 @@ const (
 	// the optional nodehealth-straggler peer-group outlier detector.
 	StragglerDetectorReportSource = "nodehealth-straggler"
 
+	// RemediationReportSource identifies post-remediation Verify NodeReports
+	// created automatically by NodeRemediationReconciler.
+	RemediationReportSource = "nodehealth-remediation"
+
+	// RemediationActionAnnotation communicates the requested remediation step
+	// action (GPUReset, RestartRuntime, NodeReboot) to external remediation agents.
+	RemediationActionAnnotation = DefaultAnnotationPrefix + "remediation-action"
+
+	// RemediationStateAnnotation tracks the decoupled remediation lifecycle state
+	// (Requested, InProgress, Succeeded, Failed, Verifying, Exhausted).
+	RemediationStateAnnotation = DefaultAnnotationPrefix + "remediation-state"
+
+	// RemediationStepAnnotation records the zero-based ladder index of the active remediation step.
+	RemediationStepAnnotation = DefaultAnnotationPrefix + "remediation-step"
+
+	// RemediationRequestedAtAnnotation records the RFC3339 timestamp when the active step was requested.
+	RemediationRequestedAtAnnotation = DefaultAnnotationPrefix + "remediation-requested-at"
+
+	// RemediationHistoryAnnotation stores comma-separated RFC3339 timestamps of recent
+	// remediation attempts within the anti-loop window (preserved across taint clears).
+	RemediationHistoryAnnotation = DefaultAnnotationPrefix + "remediation-history"
+
+	// RemediationVerifyReportAnnotation links an in-flight Verifying state to its Verify NodeReport name.
+	RemediationVerifyReportAnnotation = DefaultAnnotationPrefix + "remediation-verify-report"
+
+	// RepairRequiredAnnotation marks an unhealthy Node whose automated remediation
+	// ladder was exhausted and now requires physical hardware repair / RMA.
+	RepairRequiredAnnotation = DefaultAnnotationPrefix + "repair-required"
+
 	controlPlaneRoleLabel = "node-role.kubernetes.io/control-plane"
 	legacyMasterRoleLabel = "node-role.kubernetes.io/master"
 )
@@ -232,6 +261,12 @@ func ClearQuarantineAnnotations(node *corev1.Node) bool {
 		ManualInterventionAnnotation,
 		FailoverVictimAnnotation,
 		FailoverAllocatedAnnotation,
+		RemediationActionAnnotation,
+		RemediationStateAnnotation,
+		RemediationStepAnnotation,
+		RemediationRequestedAtAnnotation,
+		RemediationVerifyReportAnnotation,
+		RepairRequiredAnnotation,
 	} {
 		if _, exists := node.Annotations[key]; exists {
 			delete(node.Annotations, key)
@@ -239,6 +274,91 @@ func ClearQuarantineAnnotations(node *corev1.Node) bool {
 		}
 	}
 	return changed
+}
+
+// ClearRemediationTransientAnnotations removes active remediation state annotations
+// while preserving RemediationHistoryAnnotation for anti-loop accounting.
+func ClearRemediationTransientAnnotations(node *corev1.Node) bool {
+	if node == nil || len(node.Annotations) == 0 {
+		return false
+	}
+	changed := false
+	for _, key := range []string{
+		RemediationActionAnnotation,
+		RemediationStateAnnotation,
+		RemediationStepAnnotation,
+		RemediationRequestedAtAnnotation,
+		RemediationVerifyReportAnnotation,
+		RepairRequiredAnnotation,
+	} {
+		if _, exists := node.Annotations[key]; exists {
+			delete(node.Annotations, key)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// RecordRemediationAttempt appends now to RemediationHistoryAnnotation, pruning
+// timestamps older than window.
+func RecordRemediationAttempt(node *corev1.Node, now time.Time, window time.Duration, maxKeep int) {
+	if node == nil {
+		return
+	}
+	if node.Annotations == nil {
+		node.Annotations = make(map[string]string, 1)
+	}
+	nowUTC := now.UTC()
+	nowStr := nowUTC.Format(time.RFC3339)
+	var kept []string
+	if raw := strings.TrimSpace(node.Annotations[RemediationHistoryAnnotation]); raw != "" {
+		for entry := range strings.SplitSeq(raw, ",") {
+			s := strings.TrimSpace(entry)
+			if s == "" {
+				continue
+			}
+			ts, err := time.Parse(time.RFC3339, s)
+			if err != nil {
+				continue
+			}
+			if window > 0 && nowUTC.Sub(ts) > window {
+				continue
+			}
+			kept = append(kept, ts.UTC().Format(time.RFC3339))
+		}
+	}
+	kept = append(kept, nowStr)
+	if maxKeep > 0 && len(kept) > maxKeep {
+		kept = kept[len(kept)-maxKeep:]
+	}
+	node.Annotations[RemediationHistoryAnnotation] = strings.Join(kept, ",")
+}
+
+// RecentRemediationCount counts timestamps in RemediationHistoryAnnotation within window of now.
+func RecentRemediationCount(node *corev1.Node, now time.Time, window time.Duration) int {
+	if node == nil || len(node.Annotations) == 0 {
+		return 0
+	}
+	raw := strings.TrimSpace(node.Annotations[RemediationHistoryAnnotation])
+	if raw == "" {
+		return 0
+	}
+	nowUTC := now.UTC()
+	count := 0
+	for entry := range strings.SplitSeq(raw, ",") {
+		s := strings.TrimSpace(entry)
+		if s == "" {
+			continue
+		}
+		ts, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			continue
+		}
+		if window <= 0 || nowUTC.Sub(ts) <= window {
+			count++
+		}
+	}
+	return count
 }
 
 // RecordDiagnosticClear records the clearance timestamp in LastClearedAtAnnotation

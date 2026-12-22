@@ -163,6 +163,13 @@ type NodeReportReconciler struct {
 	// return to the standby pool when its topology bucket is below target.
 	StandbyRefill StandbyRefillChecker
 
+	// DomainTracker optionally suppresses correlated topology-domain L2 fault bursts.
+	DomainTracker *DomainCorrelationTracker
+
+	// GoldenPeerPool optionally leases a healthy idle standby Node as a temporary
+	// peer responder when DiagnosticProfile.PeerMode == GoldenPeer.
+	GoldenPeerPool GoldenPeerLeaseManager
+
 	// ReportTTL controls garbage collection of terminal NodeReports (0 = disabled).
 	ReportTTL time.Duration
 
@@ -490,6 +497,7 @@ func (r *NodeReportReconciler) cleanupActiveReportOnDeletion(ctx context.Context
 }
 
 func (r *NodeReportReconciler) deleteOwnedDiagnosticJob(ctx context.Context, report *nhv1alpha1.NodeReport) error {
+	r.cleanupGoldenPeerJob(ctx, report)
 	if report.Status.DiagnosticJob == "" {
 		return nil
 	}

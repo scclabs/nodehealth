@@ -136,6 +136,42 @@ func BuildPeerGroups(
 	return groups, ipToNode, nodeStates
 }
 
+// CollectActiveWorkloadNodes returns one deduplicated ActiveWorkloadNode entry
+// per eligible GPU Node running a mature workload Pod (including 1-3 node
+// inference/fine-tuning jobs) for intra-node GPU SM clock skew evaluation.
+func CollectActiveWorkloadNodes(
+	pods []corev1.Pod,
+	nodeStates map[string]NodeState,
+	cfg GroupConfig,
+	now time.Time,
+) []ActiveWorkloadNode {
+	norm := normalizeGroupConfig(cfg)
+	byNode := make(map[string]ActiveWorkloadNode)
+	for i := range pods {
+		p := &pods[i]
+		ns, failoverID, ok := resolveEligiblePod(p, nodeStates, norm, now)
+		if !ok {
+			continue
+		}
+		if _, exists := byNode[ns.Name]; exists {
+			continue
+		}
+		byNode[ns.Name] = ActiveWorkloadNode{
+			NodeName:   ns.Name,
+			TaskRef:    deriveTaskRef(p, norm.stableKeys),
+			FailoverID: failoverID,
+		}
+	}
+	out := make([]ActiveWorkloadNode, 0, len(byNode))
+	for _, entry := range byNode {
+		out = append(out, entry)
+	}
+	slices.SortFunc(out, func(a, b ActiveWorkloadNode) int {
+		return strings.Compare(a.NodeName, b.NodeName)
+	})
+	return out
+}
+
 type normalizedGroupConfig struct {
 	unhealthyKey      string
 	suspectedKey      string

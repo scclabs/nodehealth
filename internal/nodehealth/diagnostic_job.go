@@ -103,8 +103,14 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 	diagNS := r.diagnosticNamespace()
 	unlock := r.lockNodeDiag(node.Name)
 	job, waitingCacheSync, err := r.findOrAttachDiagnosticJob(ctx, report, node.Name, diagNS)
+	var waitingPeer bool
+	var peerInconclusive *diagnosticNotExecutedResult
 	if err == nil && job == nil && !waitingCacheSync {
-		job, err = r.createDiagnosticJob(ctx, report, diagNS, prof)
+		var effProf DiagnosticProfileConfig
+		effProf, waitingPeer, peerInconclusive, err = r.prepareGoldenPeerProfile(ctx, report, node, diagNS, prof, now)
+		if err == nil && !waitingPeer && peerInconclusive == nil {
+			job, err = r.createDiagnosticJob(ctx, report, diagNS, effProf)
+		}
 	}
 	unlock()
 	if err != nil {
@@ -120,6 +126,18 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 			}, false, now)
 		}
 		return ctrl.Result{}, err
+	}
+	if peerInconclusive != nil {
+		return r.finishDiagnosticInconclusive(ctx, report, beforeStatus, node, eff, prof.Name, nil, *peerInconclusive, false, now)
+	}
+	if waitingPeer {
+		report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
+		report.Status.Message = fmt.Sprintf("Waiting for golden peer responder to become ready for node %s", node.Name)
+		r.setReadyCondition(report, metav1.ConditionFalse, "WaitingGoldenPeer", report.Status.Message)
+		if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: goldenPeerWaitRequeue}, nil
 	}
 	if waitingCacheSync {
 		report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
@@ -614,7 +632,7 @@ func (r *NodeReportReconciler) createDiagnosticJob(
 }
 
 func isActiveJobForNode(job *batchv1.Job, nodeName string) bool {
-	if job == nil || !job.DeletionTimestamp.IsZero() || !jobTargetsNode(job, nodeName) {
+	if job == nil || !job.DeletionTimestamp.IsZero() || isGoldenPeerResponderJob(job) || !jobTargetsNode(job, nodeName) {
 		return false
 	}
 	succeeded, failed := jobOutcome(job)
@@ -743,7 +761,7 @@ func (r *NodeReportReconciler) findOrAttachDiagnosticJob(
 	if !isNonFaultAction(report.Spec.Action) && !report.CreationTimestamp.IsZero() {
 		for i := range jobs.Items {
 			j := &jobs.Items[i]
-			if isNonFaultAction(nhv1alpha1.NodeReportAction(j.Annotations[ReportActionAnnotation])) {
+			if isGoldenPeerResponderJob(j) || isNonFaultAction(nhv1alpha1.NodeReportAction(j.Annotations[ReportActionAnnotation])) {
 				continue
 			}
 			if j.DeletionTimestamp.IsZero() && jobTargetsNode(j, nodeName) &&

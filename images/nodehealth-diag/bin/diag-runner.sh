@@ -47,10 +47,12 @@ case "${SUITE}" in
     run_step "nccl-deep"     90  "${SCRIPT_DIR}/check_nccl.sh" --mode deep
     ;;
   rdma-fabric-check)
+    run_step "fabric-topo"   20  "${SCRIPT_DIR}/check_fabric_topo.sh"
     run_step "rdma-perftest" 150 "${SCRIPT_DIR}/check_rdma_perftest.sh" --mode "${RDMA_TEST_MODE:-loopback}"
     run_step "nccl-rdma"     90  "${SCRIPT_DIR}/check_nccl.sh" --mode rdma-loopback
     ;;
   slow-node-verify)
+    run_step "fabric-topo"   20  "${SCRIPT_DIR}/check_fabric_topo.sh"
     run_step "dcgm-r2"       75  "${SCRIPT_DIR}/check_dcgm.sh" --level 2
     run_step "nvbandwidth"   75  "${SCRIPT_DIR}/check_nvbandwidth.sh" --mode full
     run_step "gemm-sdc"      60  "${SCRIPT_DIR}/check_gemm.sh" --duration "${GEMM_DURATION:-30}" --dtype "${GEMM_DTYPE:-bf16}" "${GEMM_EXTRA_ARGS[@]}"
@@ -62,6 +64,7 @@ case "${SUITE}" in
     fi
     ;;
   onboarding-full-verify)
+    run_step "fabric-topo"   20  "${SCRIPT_DIR}/check_fabric_topo.sh"
     run_step "dcgm-r3"       300 "${SCRIPT_DIR}/check_dcgm.sh" --level 3
     run_step "nvbandwidth"   75  "${SCRIPT_DIR}/check_nvbandwidth.sh" --mode full
     run_step "gemm-sdc"      120 "${SCRIPT_DIR}/check_gemm.sh" --duration "${GEMM_DURATION:-60}" --dtype "${GEMM_DTYPE:-bf16}" "${GEMM_EXTRA_ARGS[@]}"

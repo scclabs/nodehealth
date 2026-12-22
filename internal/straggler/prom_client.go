@@ -53,6 +53,10 @@ const (
 	AggAvg AggMode = iota
 	// AggSum sums multiple samples mapping to the same Node.
 	AggSum
+	// AggMin selects the minimum sample value mapping to the same Node (exposes single-GPU degradation).
+	AggMin
+	// AggMax selects the maximum sample value mapping to the same Node.
+	AggMax
 )
 
 // PromClientConfig configures the Prometheus/VictoriaMetrics HTTP query client.
@@ -191,6 +195,7 @@ func (c *PromClient) QueryByNode(
 
 	sums := make(map[string]float64, len(parsed.Data.Result))
 	counts := make(map[string]int, len(parsed.Data.Result))
+	extrema := make(map[string]float64, len(parsed.Data.Result))
 	for _, sample := range parsed.Data.Result {
 		val, ok := parsePromSampleValue(sample.Value)
 		if !ok || math.IsNaN(val) || math.IsInf(val, 0) {
@@ -200,17 +205,32 @@ func (c *PromClient) QueryByNode(
 		if nodeName == "" {
 			continue
 		}
-		sums[nodeName] += val
-		counts[nodeName]++
+		switch agg {
+		case AggMin:
+			if prev, exists := extrema[nodeName]; !exists || val < prev {
+				extrema[nodeName] = val
+			}
+		case AggMax:
+			if prev, exists := extrema[nodeName]; !exists || val > prev {
+				extrema[nodeName] = val
+			}
+		default:
+			sums[nodeName] += val
+			counts[nodeName]++
+		}
 	}
-	if agg == AggSum {
+	switch agg {
+	case AggMin, AggMax:
+		return extrema, nil
+	case AggSum:
 		return sums, nil
+	default:
+		out := make(map[string]float64, len(sums))
+		for nodeName, sum := range sums {
+			out[nodeName] = sum / float64(counts[nodeName])
+		}
+		return out, nil
 	}
-	out := make(map[string]float64, len(sums))
-	for nodeName, sum := range sums {
-		out[nodeName] = sum / float64(counts[nodeName])
-	}
-	return out, nil
 }
 
 func parsePromSampleValue(raw []any) (float64, bool) {

@@ -28,9 +28,62 @@ import (
 )
 
 const (
-	lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
-	gfdTimestampLabel     = "nvidia.com/gfd.timestamp"
+	lastAppliedAnnotation    = "kubectl.kubernetes.io/last-applied-configuration"
+	gfdTimestampLabel        = "nvidia.com/gfd.timestamp"
+	maxCachedNodeCondMsgLen  = 256
+	maxCachedExtendedResKeys = 32
 )
+
+func isNominalHeartbeatCondition(c corev1.NodeCondition) bool {
+	switch c.Type {
+	case corev1.NodeReady:
+		return c.Status == corev1.ConditionTrue
+	case corev1.NodeMemoryPressure,
+		corev1.NodeDiskPressure,
+		corev1.NodePIDPressure,
+		corev1.NodeNetworkUnavailable:
+		return c.Status == corev1.ConditionFalse
+	default:
+		if strings.HasSuffix(string(c.Type), "Healthy") {
+			return c.Status == corev1.ConditionTrue
+		}
+		// NPD permanent conditions report False when healthy; strip their
+		// steady-state messages to avoid cache bloat on healthy nodes.
+		return c.Status == corev1.ConditionFalse
+	}
+}
+
+func truncateNodeConditionMsg(msg string) string {
+	if len(msg) <= maxCachedNodeCondMsgLen {
+		return msg
+	}
+	return msg[:maxCachedNodeCondMsgLen]
+}
+
+// compactExtendedAllocatable retains only extended device resources (keys
+// containing "/" such as nvidia.com/gpu, amd.com/gpu, rdma/hca) so
+// ExpectedAllocatable capacity-drift checks operate from the informer cache
+// without retaining standard cpu/memory/ephemeral-storage/hugepages entries.
+func compactExtendedAllocatable(alloc corev1.ResourceList) corev1.ResourceList {
+	if len(alloc) == 0 {
+		return nil
+	}
+	var kept corev1.ResourceList
+	for k, v := range alloc {
+		name := string(k)
+		if !strings.Contains(name, "/") {
+			continue
+		}
+		if kept == nil {
+			kept = make(corev1.ResourceList, min(len(alloc), 4))
+		}
+		kept[k] = v
+		if len(kept) >= maxCachedExtendedResKeys {
+			break
+		}
+	}
+	return kept
+}
 
 // TransformStripHeavyMetadata strips managedFields and last-applied-configuration
 // annotations from any cached Kubernetes object to reduce informer memory usage.
@@ -82,10 +135,15 @@ func TransformNodeForCache(obj any) (any, error) {
 	if len(node.Status.Conditions) > 0 {
 		compact := make([]corev1.NodeCondition, len(node.Status.Conditions))
 		for i, c := range node.Status.Conditions {
+			msg := ""
+			if !isNominalHeartbeatCondition(c) && c.Message != "" {
+				msg = truncateNodeConditionMsg(c.Message)
+			}
 			compact[i] = corev1.NodeCondition{
 				Type:               c.Type,
 				Status:             c.Status,
 				LastTransitionTime: c.LastTransitionTime,
+				Message:            msg,
 			}
 		}
 		node.Status.Conditions = compact
@@ -95,7 +153,7 @@ func TransformNodeForCache(obj any) (any, error) {
 	node.Status.VolumesInUse = nil
 	node.Status.Addresses = nil
 	node.Status.Capacity = nil
-	node.Status.Allocatable = nil
+	node.Status.Allocatable = compactExtendedAllocatable(node.Status.Allocatable)
 	node.Status.NodeInfo = corev1.NodeSystemInfo{}
 	node.Status.DaemonEndpoints = corev1.NodeDaemonEndpoints{}
 	node.Status.RuntimeHandlers = nil
@@ -240,6 +298,7 @@ func TransformPodForCache(obj any) (any, error) {
 	pod.Spec = corev1.PodSpec{NodeName: nodeName}
 	pod.Status = corev1.PodStatus{
 		Phase:                 pod.Status.Phase,
+		PodIP:                 pod.Status.PodIP,
 		Reason:                pod.Status.Reason,
 		Message:               truncateStatusMessage(pod.Status.Message),
 		Conditions:            compactPodConditions(pod.Status.Conditions),
@@ -309,6 +368,7 @@ func NewShardAwareFailoverPodTransform(
 		}
 		units := PodTargetResourceUnits(pod, targetResources)
 		nodeName := pod.Spec.NodeName
+		priority := pod.Spec.Priority
 		phase := pod.Status.Phase
 
 		pod.ManagedFields = nil
@@ -338,6 +398,7 @@ func NewShardAwareFailoverPodTransform(
 		}
 		pod.Spec = corev1.PodSpec{
 			NodeName:   nodeName,
+			Priority:   priority,
 			Containers: containers,
 		}
 		pod.Status = corev1.PodStatus{Phase: phase}

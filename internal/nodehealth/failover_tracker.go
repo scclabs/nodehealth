@@ -33,15 +33,19 @@ const victimPruneMinEntries = 256
 type NodeVictimEntry struct {
 	OwnerID     string
 	TargetUnits int64
+	Priority    int32
+	HasPriority bool
 	EarliestAt  time.Time
 	DepartedAt  time.Time
 }
 
 type trackedPodInfo struct {
-	nodeName  string
-	ownerID   string
-	units     int64
-	createdAt time.Time
+	nodeName    string
+	ownerID     string
+	units       int64
+	priority    int32
+	hasPriority bool
+	createdAt   time.Time
 }
 
 // NodeVictimTracker maintains an in-memory, O(1)-lookup sliding record of the primary
@@ -222,11 +226,19 @@ func (t *NodeVictimTracker) ObservePod(pod *corev1.Pod) {
 			if createdAt.IsZero() {
 				createdAt = now
 			}
+			var prio int32
+			hasPrio := false
+			if pod.Spec.Priority != nil {
+				prio = *pod.Spec.Priority
+				hasPrio = true
+			}
 			t.activeTargetPods[nodeName][pod.UID] = trackedPodInfo{
-				nodeName:  nodeName,
-				ownerID:   ownerID,
-				units:     units,
-				createdAt: createdAt,
+				nodeName:    nodeName,
+				ownerID:     ownerID,
+				units:       units,
+				priority:    prio,
+				hasPriority: hasPrio,
+				createdAt:   createdAt,
 			}
 			t.recomputeWinnerLocked(nodeName)
 		} else {
@@ -341,8 +353,18 @@ func (t *NodeVictimTracker) DeleteNode(nodeName string) {
 // VictimForNode returns the active primary workload ID on nodeName, or the most recent
 // abnormally departed workload ID if it departed within retentionWindow of now.
 func (t *NodeVictimTracker) VictimForNode(nodeName string, now time.Time) (string, bool) {
-	if nodeName == "" {
+	entry, ok := t.VictimDetailForNode(nodeName, now)
+	if !ok {
 		return "", false
+	}
+	return entry.OwnerID, true
+}
+
+// VictimDetailForNode returns the active or recently departed NodeVictimEntry
+// including its Pod priority metadata for priority-aware standby failover gating.
+func (t *NodeVictimTracker) VictimDetailForNode(nodeName string, now time.Time) (NodeVictimEntry, bool) {
+	if nodeName == "" {
+		return NodeVictimEntry{}, false
 	}
 	if now.IsZero() {
 		now = t.now()
@@ -351,15 +373,15 @@ func (t *NodeVictimTracker) VictimForNode(nodeName string, now time.Time) (strin
 	entry, ok := t.lastVictimByNode[nodeName]
 	t.mu.RUnlock()
 	if !ok || entry.OwnerID == "" {
-		return "", false
+		return NodeVictimEntry{}, false
 	}
 	if entry.DepartedAt.IsZero() {
-		return entry.OwnerID, true
+		return entry, true
 	}
 	if now.Sub(entry.DepartedAt) <= t.retentionWindow {
-		return entry.OwnerID, true
+		return entry, true
 	}
-	return "", false
+	return NodeVictimEntry{}, false
 }
 
 // HasClaimedPod reports whether nodeName currently hosts at least one non-terminal
@@ -401,9 +423,17 @@ func (t *NodeVictimTracker) ensureFailedOwnerLocked(nodeName string, pod *corev1
 	if createdAt.IsZero() {
 		createdAt = now
 	}
+	var prio int32
+	hasPrio := false
+	if pod.Spec.Priority != nil {
+		prio = *pod.Spec.Priority
+		hasPrio = true
+	}
 	t.lastVictimByNode[nodeName] = NodeVictimEntry{
 		OwnerID:     ownerID,
 		TargetUnits: units,
+		Priority:    prio,
+		HasPriority: hasPrio,
 		EarliestAt:  createdAt,
 		DepartedAt:  now,
 	}
@@ -455,17 +485,28 @@ func (t *NodeVictimTracker) recomputeWinnerLocked(nodeName string) {
 		return
 	}
 	type agg struct {
-		units    int64
-		earliest time.Time
+		units       int64
+		priority    int32
+		hasPriority bool
+		earliest    time.Time
 	}
 	byOwner := make(map[string]agg, len(pods))
 	for _, info := range pods {
 		cur, exists := byOwner[info.ownerID]
 		if !exists {
-			byOwner[info.ownerID] = agg{units: info.units, earliest: info.createdAt}
+			byOwner[info.ownerID] = agg{
+				units:       info.units,
+				priority:    info.priority,
+				hasPriority: info.hasPriority,
+				earliest:    info.createdAt,
+			}
 			continue
 		}
 		cur.units += info.units
+		if info.hasPriority && (!cur.hasPriority || info.priority > cur.priority) {
+			cur.priority = info.priority
+			cur.hasPriority = true
+		}
 		if info.createdAt.Before(cur.earliest) {
 			cur.earliest = info.createdAt
 		}
@@ -482,6 +523,8 @@ func (t *NodeVictimTracker) recomputeWinnerLocked(nodeName string) {
 			best = NodeVictimEntry{
 				OwnerID:     ownerID,
 				TargetUnits: stats.units,
+				Priority:    stats.priority,
+				HasPriority: stats.hasPriority,
 				EarliestAt:  stats.earliest,
 			}
 			hasBest = true
@@ -502,9 +545,17 @@ func (t *NodeVictimTracker) now() time.Time {
 // PrimaryVictimFromPods computes the deterministic primary failover ID from a slice of Pods
 // (including Running, Pending-scheduled, and Failed Pods while excluding Succeeded/DaemonSet/diagnostic Pods).
 func PrimaryVictimFromPods(pods []corev1.Pod, targetResources, stableOwnerLabelKeys []string) string {
+	return PrimaryVictimEntryFromPods(pods, targetResources, stableOwnerLabelKeys).OwnerID
+}
+
+// PrimaryVictimEntryFromPods computes the full NodeVictimEntry (including Pod Priority)
+// from a slice of Pods on a Node.
+func PrimaryVictimEntryFromPods(pods []corev1.Pod, targetResources, stableOwnerLabelKeys []string) NodeVictimEntry {
 	type agg struct {
-		units    int64
-		earliest time.Time
+		units       int64
+		priority    int32
+		hasPriority bool
+		earliest    time.Time
 	}
 	byOwner := make(map[string]agg)
 	for i := range pods {
@@ -521,29 +572,41 @@ func PrimaryVictimFromPods(pods []corev1.Pod, targetResources, stableOwnerLabelK
 			continue
 		}
 		created := p.CreationTimestamp.Time
+		var prio int32
+		hasPrio := false
+		if p.Spec.Priority != nil {
+			prio = *p.Spec.Priority
+			hasPrio = true
+		}
 		cur, exists := byOwner[ownerID]
 		if !exists {
-			byOwner[ownerID] = agg{units: units, earliest: created}
+			byOwner[ownerID] = agg{units: units, priority: prio, hasPriority: hasPrio, earliest: created}
 			continue
 		}
 		cur.units += units
+		if hasPrio && (!cur.hasPriority || prio > cur.priority) {
+			cur.priority = prio
+			cur.hasPriority = true
+		}
 		if !created.IsZero() && (cur.earliest.IsZero() || created.Before(cur.earliest)) {
 			cur.earliest = created
 		}
 		byOwner[ownerID] = cur
 	}
-	var bestID string
-	var bestUnits int64
-	var bestEarliest time.Time
+	var best NodeVictimEntry
 	for id, st := range byOwner {
-		if bestID == "" ||
-			st.units > bestUnits ||
-			(st.units == bestUnits && st.earliest.Before(bestEarliest)) ||
-			(st.units == bestUnits && st.earliest.Equal(bestEarliest) && id < bestID) {
-			bestID = id
-			bestUnits = st.units
-			bestEarliest = st.earliest
+		if best.OwnerID == "" ||
+			st.units > best.TargetUnits ||
+			(st.units == best.TargetUnits && st.earliest.Before(best.EarliestAt)) ||
+			(st.units == best.TargetUnits && st.earliest.Equal(best.EarliestAt) && id < best.OwnerID) {
+			best = NodeVictimEntry{
+				OwnerID:     id,
+				TargetUnits: st.units,
+				Priority:    st.priority,
+				HasPriority: st.hasPriority,
+				EarliestAt:  st.earliest,
+			}
 		}
 	}
-	return bestID
+	return best
 }

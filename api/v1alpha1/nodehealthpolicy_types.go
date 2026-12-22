@@ -21,6 +21,43 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
+// DomainCorrelationSpec configures topology-domain correlated failure suppression
+// to prevent shared infrastructure outages (ToR/Leaf switches, NVLink domains,
+// PDUs, cooling CDUs, or shared storage bursts) from exhausting pool budgets.
+type DomainCorrelationSpec struct {
+	// TopologyLabels lists Node label keys defining shared failure domains
+	// (e.g. "network.scclabs.dev/tor", "topology.kubernetes.io/rack").
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=4
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	TopologyLabels []string `json:"topologyLabels"`
+
+	// Window is the rolling burst detection window (defaults to 2m).
+	// +optional
+	Window *metav1.Duration `json:"window,omitempty"`
+
+	// MinAffectedNodes is the minimum number of distinct nodes in the same
+	// topology domain reporting the same fault within Window to trip domain
+	// correlation suppression (defaults to 3).
+	// +kubebuilder:validation:Minimum=2
+	// +kubebuilder:validation:Maximum=1000
+	// +optional
+	MinAffectedNodes *int32 `json:"minAffectedNodes,omitempty"`
+
+	// MaxDomainPercent optionally trips domain correlation when the fraction of
+	// affected nodes in a topology domain reaches this percentage (1-100; 0 disables).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	MaxDomainPercent *int32 `json:"maxDomainPercent,omitempty"`
+
+	// Cooldown is how long a tripped domain remains suppressed after correlated
+	// faults stop arriving (defaults to 10m).
+	// +optional
+	Cooldown *metav1.Duration `json:"cooldown,omitempty"`
+}
+
 // BudgetSpec configures the quarantine blast-radius circuit breaker for a node pool.
 // +kubebuilder:validation:XValidation:rule="!has(self.maxSuspectedPercent) || !has(self.maxUnhealthyPercent) || self.maxUnhealthyPercent == 0 || self.maxSuspectedPercent <= self.maxUnhealthyPercent || self.maxSuspectedPercent == 100",message="maxSuspectedPercent must be <= maxUnhealthyPercent (or 100 to share the full pool budget)"
 type BudgetSpec struct {
@@ -55,6 +92,12 @@ type BudgetSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	MaxSuspectedMin *int32 `json:"maxSuspectedMin,omitempty"`
+
+	// DomainCorrelation configures optional topology-domain correlated failure
+	// suppression to prevent switch/rack/CDU/storage bursts from exhausting pool
+	// quarantine budgets and standby reserves.
+	// +optional
+	DomainCorrelation *DomainCorrelationSpec `json:"domainCorrelation,omitempty"`
 }
 
 // AggregationSpec configures multi-task aggregation for Suspected NodeReports.
@@ -139,6 +182,12 @@ type DrainSpec struct {
 	// Timeout overrides the per-node safe drain timeout before marking DrainTimeout.
 	// +optional
 	Timeout *metav1.Duration `json:"timeout,omitempty"`
+
+	// PreDrainGracePeriod optionally delays Pod eviction after quarantine so
+	// training workloads notified via NodeDrainPending can flush an emergency
+	// checkpoint and exit gracefully before eviction begins (0s disables).
+	// +optional
+	PreDrainGracePeriod *metav1.Duration `json:"preDrainGracePeriod,omitempty"`
 
 	// SkipNamespaces overrides the list of namespaces skipped during safe drain.
 	// +kubebuilder:validation:MaxItems=32
@@ -322,6 +371,26 @@ type DiagnosticProfile struct {
 	// +kubebuilder:validation:Enum=gte;lte
 	// +optional
 	MetricOperator string `json:"metricOperator,omitempty"`
+
+	// PeerMode controls whether diagnostics execute purely on the target node
+	// ("SingleNode", default) or borrow a healthy standby node as a temporary
+	// Golden Peer ("GoldenPeer") for real cross-node RDMA/fabric benchmarks.
+	// +kubebuilder:validation:Enum=SingleNode;GoldenPeer
+	// +optional
+	PeerMode string `json:"peerMode,omitempty"`
+
+	// PeerFallbackMode controls behavior when PeerMode is GoldenPeer but no
+	// healthy idle standby peer is available ("FallbackLocal" default, or "Inconclusive").
+	// +kubebuilder:validation:Enum=FallbackLocal;Inconclusive
+	// +optional
+	PeerFallbackMode string `json:"peerFallbackMode,omitempty"`
+
+	// PeerPort specifies the base TCP port used by the Golden Peer responder
+	// Job when PeerMode is GoldenPeer (defaults to 18515).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=65535
+	// +optional
+	PeerPort int32 `json:"peerPort,omitempty"`
 }
 
 // DiagnosticsSpec configures the diagnostic benchmark profiles for a node pool.
@@ -340,7 +409,7 @@ type DiagnosticsSpec struct {
 	Profiles []DiagnosticProfile `json:"profiles,omitempty"`
 }
 
-// FailoverSpec configures per-pool standby failover replenishment settings.
+// FailoverSpec configures per-pool standby failover replenishment and priority gating.
 type FailoverSpec struct {
 	// StandbyTargetPerTopology is the target number of standby (plus active
 	// reserved) nodes maintained per matching hardware/topology bucket when
@@ -349,6 +418,107 @@ type FailoverSpec struct {
 	// +kubebuilder:validation:Maximum=100
 	// +optional
 	StandbyTargetPerTopology *int32 `json:"standbyTargetPerTopology,omitempty"`
+
+	// MinWorkloadPriority optionally requires the displaced primary workload's
+	// Pod priority to be >= this value before reserving a scarce standby node.
+	// +optional
+	MinWorkloadPriority *int32 `json:"minWorkloadPriority,omitempty"`
+}
+
+// ExpectedAllocatableSpec enforces minimum allocatable accelerator/RDMA device
+// counts on Ready nodes to detect missing GPUs or HCAs (capacity drift).
+type ExpectedAllocatableSpec struct {
+	// Resources maps Node status.allocatable resource names to minimum required
+	// quantities (e.g. {"nvidia.com/gpu": "8", "rdma/hca": "8"}).
+	// +kubebuilder:validation:MinProperties=1
+	// +kubebuilder:validation:MaxProperties=8
+	Resources map[string]string `json:"resources"`
+
+	// Action selects QuarantineUnhealthy (default) or QuarantineSuspected when
+	// allocatable capacity stays below the expected baseline past HoldDuration.
+	// +kubebuilder:default=QuarantineUnhealthy
+	// +optional
+	Action ConditionAction `json:"action,omitempty"`
+
+	// HoldDuration is how long a capacity deficit on a Ready node must persist
+	// before triggering isolation (defaults to 2m).
+	// +optional
+	HoldDuration *metav1.Duration `json:"holdDuration,omitempty"`
+}
+
+// RemediationStepAction identifies one decoupled remediation action requested
+// via Node annotations/events for external remediation agents.
+// +kubebuilder:validation:Enum=GPUReset;RestartRuntime;NodeReboot
+type RemediationStepAction string
+
+const (
+	// RemediationActionGPUReset requests a GPU/driver reset on the drained unhealthy node.
+	RemediationActionGPUReset RemediationStepAction = "GPUReset"
+	// RemediationActionRestartRuntime requests restarting device-plugin/fabricmanager/runtime services.
+	RemediationActionRestartRuntime RemediationStepAction = "RestartRuntime"
+	// RemediationActionNodeReboot requests a controlled host reboot.
+	RemediationActionNodeReboot RemediationStepAction = "NodeReboot"
+)
+
+// RemediationStep configures one stage of the tiered remediation ladder.
+type RemediationStep struct {
+	// Action is the remediation operation requested at this ladder stage.
+	Action RemediationStepAction `json:"action"`
+
+	// Timeout bounds how long the controller waits for an external agent to
+	// report Succeeded/Failed before advancing to the next step (defaults to 10m).
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+}
+
+// RemediationSpec configures the decoupled tiered auto-remediation state machine
+// for confirmed unhealthy nodes. Enabling requires global --enable-remediation=true.
+type RemediationSpec struct {
+	// Enabled activates tiered auto-remediation requests for confirmed unhealthy nodes.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// Steps defines the ordered escalation ladder (e.g. [GPUReset, NodeReboot]).
+	// +kubebuilder:validation:MaxItems=4
+	// +optional
+	Steps []RemediationStep `json:"steps,omitempty"`
+
+	// MatchReasons optionally limits auto-remediation to unhealthy nodes whose
+	// quarantine reason matches one of these values (empty allows any reason).
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=128
+	// +optional
+	MatchReasons []string `json:"matchReasons,omitempty"`
+
+	// RequireDrained waits until nodehealth.scclabs.dev/drain-state == Drained
+	// before issuing remediation requests (defaults to true when drain is enabled).
+	// +optional
+	RequireDrained *bool `json:"requireDrained,omitempty"`
+
+	// MaxConcurrent caps how many nodes in this pool may undergo remediation
+	// simultaneously (defaults to 1).
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	MaxConcurrent *int32 `json:"maxConcurrent,omitempty"`
+
+	// MaxAttemptsPerWindow caps total remediation attempts per node within Window
+	// before escalating to repair-required/RMA (defaults to 2).
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10
+	// +optional
+	MaxAttemptsPerWindow *int32 `json:"maxAttemptsPerWindow,omitempty"`
+
+	// Window is the rolling anti-loop window for counting remediation attempts
+	// per node (defaults to 24h).
+	// +optional
+	Window *metav1.Duration `json:"window,omitempty"`
+
+	// TriggerVerifyAfterRemediation automatically creates an action=Verify
+	// NodeReport after the external agent marks a step Succeeded (defaults to true).
+	// +optional
+	TriggerVerifyAfterRemediation *bool `json:"triggerVerifyAfterRemediation,omitempty"`
 }
 
 // ConditionAction selects how L1 reacts when a matched NodeCondition persists past HoldDuration.
@@ -465,6 +635,16 @@ type NodeHealthPolicySpec struct {
 	// Failover configures per-pool standby node failover and replenishment settings.
 	// +optional
 	Failover *FailoverSpec `json:"failover,omitempty"`
+
+	// ExpectedAllocatable enforces minimum allocatable GPU/RDMA device counts on
+	// Ready nodes to detect missing devices (capacity drift).
+	// +optional
+	ExpectedAllocatable *ExpectedAllocatableSpec `json:"expectedAllocatable,omitempty"`
+
+	// Remediation configures the optional decoupled tiered auto-remediation state
+	// machine for confirmed unhealthy nodes (requires global --enable-remediation=true).
+	// +optional
+	Remediation *RemediationSpec `json:"remediation,omitempty"`
 }
 
 // NodeHealthPolicyStatus reports the live pool size and quarantine budget usage.

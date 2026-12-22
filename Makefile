@@ -56,6 +56,8 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 		--set controller.diagnosticCPULimit="" \
 		--set controller.diagnosticMemoryLimit="" \
 		--set controller.drain.enabled=true \
+		--set controller.drain.preDrainGracePeriod="2m" \
+		--set controller.remediation.enabled=true \
 		--set controller.eventBridge.enabled=true \
 		--set controller.eventBridge.allowedControllers="training" \
 		--set controller.eventBridge.allowedKinds="TrainTask" \
@@ -63,6 +65,7 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 		--set controller.eventBridge.maxAge="15m" \
 		--set controller.failover.enabled=true \
 		--set controller.failover.standbyTargetPerTopology=2 \
+		--set controller.failover.minWorkloadPriority=500 \
 		--set controller.failover.webhook.enabled=true \
 		--set controller.failover.webhook.certManager.enabled=true \
 		--set controller.diagnosticRuntimeClassName=nvidia \
