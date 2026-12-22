@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 	"github.com/scclabs/nodehealth/internal/metrics"
@@ -114,15 +115,34 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	}
 
 	if passed && !HasTaint(node, r.unhealthyKey()) {
+		eff.Budget.ReleaseReservation(node.Name)
 		orig := node.DeepCopy()
 		removed := RemoveTaint(node, r.suspectedKey())
 		clearedAnn := ClearQuarantineAnnotations(node)
-		RecordDiagnosticClear(node, now, eff.FlappingWindow, max(eff.MaxDiagnosticsPerWindow, 10))
-		if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
-			return ctrl.Result{}, err
-		}
 		if removed || clearedAnn {
+			RecordDiagnosticClear(node, now, eff.FlappingWindow, max(eff.MaxDiagnosticsPerWindow, 10))
+			if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+				return ctrl.Result{}, err
+			}
 			metrics.RecordQuarantineAction("L3", "clear_taint", report.Spec.Reason, false)
+		}
+		if removed {
+			log.FromContext(ctx).Info("Cleared suspected taint on Node after diagnostic passed",
+				"node", node.Name,
+				"report", report.Name,
+				"policy", eff.PolicyName,
+			)
+			r.notify(notify.EventPayload{
+				Event:     notify.EventNodeRecovered,
+				Timestamp: now.UTC(),
+				Policy:    eff.PolicyName,
+				Node:      node.Name,
+				Layer:     "L3",
+				Reason:    report.Spec.Reason,
+				Report:    report.Name,
+				Metric:    metric,
+				Message:   evalMsg,
+			})
 		}
 		metrics.DiagnosticsTotal.WithLabelValues("cleared").Inc()
 		observeDuration("cleared")
