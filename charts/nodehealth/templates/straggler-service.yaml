@@ -1,0 +1,18 @@
+{{- if and .Values.stragglerDetector .Values.stragglerDetector.enabled .Values.metrics.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-nodehealth-straggler-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: nodehealth-straggler
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  ports:
+    - name: metrics
+      port: {{ default 8080 .Values.stragglerDetector.metricsPort }}
+      targetPort: metrics
+  selector:
+    app.kubernetes.io/name: nodehealth-straggler
+    app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}

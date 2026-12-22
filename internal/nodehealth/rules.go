@@ -29,6 +29,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 )
 
 const (
@@ -92,6 +94,14 @@ const (
 	// intervention (e.g. DiagnosticImagePullFailed or DiagnosticPendingTimeout)
 	// after a diagnostic Job could not run, preventing repeated failed Job loops.
 	ManualInterventionAnnotation = DefaultAnnotationPrefix + "manual-intervention-reason"
+
+	// L1ConditionReportSource identifies Suspected NodeReports created by L1
+	// NodeConditionReconciler for QuarantineSuspected condition rules.
+	L1ConditionReportSource = "nodehealth-l1-condition"
+
+	// StragglerDetectorReportSource identifies Suspected NodeReports created by
+	// the optional nodehealth-straggler peer-group outlier detector.
+	StragglerDetectorReportSource = "nodehealth-straggler"
 
 	controlPlaneRoleLabel = "node-role.kubernetes.io/control-plane"
 	legacyMasterRoleLabel = "node-role.kubernetes.io/master"
@@ -403,11 +413,40 @@ const (
 	budgetBlockScopeSuspected = "suspected"
 )
 
-// ConditionRule matches a deterministic NodeCondition marking a node unhealthy.
-// Format: "ConditionType" (unhealthy when True) or "ConditionType=True|False|Unknown".
+// ConditionRule matches a deterministic NodeCondition marking a node unhealthy
+// or suspected. Format: "ConditionType" (unhealthy when True) or
+// "ConditionType=True|False|Unknown".
 type ConditionRule struct {
 	Type            corev1.NodeConditionType
 	UnhealthyStatus corev1.ConditionStatus
+	Action          nhv1alpha1.ConditionAction
+	HoldDuration    *time.Duration
+	ReportReason    string
+}
+
+// EffectiveAction returns ConditionActionSuspected only when explicitly set,
+// otherwise ConditionActionUnhealthy.
+func (r ConditionRule) EffectiveAction() nhv1alpha1.ConditionAction {
+	if r.Action == nhv1alpha1.ConditionActionSuspected {
+		return nhv1alpha1.ConditionActionSuspected
+	}
+	return nhv1alpha1.ConditionActionUnhealthy
+}
+
+// EffectiveHoldDuration returns the per-rule hold duration if configured, else fallback.
+func (r ConditionRule) EffectiveHoldDuration(fallback time.Duration) time.Duration {
+	if r.HoldDuration != nil {
+		return *r.HoldDuration
+	}
+	return fallback
+}
+
+// EffectiveReportReason returns ReportReason when set, otherwise string(Type).
+func (r ConditionRule) EffectiveReportReason() string {
+	if trimmed := strings.TrimSpace(r.ReportReason); trimmed != "" {
+		return trimmed
+	}
+	return string(r.Type)
 }
 
 // ParseConditionRules parses comma-split rule entries with strict status validation.
@@ -428,23 +467,176 @@ func ParseConditionRules(entries []string) ([]ConditionRule, error) {
 		}
 		status := corev1.ConditionTrue
 		if hasEq {
-			switch strings.ToLower(strings.TrimSpace(statusStr)) {
-			case "true":
-				status = corev1.ConditionTrue
-			case "false":
-				status = corev1.ConditionFalse
-			case "unknown":
-				status = corev1.ConditionUnknown
-			default:
-				return nil, fmt.Errorf("invalid condition rule %q: status must be True, False, or Unknown", raw)
+			var err error
+			status, err = parseConditionStatus(statusStr, raw)
+			if err != nil {
+				return nil, err
 			}
 		}
 		rules = append(rules, ConditionRule{
 			Type:            corev1.NodeConditionType(condType),
 			UnhealthyStatus: status,
+			Action:          nhv1alpha1.ConditionActionUnhealthy,
 		})
 	}
 	return rules, nil
+}
+
+func parseConditionStatus(statusStr, raw string) (corev1.ConditionStatus, error) {
+	switch strings.ToLower(strings.TrimSpace(statusStr)) {
+	case "", "true":
+		return corev1.ConditionTrue, nil
+	case "false":
+		return corev1.ConditionFalse, nil
+	case "unknown":
+		return corev1.ConditionUnknown, nil
+	default:
+		return "", fmt.Errorf("invalid condition rule %q: status must be True, False, or Unknown", raw)
+	}
+}
+
+// CompileConditionPolicyRules compiles structured NodeHealthPolicy conditionRules.
+func CompileConditionPolicyRules(policyRules []nhv1alpha1.ConditionPolicyRule) ([]ConditionRule, error) {
+	if len(policyRules) == 0 {
+		return nil, nil
+	}
+	rules := make([]ConditionRule, 0, len(policyRules))
+	seen := make(map[corev1.NodeConditionType]struct{}, len(policyRules))
+	for _, pr := range policyRules {
+		condType := corev1.NodeConditionType(strings.TrimSpace(pr.Type))
+		if condType == "" {
+			return nil, fmt.Errorf("invalid conditionRule: empty condition type")
+		}
+		if _, dup := seen[condType]; dup {
+			return nil, fmt.Errorf("duplicate conditionRule for type %q", condType)
+		}
+		seen[condType] = struct{}{}
+
+		status, err := parseConditionStatus(pr.UnhealthyStatus, pr.Type)
+		if err != nil {
+			return nil, err
+		}
+
+		action := pr.Action
+		switch action {
+		case "":
+			action = nhv1alpha1.ConditionActionUnhealthy
+		case nhv1alpha1.ConditionActionUnhealthy, nhv1alpha1.ConditionActionSuspected:
+		default:
+			return nil, fmt.Errorf("invalid conditionRule %q action %q: must be %q or %q",
+				condType, action, nhv1alpha1.ConditionActionUnhealthy, nhv1alpha1.ConditionActionSuspected)
+		}
+
+		var hold *time.Duration
+		if pr.HoldDuration != nil {
+			if pr.HoldDuration.Duration < 0 {
+				return nil, fmt.Errorf("invalid conditionRule %q holdDuration: must be >= 0", condType)
+			}
+			d := pr.HoldDuration.Duration
+			hold = &d
+		}
+
+		reason := sanitizeSingleLine(pr.ReportReason, maxReportReasonLen)
+		rules = append(rules, ConditionRule{
+			Type:            condType,
+			UnhealthyStatus: status,
+			Action:          action,
+			HoldDuration:    hold,
+			ReportReason:    reason,
+		})
+	}
+	return rules, nil
+}
+
+// MatchedCondition pairs a matched ConditionRule with the triggering NodeCondition.
+type MatchedCondition struct {
+	Rule ConditionRule
+	Cond corev1.NodeCondition
+}
+
+// ConditionEvaluation summarizes all matched L1 rules on a Node, separating
+// ready-to-act QuarantineUnhealthy and QuarantineSuspected rules from rules
+// still waiting for their holdDuration to elapse.
+type ConditionEvaluation struct {
+	ReadyUnhealthy *MatchedCondition
+	UnhealthyWait  time.Duration
+	ReadySuspected *MatchedCondition
+	SuspectedWait  time.Duration
+}
+
+// AnyMatched reports whether any configured condition rule matched the Node.
+func (e ConditionEvaluation) AnyMatched() bool {
+	return e.ReadyUnhealthy != nil || e.UnhealthyWait > 0 ||
+		e.ReadySuspected != nil || e.SuspectedWait > 0
+}
+
+// HasUnhealthyMatch reports whether any QuarantineUnhealthy rule matched the Node.
+func (e ConditionEvaluation) HasUnhealthyMatch() bool {
+	return e.ReadyUnhealthy != nil || e.UnhealthyWait > 0
+}
+
+func earlierCondition(a, b corev1.NodeCondition) bool {
+	if b.LastTransitionTime.IsZero() {
+		return false
+	}
+	if a.LastTransitionTime.IsZero() {
+		return true
+	}
+	return a.LastTransitionTime.Time.Before(b.LastTransitionTime.Time)
+}
+
+func minPositiveDuration(a, b time.Duration) time.Duration {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 || a < b {
+		return a
+	}
+	return b
+}
+
+// EvaluateConditionRules inspects all configured L1 rules on node at time now,
+// computing independently whether any QuarantineUnhealthy or QuarantineSuspected
+// rule has exceeded its effective HoldDuration and the shortest remaining hold
+// wait per tier so long soft-condition holds never delay immediate hard faults.
+func EvaluateConditionRules(
+	node *corev1.Node,
+	rules []ConditionRule,
+	defaultHold time.Duration,
+	now time.Time,
+) ConditionEvaluation {
+	var res ConditionEvaluation
+	if node == nil || len(rules) == 0 {
+		return res
+	}
+	for _, rule := range rules {
+		for _, c := range node.Status.Conditions {
+			if c.Type != rule.Type || c.Status != rule.UnhealthyStatus {
+				continue
+			}
+			hold := rule.EffectiveHoldDuration(defaultHold)
+			var remaining time.Duration
+			if hold > 0 && !c.LastTransitionTime.IsZero() {
+				if elapsed := now.Sub(c.LastTransitionTime.Time); elapsed < hold {
+					remaining = hold - elapsed
+				}
+			}
+			if rule.EffectiveAction() == nhv1alpha1.ConditionActionSuspected {
+				if remaining > 0 {
+					res.SuspectedWait = minPositiveDuration(res.SuspectedWait, remaining)
+				} else if res.ReadySuspected == nil || earlierCondition(c, res.ReadySuspected.Cond) {
+					res.ReadySuspected = &MatchedCondition{Rule: rule, Cond: c}
+				}
+			} else {
+				if remaining > 0 {
+					res.UnhealthyWait = minPositiveDuration(res.UnhealthyWait, remaining)
+				} else if res.ReadyUnhealthy == nil || earlierCondition(c, res.ReadyUnhealthy.Cond) {
+					res.ReadyUnhealthy = &MatchedCondition{Rule: rule, Cond: c}
+				}
+			}
+		}
+	}
+	return res
 }
 
 // MatchesUnhealthyConditionWithDetail returns the matching unhealthy condition

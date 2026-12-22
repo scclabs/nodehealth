@@ -19,6 +19,7 @@ package nodehealth
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -278,6 +279,18 @@ func effectiveAggregationWindow(eff ResolvedPolicy) time.Duration {
 	return defaultAggregationWin
 }
 
+func isTrustedInfraReport(report *nhv1alpha1.NodeReport, eff ResolvedPolicy) bool {
+	if report == nil || len(eff.TrustedSources) == 0 {
+		return false
+	}
+	if report.Annotations[EvidenceSourceAnnotation] == evidenceSourceTenantPod ||
+		strings.TrimSpace(report.Annotations[SourceEventAnnotation]) != "" {
+		return false
+	}
+	src := strings.TrimSpace(report.Spec.Source)
+	return src != "" && slices.Contains(eff.TrustedSources, src)
+}
+
 func (r *NodeReportReconciler) reconcileAggregation(
 	ctx context.Context,
 	report *nhv1alpha1.NodeReport,
@@ -285,6 +298,10 @@ func (r *NodeReportReconciler) reconcileAggregation(
 	eff ResolvedPolicy,
 	now time.Time,
 ) (bool, ctrl.Result, error) {
+	if isTrustedInfraReport(report, eff) {
+		report.Status.DistinctTasks = 1
+		return false, ctrl.Result{}, nil
+	}
 	win := effectiveAggregationWindow(eff)
 	if !report.CreationTimestamp.IsZero() && now.Sub(report.CreationTimestamp.Time) > win {
 		err := r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "AggregationExpired",

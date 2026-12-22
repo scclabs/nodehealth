@@ -117,6 +117,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.minDistinctTasks` | `2` | L2 聚合所需不同 `taskRef` 最小数量 |
 | `controller.aggregationWindow` | `"30m"` | L2 聚合滑动时间窗 |
 | `controller.requireDistinctNamespaces` | `false` | 多租户防刷：为 `true` 时，携带 `evidence-source=tenant-pod` 或事件桥接生成的 `Suspected` 报告按 `taskRef` 命名空间前缀去重计数 |
+| `controller.trustedReportSources` | `""` | 默认可信基础设施 `NodeReport.spec.source` 白名单（逗号分隔，如 `"nodehealth-l1-condition,nodehealth-straggler"`）；命中且非租户/事件桥接来源的 `Suspected` 报告单条即可触发 L2 疑似封锁并跳过 `minDistinctTasks` |
 | `controller.clusterName` | `""` | Webhook 载荷中的集群标识 |
 | `controller.maxConcurrentReconciles` | `4` | 每个控制器的最大并发协调数 |
 | `controller.kubeAPIQPS` | `50` | 访问 API Server 的客户端 QPS 上限 |
@@ -197,6 +198,44 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.webhook.authHeaderSecretKey` | `"authorization"` | Secret 中保存 `Authorization` 值的键名 |
 | `controller.webhook.events` | `""` | 订阅事件列表（默认含隔离/熔断/诊断失败/诊断未执行转人工/驱逐/驱逐超时/恢复/震荡/备机耗尽事件） |
 | `controller.webhook.timeout` | `"5s"` | 单次 Webhook 请求超时 |
+
+### 运行期慢节点侦测组件（`nodehealth-straggler`）
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `stragglerDetector.enabled` | `false` | 是否部署独立运行期慢节点同侪离群检测器 `Deployment`（最小只读 RBAC，不含 `nodes: patch` 权限） |
+| `stragglerDetector.dryRun` | `true` | 演练模式：仅评估并输出日志与指标，不创建 `Suspected` `NodeReport`（建议先演练 1–2 周校准阈值） |
+| `stragglerDetector.replicaCount` | `1` | 慢节点检测器副本数 |
+| `stragglerDetector.leaderElection` | `true` | 是否为慢节点检测器启用选主 |
+| `stragglerDetector.leaderElectionID` | `"nodehealth-straggler.scclabs.dev"` | 慢节点检测器选主 `Lease` 锁名称 |
+| `stragglerDetector.serviceAccountName` | `"nodehealth-straggler"` | 慢节点检测器独立 `ServiceAccount` 名称 |
+| `stragglerDetector.prometheusURL` | `""` | Prometheus / VictoriaMetrics 基础地址（启用时必填，如 `http://vmsingle.mon.svc:8428`） |
+| `stragglerDetector.prometheusTimeout` | `"15s"` | 单次 PromQL 查询 HTTP 超时 |
+| `stragglerDetector.prometheusCAFile` | `""` | 可选 Prometheus TLS CA 证书路径 |
+| `stragglerDetector.prometheusBearerTokenFile` | `""` | 可选 Prometheus 请求 Bearer Token 文件路径 |
+| `stragglerDetector.prometheusInsecureSkipVerify` | `false` | 是否跳过 Prometheus TLS 证书校验（仅集群内部自签测试使用） |
+| `stragglerDetector.promNodeLabel` | `"Hostname"` | DCGM 指标中标识 Kubernetes 节点名的主标签键 |
+| `stragglerDetector.promRDMANodeLabel` | `"instance"` | RDMA 指标中标识节点名或 `IP:port` 的主标签键 |
+| `stragglerDetector.evalInterval` | `"60s"` | 同侪离群评估周期 |
+| `stragglerDetector.minPeerNodes` | `4` | 执行同侪比较所需的同一作业角色最小节点数 |
+| `stragglerDetector.minWorkloadAge` | `"10m"` | 纳入同侪比较前 Pod 需持续运行的最小启动预热时间 |
+| `stragglerDetector.minPeerMedianGPUUtil` | `30` | 同侪中位 GPU 利用率（%）低于该值时跳过本轮评估（过滤 Checkpoint / 空闲窗口） |
+| `stragglerDetector.consecutiveBreaches` | `5` | 同一节点需连续命中离群判定多少个周期后才提交 `Suspected` `NodeReport` |
+| `stragglerDetector.maxReportsPerEval` | `4` | 单轮评估最多创建的 `NodeReport` 数量上限 |
+| `stragglerDetector.reportCooldown` | `"30m"` | 节点上次诊断放行（`last-cleared-at`）后再次提交慢节点报告的冷却时长 |
+| `stragglerDetector.smClockRatio` | `0.80` | 节点 SM 频率低于同侪中位数该比例时判定为频率离群 |
+| `stragglerDetector.rdmaBWRatio` | `0.60` | 节点 RDMA 吞吐低于同侪中位数该比例时判定为带宽离群 |
+| `stragglerDetector.rdmaMinPeerGbps` | `10` | 触发 RDMA 带宽离群判定所需的同侪中位最小吞吐（Gbps） |
+| `stragglerDetector.rdmaErrPerSec` | `20` | 触发局域 RDMA 错误飙升判定的最小错误速率（/s） |
+| `stragglerDetector.gpuUtilRatio` | `0.50` | 高负载同侪中节点 GPU 利用率低于同侪中位数该比例时判定为利用率卡顿 |
+| `stragglerDetector.gpuUtilMinPeerPct` | `70` | 触发 GPU 利用率卡顿判定所需的同侪中位最小 GPU 利用率（%） |
+| `stragglerDetector.madZScore` | `3.5` | 鲁棒 MAD Z-Score 最小离群阈值 |
+| `stragglerDetector.roleLabels` | `"training.scclabs.dev/role,jobset.sigs.k8s.io/replicatedjob-name,ray.io/node-type"` | 区分同一作业内异构角色的 Pod 标签键列表（逗号分隔） |
+| `stragglerDetector.gpuModelLabel` | `"nvidia.com/gpu.product"` | 区分异构 GPU 机型的节点标签键 |
+| `stragglerDetector.metricsPort` | `8080` | 慢节点检测器暴露 Prometheus 指标的 HTTP 端口 |
+| `stragglerDetector.prometheusNamespace` | `"mon"` | 开启 `networkPolicy.enabled` 时允许访问监控后端的目标命名空间（留空不限制目标命名空间） |
+| `stragglerDetector.prometheusPorts` | `[8428, 9090]` | 开启 `networkPolicy.enabled` 时允许访问监控后端的出站 TCP 端口列表 |
+| `stragglerDetector.resources` | `requests: 25m/48Mi`, `limits: 200m/128Mi` | 慢节点检测器容器资源请求与上限 |
 
 ## 相关文档
 

@@ -2,12 +2,14 @@
 # L1 deterministic quarantine.
 #
 # Recommended NodeConditions and hold durations for large GPU/RDMA clusters:
-#   - GPUXidError=True           (NPD kmsg, hold 0s)   : fatal Xid / GPU fell off bus
-#   - RDMALinkDown=True          (NPD kmsg, hold 30s)  : mlx5_core / IB port link down
-#   - DCGMHealthError=True       (NPD custom, hold 30s): NVLink down, ECC row remap failed, PCIe degradation, DCGM health failure
+#   - GPUXidError=True           (NPD kmsg,   hold 0s,  QuarantineUnhealthy) : fatal Xid / GPU fell off bus
+#   - RDMALinkDown=True          (NPD kmsg,   hold 30s, QuarantineUnhealthy) : mlx5_core / IB port link down
+#   - DCGMHealthError=True       (NPD custom, hold 30s, QuarantineUnhealthy) : NVLink down, ECC row remap failed, PCIe degradation, DCGM health failure
 #   - GPUHealthy=False           (NVIDIA GPU Operator / DCGM Health Monitor only — inverted polarity!)
-#   - RDMADegraded=True          (NPD custom, hold 2m) : IB/RoCE negotiated rate below spec or surging symbol/rcv errors
-#   - StorageMountUnhealthy=True (NPD custom, hold 2m) : shared training filesystem mount hung / stale handle
+#   - StorageMountUnhealthy=True (NPD custom, hold 2m,  QuarantineUnhealthy) : shared training filesystem mount hung / stale handle
+#   - GPUThrottled=True          (NPD custom, hold 3m,  QuarantineSuspected) : sustained thermal/power throttling, loaded SM clock drop, NVLink error surge
+#   - RDMADegraded=True          (NPD custom, hold 3m,  QuarantineSuspected) : IB/RoCE rate drop or surging link/RoCE/PFC error deltas
+#   - StorageSlowIO=True         (NPD custom, hold 3m,  QuarantineSuspected) : shared storage 4KB probe latency exceeding threshold
 #
 # IMPORTANT POLARITY NOTE:
 #   node-problem-detector "permanent" rules ALWAYS set condition status=False when
@@ -20,7 +22,8 @@
 # Note: NodeHealth is fully decoupled from NPD rule names. If your existing
 # cluster NPD uses custom condition types (for example GPUUnhealthy=True or
 # RoCELinkUnhealthy=True), simply list those condition types in
-# --unhealthy-conditions or NodeHealthPolicy.spec.unhealthyConditions.
+# --unhealthy-conditions, NodeHealthPolicy.spec.unhealthyConditions, or
+# NodeHealthPolicy.spec.conditionRules.
 #
 # Deploy node-problem-detector independently using the official upstream chart
 # (https://github.com/kubernetes/node-problem-detector) and pass these monitor
@@ -28,10 +31,13 @@
 #   --config.system-log-monitor=/config/gpu-rdma-monitor.json
 #   --config.custom-plugin-monitor=/config/rdma-storage-custom-monitor.json
 #   --config.custom-plugin-monitor=/config/dcgm-health-custom-monitor.json
+#   --config.custom-plugin-monitor=/config/gpu-throttled-custom-monitor.json
 #
+# Mount a writable emptyDir at /var/run/nodehealth-npd for sliding-window delta state files.
 # Reference implementations for the custom plugin scripts mounted at
 # /opt/nodehealth-plugins/ are provided in docs/integrations/npd-plugins/:
 #   - check_dcgm_health.sh
+#   - check_gpu_throttled.sh
 #   - check_rdma_degraded.sh
 #   - check_storage_mount.sh
 ---
@@ -115,8 +121,46 @@ data:
       ]
     }
 
-  # Example custom-plugin monitor for RDMA link degradation (RDMADegraded=True)
-  # and shared training storage mount liveness (StorageMountUnhealthy=True).
+  # Example custom-plugin monitor for runtime GPU throttling / clock drop /
+  # NVLink error surge (GPUThrottled=True, paired with L1 QuarantineSuspected).
+  gpu-throttled-custom-monitor.json: |
+    {
+      "plugin": "custom",
+      "pluginConfig": {
+        "invoke_interval": "30s",
+        "timeout": "15s",
+        "max_output_length": 256,
+        "concurrency": 1
+      },
+      "source": "gpu-throttled-monitor",
+      "conditions": [
+        {
+          "type": "GPUThrottled",
+          "reason": "GPUClocksNominal",
+          "message": "All GPUs operating at nominal clocks and temperatures without throttling"
+        }
+      ],
+      "rules": [
+        {
+          "type": "permanent",
+          "condition": "GPUThrottled",
+          "reason": "GPUThermalOrClockDegraded",
+          "path": "/opt/nodehealth-plugins/check_gpu_throttled.sh",
+          "args": [
+            "--min-sm-clock-ratio", "0.75",
+            "--min-util-for-clock", "50",
+            "--max-temp-c", "85",
+            "--max-nvlink-err-delta", "50",
+            "--state-file", "/var/run/nodehealth-npd/gpu_nvlink.state"
+          ],
+          "timeout": "10s"
+        }
+      ]
+    }
+
+  # Example custom-plugin monitor for RDMA link degradation (RDMADegraded=True),
+  # shared training storage mount liveness (StorageMountUnhealthy=True), and
+  # storage latency degradation (StorageSlowIO=True).
   # Note: NPD permanent rules set condition Status=True when the plugin exits non-zero.
   rdma-storage-custom-monitor.json: |
     {
@@ -125,19 +169,24 @@ data:
         "invoke_interval": "60s",
         "timeout": "20s",
         "max_output_length": 256,
-        "concurrency": 2
+        "concurrency": 3
       },
       "source": "rdma-storage-custom-monitor",
       "conditions": [
         {
           "type": "RDMADegraded",
           "reason": "RDMALinkNominal",
-          "message": "All RDMA ports active at nominal rate with healthy error counters"
+          "message": "All RDMA ports active at nominal rate with healthy error deltas"
         },
         {
           "type": "StorageMountUnhealthy",
           "reason": "StorageMountHealthy",
           "message": "Shared training filesystem mounts are responsive"
+        },
+        {
+          "type": "StorageSlowIO",
+          "reason": "StorageIONominal",
+          "message": "Shared training filesystem probe latency is within threshold"
         }
       ],
       "rules": [
@@ -146,7 +195,12 @@ data:
           "condition": "RDMADegraded",
           "reason": "RDMARateOrErrorsDegraded",
           "path": "/opt/nodehealth-plugins/check_rdma_degraded.sh",
-          "args": ["--min-rate-gbps", "200", "--max-symbol-errors", "100"],
+          "args": [
+            "--min-rate-gbps", "200",
+            "--max-error-delta", "10",
+            "--max-roce-err-delta", "50",
+            "--state-file", "/var/run/nodehealth-npd/rdma_counters.state"
+          ],
           "timeout": "10s"
         },
         {
@@ -155,6 +209,14 @@ data:
           "reason": "SharedStorageHungOrStale",
           "path": "/opt/nodehealth-plugins/check_storage_mount.sh",
           "args": ["/mnt/training-shared"],
+          "timeout": "10s"
+        },
+        {
+          "type": "permanent",
+          "condition": "StorageSlowIO",
+          "reason": "SharedStorageLatencyHigh",
+          "path": "/opt/nodehealth-plugins/check_storage_mount.sh",
+          "args": ["--latency-probe", "--max-latency-ms", "500", "/mnt/training-shared"],
           "timeout": "10s"
         }
       ]

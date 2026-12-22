@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
-# Reference NPD custom-plugin script for StorageMountUnhealthy=True (L1 watch).
-# Compatible with docs/integrations/npd-rules-example.yaml:
-#   /opt/nodehealth-plugins/check_storage_mount.sh /mnt/training-shared
+# Reference NPD custom-plugin script for StorageMountUnhealthy=True (liveness)
+# and optional StorageSlowIO=True (--latency-probe mode).
 #
 # Exit codes follow node-problem-detector custom-plugin-monitor conventions:
-#   0 = OK (mount present and responsive)
-#   1 = NonOK (mount missing, stale, or hung past timeout)
+#   0 = OK (mount present and responsive within latency bound)
+#   1 = NonOK (mount missing, stale, hung, or I/O latency exceeds threshold)
 set -uo pipefail
 
 TIMEOUT_SEC="${STORAGE_PROBE_TIMEOUT_SEC:-5}"
 MOUNTS_FILE="${STORAGE_PROC_MOUNTS:-/proc/mounts}"
 REQUIRE_MOUNTPOINT="${STORAGE_REQUIRE_MOUNTPOINT:-true}"
+LATENCY_PROBE=false
+MAX_LATENCY_MS=500
 TARGET=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
     --skip-mountpoint-check) REQUIRE_MOUNTPOINT="false"; shift ;;
+    --latency-probe) LATENCY_PROBE="true"; shift ;;
+    --max-latency-ms) MAX_LATENCY_MS="$2"; shift 2 ;;
     *) TARGET="$1"; shift ;;
   esac
 done
@@ -26,8 +29,22 @@ emit_fail() {
   exit 1
 }
 
+now_ms() {
+  local ms
+  ms=$(date +%s%3N 2>/dev/null || true)
+  if [[ "${ms}" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "${ms}"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(int(time.time()*1000))'
+    return 0
+  fi
+  printf '%s000\n' "$(date +%s)"
+}
+
 if [[ -z "${TARGET}" ]]; then
-  emit_fail "Usage: check_storage_mount.sh <mount-path>"
+  emit_fail "Usage: check_storage_mount.sh [--latency-probe --max-latency-ms 500] <mount-path>"
 fi
 
 if [[ "${REQUIRE_MOUNTPOINT}" == "true" ]]; then
@@ -56,6 +73,33 @@ fi
 
 if ! run_bounded ls -1 "${TARGET}" >/dev/null 2>&1; then
   emit_fail "Storage mount directory probe failed or timed out (${TIMEOUT_SEC}s): ${TARGET}"
+fi
+
+if [[ "${LATENCY_PROBE}" == "true" ]]; then
+  PROBE_FILE="${TARGET}/.nodehealth-io-probe-$$"
+  trap 'rm -f "${PROBE_FILE}" 2>/dev/null || true' EXIT
+  START_MS=$(now_ms)
+  if [[ -n "${MOCK_STORAGE_PROBE_DELAY_MS:-}" && "${MOCK_STORAGE_PROBE_DELAY_MS}" =~ ^[0-9]+$ ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c "import time; time.sleep(${MOCK_STORAGE_PROBE_DELAY_MS}/1000.0)"
+    else
+      sleep 1
+    fi
+  fi
+  if ! run_bounded dd if=/dev/zero of="${PROBE_FILE}" bs=4096 count=1 >/dev/null 2>&1; then
+    emit_fail "Storage write probe failed or timed out (${TIMEOUT_SEC}s): ${TARGET}"
+  fi
+  if ! run_bounded cat "${PROBE_FILE}" >/dev/null 2>&1; then
+    emit_fail "Storage read probe failed or timed out (${TIMEOUT_SEC}s): ${TARGET}"
+  fi
+  rm -f "${PROBE_FILE}" 2>/dev/null || true
+  END_MS=$(now_ms)
+  ELAPSED_MS=$((END_MS - START_MS))
+  if (( ELAPSED_MS > MAX_LATENCY_MS )); then
+    emit_fail "Storage I/O degraded on ${TARGET}: 4KB write+read=${ELAPSED_MS}ms > ${MAX_LATENCY_MS}ms"
+  fi
+  printf 'Storage mount healthy: %s (4KB probe=%dms <= %dms)\n' "${TARGET}" "${ELAPSED_MS}" "${MAX_LATENCY_MS}"
+  exit 0
 fi
 
 printf 'Storage mount healthy: %s\n' "${TARGET}"

@@ -81,6 +81,17 @@ spec:
                       reports to originate from distinct TaskRef namespaces before reaching
                       MinDistinctTasks (defaults to false).
                     type: boolean
+                  trustedSources:
+                    description: |-
+                      TrustedSources lists NodeReport.spec.source values from trusted cluster-level
+                      infrastructure detectors (e.g. "nodehealth-l1-condition", "nodehealth-straggler")
+                      that may enter L2 suspected verification with a single report without waiting
+                      for MinDistinctTasks. Event-bridged and tenant-pod reports are never trusted.
+                    items:
+                      maxLength: 128
+                      type: string
+                    maxItems: 16
+                    type: array
                   window:
                     description: Window is the rolling aggregation time window for
                       Suspected reports.
@@ -143,6 +154,57 @@ spec:
                   ConditionHoldDuration is the minimum time an unhealthy NodeCondition must
                   persist before L1 quarantine is applied.
                 type: string
+              conditionRules:
+                description: |-
+                  ConditionRules defines per-condition L1 rules with independent holdDuration
+                  and QuarantineUnhealthy / QuarantineSuspected action routing.
+                items:
+                  description: ConditionPolicyRule configures per-condition L1 severity,
+                    action, and hold duration.
+                  properties:
+                    action:
+                      default: QuarantineUnhealthy
+                      description: |-
+                        Action selects QuarantineUnhealthy (default, immediate permanent taint) or
+                        QuarantineSuspected (non-disruptive suspected taint + L3 verification report).
+                      enum:
+                      - QuarantineUnhealthy
+                      - QuarantineSuspected
+                      type: string
+                    holdDuration:
+                      description: HoldDuration overrides spec.conditionHoldDuration
+                        for this condition rule.
+                      type: string
+                    reportReason:
+                      description: |-
+                        ReportReason overrides NodeReport.spec.reason created when Action is
+                        QuarantineSuspected (defaults to Type when omitted).
+                      maxLength: 128
+                      type: string
+                    type:
+                      description: Type is the Kubernetes NodeCondition type (e.g.
+                        "GPUXidError", "GPUThrottled").
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    unhealthyStatus:
+                      default: "True"
+                      description: |-
+                        UnhealthyStatus is the NodeCondition status considered unhealthy
+                        ("True", "False", or "Unknown"). Defaults to "True".
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                  required:
+                  - type
+                  type: object
+                maxItems: 32
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               cooldown:
                 description: Cooldown configures diagnostic cooldown and flapping
                   protection.

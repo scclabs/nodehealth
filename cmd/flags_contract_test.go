@@ -745,7 +745,7 @@ func TestHelmValuesNoDuplicatesAndDocumentedInChartREADME(t *testing.T) {
 	}
 
 	// Subtrees documented at parent level in charts/nodehealth/README.md.
-	parentDocumentedPrefixes := []string{"resources.", "metrics.grafanaDashboard.labels."}
+	parentDocumentedPrefixes := []string{"resources.", "metrics.grafanaDashboard.labels.", "stragglerDetector.resources."}
 	for _, p := range leafPaths {
 		if _, isParent := parentKeys[p]; isParent {
 			continue
@@ -779,6 +779,7 @@ func TestCRDTypesDocumentedInReference(t *testing.T) {
 		reflect.TypeFor[nhv1alpha1.NodeReportStatus](),
 		reflect.TypeFor[nhv1alpha1.DiagnosticMetric](),
 		reflect.TypeFor[nhv1alpha1.NodeHealthPolicySpec](),
+		reflect.TypeFor[nhv1alpha1.ConditionPolicyRule](),
 		reflect.TypeFor[nhv1alpha1.BudgetSpec](),
 		reflect.TypeFor[nhv1alpha1.AggregationSpec](),
 		reflect.TypeFor[nhv1alpha1.CooldownSpec](),

@@ -266,6 +266,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 	DiagnosticProfileResultsTotal.WithLabelValues("default", "default", "cleared", "passed").Add(0)
 	DiagnosticInconclusiveTotal.WithLabelValues("image_pull_failed").Add(0)
 	QuarantineActionsTotal.WithLabelValues("L1", "quarantine", "GPUXidError", "false").Add(0)
+	L1ConditionActionsTotal.WithLabelValues("GPUThrottled", "suspected", "report_created").Add(0)
 	DiagnosticDurationSeconds.WithLabelValues("cleared").Observe(0)
 	DiagnosticProfileDurationSeconds.WithLabelValues("default", "default", "cleared").Observe(0)
 	ReportsGCTotal.WithLabelValues("Cleared").Add(0)
@@ -277,6 +278,9 @@ func TestRegisteredMetricNames(t *testing.T) {
 	FailoverAllocationsTotal.WithLabelValues("allocated").Add(0)
 	FailoverReservationsTotal.WithLabelValues("claimed").Add(0)
 	FailoverClaimSeconds.WithLabelValues("RTX-5090").Observe(0)
+	StragglerEvaluationsTotal.WithLabelValues("ok").Add(0)
+	StragglerDetectionsTotal.WithLabelValues("sm_clock", "dry_run").Add(0)
+	StragglerPeerGroupsActive.Set(0)
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(
@@ -287,6 +291,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 		DiagnosticProfileResultsTotal,
 		DiagnosticInconclusiveTotal,
 		QuarantineActionsTotal,
+		L1ConditionActionsTotal,
 		DiagnosticDurationSeconds,
 		DiagnosticProfileDurationSeconds,
 		ReportsGCTotal,
@@ -299,6 +304,9 @@ func TestRegisteredMetricNames(t *testing.T) {
 		FailoverAllocationsTotal,
 		FailoverReservationsTotal,
 		FailoverClaimSeconds,
+		StragglerEvaluationsTotal,
+		StragglerDetectionsTotal,
+		StragglerPeerGroupsActive,
 		&Collector{
 			NodeStats: stubNodeStats{
 				unhealthy:       1,

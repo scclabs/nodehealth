@@ -74,6 +74,15 @@ type AggregationSpec struct {
 	// MinDistinctTasks (defaults to false).
 	// +optional
 	RequireDistinctNamespaces *bool `json:"requireDistinctNamespaces,omitempty"`
+
+	// TrustedSources lists NodeReport.spec.source values from trusted cluster-level
+	// infrastructure detectors (e.g. "nodehealth-l1-condition", "nodehealth-straggler")
+	// that may enter L2 suspected verification with a single report without waiting
+	// for MinDistinctTasks. Event-bridged and tenant-pod reports are never trusted.
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MaxLength=128
+	// +optional
+	TrustedSources []string `json:"trustedSources,omitempty"`
 }
 
 // CooldownSpec configures diagnostic cooldown and flapping protection for a pool.
@@ -342,6 +351,50 @@ type FailoverSpec struct {
 	StandbyTargetPerTopology *int32 `json:"standbyTargetPerTopology,omitempty"`
 }
 
+// ConditionAction selects how L1 reacts when a matched NodeCondition persists past HoldDuration.
+// +kubebuilder:validation:Enum=QuarantineUnhealthy;QuarantineSuspected
+type ConditionAction string
+
+const (
+	// ConditionActionUnhealthy directly applies the permanent unhealthy taint (default).
+	ConditionActionUnhealthy ConditionAction = "QuarantineUnhealthy"
+	// ConditionActionSuspected files a trusted Suspected NodeReport so L2/L3 applies
+	// the non-disruptive suspected taint and runs diagnostic verification without
+	// interrupting running workloads.
+	ConditionActionSuspected ConditionAction = "QuarantineSuspected"
+)
+
+// ConditionPolicyRule configures per-condition L1 severity, action, and hold duration.
+type ConditionPolicyRule struct {
+	// Type is the Kubernetes NodeCondition type (e.g. "GPUXidError", "GPUThrottled").
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Type string `json:"type"`
+
+	// UnhealthyStatus is the NodeCondition status considered unhealthy
+	// ("True", "False", or "Unknown"). Defaults to "True".
+	// +kubebuilder:validation:Enum=True;False;Unknown
+	// +kubebuilder:default=True
+	// +optional
+	UnhealthyStatus string `json:"unhealthyStatus,omitempty"`
+
+	// Action selects QuarantineUnhealthy (default, immediate permanent taint) or
+	// QuarantineSuspected (non-disruptive suspected taint + L3 verification report).
+	// +kubebuilder:default=QuarantineUnhealthy
+	// +optional
+	Action ConditionAction `json:"action,omitempty"`
+
+	// HoldDuration overrides spec.conditionHoldDuration for this condition rule.
+	// +optional
+	HoldDuration *metav1.Duration `json:"holdDuration,omitempty"`
+
+	// ReportReason overrides NodeReport.spec.reason created when Action is
+	// QuarantineSuspected (defaults to Type when omitted).
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	ReportReason string `json:"reportReason,omitempty"`
+}
+
 // NodeHealthPolicySpec defines health isolation, budget, cooldown, and diagnostic
 // settings for a selected pool of nodes.
 type NodeHealthPolicySpec struct {
@@ -363,6 +416,14 @@ type NodeHealthPolicySpec struct {
 	// +kubebuilder:validation:items:MaxLength=128
 	// +optional
 	UnhealthyConditions []string `json:"unhealthyConditions,omitempty"`
+
+	// ConditionRules defines per-condition L1 rules with independent holdDuration
+	// and QuarantineUnhealthy / QuarantineSuspected action routing.
+	// +kubebuilder:validation:MaxItems=32
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	ConditionRules []ConditionPolicyRule `json:"conditionRules,omitempty"`
 
 	// ConditionHoldDuration is the minimum time an unhealthy NodeCondition must
 	// persist before L1 quarantine is applied.

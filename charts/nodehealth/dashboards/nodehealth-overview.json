@@ -196,6 +196,38 @@
           "legendFormat": "{{result}} ({{reason}})"
         }
       ]
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Slow-Node L1 Actions & Straggler Detections",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 60 },
+      "targets": [
+        {
+          "expr": "sum by (condition, action, result) (increase(nodehealth_l1_condition_actions_total[15m]))",
+          "legendFormat": "L1 {{condition}} ({{action}}/{{result}})"
+        },
+        {
+          "expr": "sum by (dimension, result) (increase(nodehealth_straggler_detections_total[15m]))",
+          "legendFormat": "straggler {{dimension}} ({{result}})"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Straggler Detector Peer Groups & Evaluations",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 60 },
+      "targets": [
+        {
+          "expr": "nodehealth_straggler_peer_groups_active",
+          "legendFormat": "active peer groups"
+        },
+        {
+          "expr": "sum by (result) (increase(nodehealth_straggler_evaluations_total[15m]))",
+          "legendFormat": "eval {{result}}"
+        }
+      ]
     }
   ]
 }

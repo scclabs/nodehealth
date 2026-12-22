@@ -179,4 +179,20 @@ grep -q 'lat -d mlx5_0 -p 18615' "${RESP_LOG}" || { echo "Missing responder lat 
 grep -q 'bw -d mlx5_1 -p 18516' "${RESP_LOG}" || { echo "Missing responder bw slot 1" >&2; cat "${RESP_LOG}" >&2; exit 1; }
 grep -q 'lat -d mlx5_1 -p 18616' "${RESP_LOG}" || { echo "Missing responder lat slot 1" >&2; cat "${RESP_LOG}" >&2; exit 1; }
 
+# Verify slow-node-verify suite emits all comprehensive slow-node metrics
+SLOW_OUT="${TMP_TEST}/slow_node.stdout"
+PATH="${MOCK_BIN}:${PATH}" \
+  DCGM_MODE=nvidia-smi-fallback \
+  RDMA_SYSFS_ROOT="${MOCK_SYSFS}" \
+  STREAM_PER_NUMA=false \
+  DIAG_STORAGE_PATH="${MOCK_STORAGE}" \
+  "${ROOT_DIR}/bin/diag-runner.sh" --suite slow-node-verify >"${SLOW_OUT}"
+
+for m in dcgm_diag_pass hbm_min_bw_gbps pcie_h2d_min_bw_gbps p2p_min_bw_gbps \
+         gemm_min_tflops gemm_skew_pct gemm_sdc_errors gpu_max_temp_c gpu_thermal_throttle_count \
+         nccl_allreduce_busbw_gbps rdma_active_ports rdma_min_rate_gbps rdma_min_bw_gbps \
+         rdma_max_lat_p99_us rdma_err_delta host_mem_bw_gbps storage_randread_p99_ms; do
+  grep -q "\"name\":\"${m}\"" "${SLOW_OUT}" || { echo "slow-node-verify missing metric: ${m}" >&2; cat "${SLOW_OUT}" >&2; exit 1; }
+done
+
 echo "All nodehealth-diag script contract tests passed ($(wc -l < "${OUT_FILE}" | tr -d ' ') metrics emitted)"

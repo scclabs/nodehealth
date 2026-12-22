@@ -36,6 +36,7 @@ helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
 | [跨节点 RDMA Responder 锚点示例](docs/integrations/rdma-responder-example.yaml) | 面向跨机架 / Leaf-Spine RDMA 压测的无状态 Responder 锚点 `DaemonSet` 与 `Service` 编排示例 |
 | [多维基准诊断落地执行方案](docs/diagnostic-benchmark-plan.md) | 超越 `nccl-tests` 的多维基准（DCGM / `nvbandwidth` / GEMM+SDC / `perftest` / `STREAM` / `fio`）镜像工程与灰度标定方案 |
 | [备机定向补位（Standby Failover）方案](docs/standby-failover-plan.md) | 跨 Workload 零侵入热备节点定向留机、Pod/JobSet 准入容忍注入与修好自动回池机制 |
+| [运行期慢节点侦测与分级处置实施方案](docs/slow-node-detection-plan.md) | L1 软条件分级（`conditionRules`）、可信基础设施来源（`trustedSources`）、NPD 降级插件、同侪离群检测（`nodehealth-straggler`）与 L3 `slow-node-verify` 压测落地架构 |
 
 ## 许可
 

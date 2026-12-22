@@ -95,6 +95,7 @@ controller:
   minDistinctTasks: 2
   aggregationWindow: "30m"
   requireDistinctNamespaces: false
+  trustedReportSources: ""
   diagnosticImage: ""
   diagnosticCommand: ""
   diagnosticGPUCount: 0
@@ -189,3 +190,46 @@ tolerations:
   - key: node-role.kubernetes.io/control-plane
     operator: Exists
     effect: NoSchedule
+
+stragglerDetector:
+  enabled: false
+  dryRun: true
+  replicaCount: 1
+  leaderElection: true
+  leaderElectionID: "nodehealth-straggler.scclabs.dev"
+  serviceAccountName: "nodehealth-straggler"
+  prometheusURL: ""
+  prometheusTimeout: "15s"
+  prometheusCAFile: ""
+  prometheusBearerTokenFile: ""
+  prometheusInsecureSkipVerify: false
+  promNodeLabel: "Hostname"
+  promRDMANodeLabel: "instance"
+  evalInterval: "60s"
+  minPeerNodes: 4
+  minWorkloadAge: "10m"
+  minPeerMedianGPUUtil: 30
+  consecutiveBreaches: 5
+  maxReportsPerEval: 4
+  reportCooldown: "30m"
+  smClockRatio: 0.80
+  rdmaBWRatio: 0.60
+  rdmaMinPeerGbps: 10
+  rdmaErrPerSec: 20
+  gpuUtilRatio: 0.50
+  gpuUtilMinPeerPct: 70
+  madZScore: 3.5
+  roleLabels: "training.scclabs.dev/role,jobset.sigs.k8s.io/replicatedjob-name,ray.io/node-type"
+  gpuModelLabel: "nvidia.com/gpu.product"
+  metricsPort: 8080
+  prometheusNamespace: "mon"
+  prometheusPorts:
+    - 8428
+    - 9090
+  resources:
+    limits:
+      cpu: 200m
+      memory: 128Mi
+    requests:
+      cpu: 25m
+      memory: 48Mi

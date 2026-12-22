@@ -6,6 +6,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
+chmod +x "${ROOT_DIR}"/*.sh
 bash -n "${ROOT_DIR}"/*.sh
 
 MOCK_BIN="${TMP_DIR}/bin"
@@ -19,14 +20,26 @@ case "${1:-}" in
     printf 'GPU 0: NVIDIA H100 (UUID: GPU-0)\nGPU 1: NVIDIA H100 (UUID: GPU-1)\n'
     ;;
   nvlink)
-    if [[ "${MOCK_NVLINK_DOWN:-false}" == "true" ]]; then
+    if [[ "${2:-}" == "-e" ]]; then
+      printf 'GPU 0:\n\tLink 0: Replay Errors: %s\n\tLink 0: CRC Data Errors: 0\n' "${MOCK_NVLINK_ERR:-0}"
+    elif [[ "${MOCK_NVLINK_DOWN:-false}" == "true" ]]; then
       printf 'GPU 0:\n\tLink 0: inactive\n'
     else
       printf 'GPU 0:\n\tLink 0: 25 GB/s\n'
     fi
     ;;
   *)
-    if [[ "${MOCK_ECC_FAIL:-false}" == "true" ]]; then
+    if [[ "$*" == *"clocks.current.sm"* ]]; then
+      if [[ "${MOCK_THROTTLE_THERMAL:-false}" == "true" ]]; then
+        printf '0, 90, 1800, 1980, 88, Active, Not Active, Not Active\n'
+      elif [[ "${MOCK_CLOCK_DROP_LOADED:-false}" == "true" ]]; then
+        printf '0, 85, 1100, 1980, 70, Not Active, Not Active, Not Active\n'
+      elif [[ "${MOCK_CLOCK_IDLE:-false}" == "true" ]]; then
+        printf '0, 5, 210, 1980, 35, Not Active, Not Active, Not Active\n'
+      else
+        printf '0, 92, 1850, 1980, 72, Not Active, Not Active, Not Active\n1, 90, 1840, 1980, 71, Not Active, Not Active, Not Active\n'
+      fi
+    elif [[ "${MOCK_ECC_FAIL:-false}" == "true" ]]; then
       printf '0, 5, 5, 16, 16, 2, 0\n'
     elif [[ "${MOCK_PCIE_DEGRADED:-false}" == "true" ]]; then
       printf '0, 3, 5, 8, 16, 0, 0\n'
@@ -58,31 +71,86 @@ if PATH="${MOCK_BIN}:${PATH}" DCGM_PLUGIN_SKIP_DCGMI=true MOCK_NVLINK_DOWN=true 
   exit 1
 fi
 
-# --- 2. check_rdma_degraded.sh ---
+# --- 2. check_gpu_throttled.sh ---
+NVL_STATE="${TMP_DIR}/gpu_nvlink.state"
+# Healthy loaded GPUs pass.
+OUT=$(PATH="${MOCK_BIN}:${PATH}" "${ROOT_DIR}/check_gpu_throttled.sh" --state-file "${NVL_STATE}")
+(( ${#OUT} <= 256 ))
+
+# Idle power-saving clocks must NOT false-positive.
+PATH="${MOCK_BIN}:${PATH}" MOCK_CLOCK_IDLE=true \
+  "${ROOT_DIR}/check_gpu_throttled.sh" --state-file "${NVL_STATE}" >/dev/null
+
+# Active thermal slowdown fails.
+if PATH="${MOCK_BIN}:${PATH}" MOCK_THROTTLE_THERMAL=true \
+  "${ROOT_DIR}/check_gpu_throttled.sh" --state-file "${NVL_STATE}" >/dev/null; then
+  echo "expected check_gpu_throttled.sh to fail on thermal slowdown" >&2
+  exit 1
+fi
+
+# Loaded SM clock drop below ratio fails.
+if PATH="${MOCK_BIN}:${PATH}" MOCK_CLOCK_DROP_LOADED=true \
+  "${ROOT_DIR}/check_gpu_throttled.sh" --state-file "${NVL_STATE}" --min-sm-clock-ratio 0.75 >/dev/null; then
+  echo "expected check_gpu_throttled.sh to fail on loaded SM clock drop" >&2
+  exit 1
+fi
+
+# NVLink error surge above delta fails, while counter reset does not false-positive.
+PATH="${MOCK_BIN}:${PATH}" MOCK_NVLINK_ERR=1000 "${ROOT_DIR}/check_gpu_throttled.sh" --state-file "${NVL_STATE}.nvl" --max-nvlink-err-delta 50 >/dev/null
+PATH="${MOCK_BIN}:${PATH}" MOCK_NVLINK_ERR=1010 "${ROOT_DIR}/check_gpu_throttled.sh" --state-file "${NVL_STATE}.nvl" --max-nvlink-err-delta 50 >/dev/null
+if PATH="${MOCK_BIN}:${PATH}" MOCK_NVLINK_ERR=1090 "${ROOT_DIR}/check_gpu_throttled.sh" --state-file "${NVL_STATE}.nvl" --max-nvlink-err-delta 50 >/dev/null; then
+  echo "expected check_gpu_throttled.sh to fail on NVLink error delta > 50" >&2
+  exit 1
+fi
+# Counter reset (1090 -> 0) resets baseline cleanly.
+PATH="${MOCK_BIN}:${PATH}" MOCK_NVLINK_ERR=0 "${ROOT_DIR}/check_gpu_throttled.sh" --state-file "${NVL_STATE}.nvl" --max-nvlink-err-delta 50 >/dev/null
+
+# --- 3. check_rdma_degraded.sh (delta mode + RoCE + legacy mode) ---
 MOCK_IB="${TMP_DIR}/infiniband"
-mkdir -p "${MOCK_IB}/mlx5_0/ports/1/counters"
+RDMA_STATE="${TMP_DIR}/rdma.state"
+mkdir -p "${MOCK_IB}/mlx5_0/ports/1/counters" "${MOCK_IB}/mlx5_0/ports/1/hw_counters"
 echo "4: ACTIVE" > "${MOCK_IB}/mlx5_0/ports/1/state"
 echo "5: LinkUp" > "${MOCK_IB}/mlx5_0/ports/1/phys_state"
 echo "400 Gb/sec (4X NDR)" > "${MOCK_IB}/mlx5_0/ports/1/rate"
-echo "0" > "${MOCK_IB}/mlx5_0/ports/1/counters/symbol_error"
+echo "50000" > "${MOCK_IB}/mlx5_0/ports/1/counters/symbol_error"
 echo "0" > "${MOCK_IB}/mlx5_0/ports/1/counters/port_rcv_errors"
+echo "0" > "${MOCK_IB}/mlx5_0/ports/1/hw_counters/packet_seq_err"
 
-OUT=$("${ROOT_DIR}/check_rdma_degraded.sh" --sysfs-root "${MOCK_IB}" --min-rate-gbps 200 --max-symbol-errors 100)
+# First delta run establishes baseline on a long-lived node (50000 historical errors) without false positive.
+OUT=$("${ROOT_DIR}/check_rdma_degraded.sh" --sysfs-root "${MOCK_IB}" --state-file "${RDMA_STATE}" --min-rate-gbps 200 --max-error-delta 10)
 (( ${#OUT} <= 256 ))
+# Zero delta on second run stays healthy despite high cumulative counter.
+"${ROOT_DIR}/check_rdma_degraded.sh" --sysfs-root "${MOCK_IB}" --state-file "${RDMA_STATE}" --min-rate-gbps 200 --max-error-delta 10 >/dev/null
 
+# Surging link error delta fails.
+echo "50025" > "${MOCK_IB}/mlx5_0/ports/1/counters/symbol_error"
+if "${ROOT_DIR}/check_rdma_degraded.sh" --sysfs-root "${MOCK_IB}" --state-file "${RDMA_STATE}" --min-rate-gbps 200 --max-error-delta 10 >/dev/null; then
+  echo "expected check_rdma_degraded.sh to fail on link error delta > 10" >&2
+  exit 1
+fi
+
+# Surging RoCE packet_seq_err delta fails.
+echo "80" > "${MOCK_IB}/mlx5_0/ports/1/hw_counters/packet_seq_err"
+if "${ROOT_DIR}/check_rdma_degraded.sh" --sysfs-root "${MOCK_IB}" --state-file "${RDMA_STATE}" --min-rate-gbps 200 --max-error-delta 10 --max-roce-err-delta 50 >/dev/null; then
+  echo "expected check_rdma_degraded.sh to fail on RoCE error delta > 50" >&2
+  exit 1
+fi
+
+# Degraded link rate fails immediately.
 echo "100 Gb/sec (2X EDR)" > "${MOCK_IB}/mlx5_0/ports/1/rate"
-if "${ROOT_DIR}/check_rdma_degraded.sh" --sysfs-root "${MOCK_IB}" --min-rate-gbps 200 --max-symbol-errors 100 >/dev/null; then
+if "${ROOT_DIR}/check_rdma_degraded.sh" --sysfs-root "${MOCK_IB}" --state-file "${RDMA_STATE}" --min-rate-gbps 200 >/dev/null; then
   echo "expected check_rdma_degraded.sh to fail on degraded rate" >&2
   exit 1
 fi
+
+# Legacy absolute mode still works when --state-file "" is passed.
 echo "400 Gb/sec (4X NDR)" > "${MOCK_IB}/mlx5_0/ports/1/rate"
-echo "150" > "${MOCK_IB}/mlx5_0/ports/1/counters/symbol_error"
-if "${ROOT_DIR}/check_rdma_degraded.sh" --sysfs-root "${MOCK_IB}" --min-rate-gbps 200 --max-symbol-errors 100 >/dev/null; then
-  echo "expected check_rdma_degraded.sh to fail on surging symbol errors" >&2
+if "${ROOT_DIR}/check_rdma_degraded.sh" --sysfs-root "${MOCK_IB}" --state-file "" --min-rate-gbps 200 --max-symbol-errors 100 >/dev/null; then
+  echo "expected legacy check_rdma_degraded.sh to fail on cumulative errors > 100" >&2
   exit 1
 fi
 
-# --- 3. check_storage_mount.sh ---
+# --- 4. check_storage_mount.sh (liveness + latency probe) ---
 MOCK_MNT="${TMP_DIR}/shared"
 mkdir -p "${MOCK_MNT}"
 MOCK_PROC_MOUNTS="${TMP_DIR}/proc_mounts"
@@ -90,6 +158,15 @@ printf 'storage:/export %s nfs4 rw 0 0\n' "${MOCK_MNT}" > "${MOCK_PROC_MOUNTS}"
 
 OUT=$(STORAGE_PROC_MOUNTS="${MOCK_PROC_MOUNTS}" "${ROOT_DIR}/check_storage_mount.sh" "${MOCK_MNT}")
 (( ${#OUT} <= 256 ))
+
+OUT=$(STORAGE_PROC_MOUNTS="${MOCK_PROC_MOUNTS}" "${ROOT_DIR}/check_storage_mount.sh" --latency-probe --max-latency-ms 2000 "${MOCK_MNT}")
+(( ${#OUT} <= 256 ))
+
+if STORAGE_PROC_MOUNTS="${MOCK_PROC_MOUNTS}" MOCK_STORAGE_PROBE_DELAY_MS=120 \
+  "${ROOT_DIR}/check_storage_mount.sh" --latency-probe --max-latency-ms 50 "${MOCK_MNT}" >/dev/null; then
+  echo "expected check_storage_mount.sh --latency-probe to fail when latency exceeds threshold" >&2
+  exit 1
+fi
 
 if STORAGE_PROC_MOUNTS="${MOCK_PROC_MOUNTS}" "${ROOT_DIR}/check_storage_mount.sh" "${TMP_DIR}/unmounted" >/dev/null; then
   echo "expected check_storage_mount.sh to fail on unmounted path" >&2

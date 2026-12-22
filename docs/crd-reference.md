@@ -122,15 +122,26 @@ spec:
 | --- | --- |
 | `priority` | 策略优先级（`-10000` ~ `10000`，默认 `0`） |
 | `nodeSelector` | 标准 `LabelSelector`，匹配该节点池纳管的节点 |
-| `unhealthyConditions` | 覆盖 L1 确定性异常 `NodeCondition` 列表（最多 32 项，如 `GPUXidError=True`） |
+| `unhealthyConditions` | 覆盖 L1 确定性异常 `NodeCondition` 列表（最多 32 项，如 `GPUXidError=True`，等价于 `action: QuarantineUnhealthy`） |
+| `conditionRules` | 结构化 L1 分级条件规则列表（最多 32 项 `ConditionPolicyRule`，按 `type` 唯一且不可与 `unhealthyConditions` 重复）；支持为慢节点/性能退化条件配置 `action: QuarantineSuspected`（不杀在途任务、自动生成可信 `NodeReport` 走 L2+L3 复核）以及单条规则独立 `holdDuration` |
 | `conditionHoldDuration` | L1 异常条件持续保持时长，避免瞬时抖动误隔离 |
 | `autoClearHealthy` | L1 条件全部恢复后是否自动清除永久污点 |
 | `dryRun` | 单池灰度演练开关（为 `true` 时该池仅记录事件/指标不打污点也不建诊断 `Job`；全局 `--dry-run=true` 始终优先不可被覆盖为 `false`） |
 | `drain` | 单池安全驱逐覆盖：`enabled`（开启需受全局 `--enable-drain=true` 安全上限保护）、`timeout`、`skipNamespaces` |
 | `budget` | 独立 `QuarantineBudget`：`maxUnhealthyPercent`（`0`-`100`，`0` 表示严格 `0%`，配合 `minAllowed: 0` 可冻结自动隔离）、`minAllowed`（`>=0`），以及可选的疑似子上限 `maxSuspectedPercent`（`0`-`100`，限制 `scclabs.dev/node-suspected` 同时占用名额，将剩余总预算预留给 L1/确诊故障；留空继承控制器默认，`0` 配合 `maxSuspectedMin` 可设固定台数封顶，`100` 显式共享全部池预算）与 `maxSuspectedMin`（`>=0`，疑似子上限保底台数，始终被池总预算上限钳位） |
-| `aggregation` | L2 聚合参数：`minDistinctTasks`（`>=1`）、`window`（必须 `> 0`）与 `requireDistinctNamespaces`（可选布尔值，默认 `false`；为 `true` 时，携带 `evidence-source=tenant-pod` 或事件桥接生成的报告按 `taskRef` 命名空间前缀去重计数） |
+| `aggregation` | L2 聚合参数：`minDistinctTasks`（`>=1`）、`window`（必须 `> 0`）、`requireDistinctNamespaces`（可选布尔值，默认 `false`；为 `true` 时，携带 `evidence-source=tenant-pod` 或事件桥接生成的报告按 `taskRef` 命名空间前缀去重计数）与 `trustedSources`（最多 16 项可信基础设施 `NodeReport.spec.source` 白名单，如 `nodehealth-l1-condition`、`nodehealth-straggler`；命中且未携带租户/事件桥接标记的 `Suspected` 报告单条即触发 L2 疑似封锁并跳过 `minDistinctTasks`） |
 | `cooldown` | 防震荡参数：`diagnosticCooldown`（`>=0`）、`flappingWindow`（`>=0`）、`maxDiagnosticsPerWindow`（`>=0`） |
 | `diagnostics` | 诊断套件配置：`defaultProfile`（CRD CEL 准入校验必须存在于 `profiles` 中）与 `profiles`（最多 32 个 `DiagnosticProfile`，`name` 全局唯一） |
+
+### `ConditionPolicyRule` 字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `type` | Kubernetes `NodeCondition.Type`（必填，1–128 字符，如 `GPUThrottled`、`RDMADegraded`、`StorageSlowIO`），同策略内不可重复 |
+| `unhealthyStatus` | 触发动作的 `NodeCondition.Status`，枚举 `True` / `False` / `Unknown`（默认 `True`） |
+| `action` | 命中后的分级处置动作，枚举 `QuarantineUnhealthy`（直接施加 `node-unhealthy` 永久污点，默认）或 `QuarantineSuspected`（不直接封杀在途任务，生成可信 `Suspected` `NodeReport` 交由 L2 疑似隔离与 L3 主动诊断复核） |
+| `holdDuration` | 可选单条规则持续异常保持时长；留空时回退至 `spec.conditionHoldDuration` |
+| `reportReason` | 可选 `action: QuarantineSuspected` 自动生成 `NodeReport.spec.reason` 的值（留空默认取 `type`，便于路由到 `DiagnosticProfile.matchReasons`） |
 
 ### `DiagnosticProfile` 字段
 

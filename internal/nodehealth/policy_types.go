@@ -117,6 +117,7 @@ type ResolvedPolicy struct {
 	MinDistinctTasks          int
 	AggregationWindow         time.Duration
 	RequireDistinctNamespaces bool
+	TrustedSources            []string
 	DiagnosticCooldown        time.Duration
 	FlappingWindow            time.Duration
 	MaxDiagnosticsPerWindow   int
