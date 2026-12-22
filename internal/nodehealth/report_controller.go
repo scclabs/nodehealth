@@ -286,15 +286,23 @@ func (r *NodeReportReconciler) reconcileFaultReport(
 	// If a previous diagnostic on this suspected node could not execute and
 	// flagged manual intervention, keep the node suspected without launching
 	// repeated failing Jobs unless an operator explicitly escalates with
-	// Confirmed + SkipDiagnostic.
+	// Confirmed + SkipDiagnostic. If this report was already Diagnosing (e.g.
+	// retrying after a status conflict right after writing the annotation),
+	// preserve the recorded failure reason and settle sibling reports.
 	if HasTaint(node, r.suspectedKey()) && NeedsManualIntervention(node) &&
 		(severity != nhv1alpha1.SeverityConfirmed || !report.Spec.SkipDiagnostic) {
 		reason := ManualInterventionReason(node)
+		condReason := ReasonManualInterventionRequired
+		settleSiblings := false
 		msg := fmt.Sprintf(
 			"Node %s remains suspected awaiting manual intervention (%s); clear %s or remove %s taint to resume diagnostics",
 			node.Name, reason, ManualInterventionAnnotation, r.suspectedKey())
+		if report.Status.Phase == nhv1alpha1.ReportPhaseDiagnosing {
+			condReason = reason
+			settleSiblings = true
+		}
 		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseInconclusive,
-			ReasonManualInterventionRequired, msg, now, false)
+			condReason, msg, now, settleSiblings)
 	}
 
 	// Step 1: Multi-task aggregation, window expiry, cooldown, and flapping checks for Suspected reports.
@@ -703,7 +711,13 @@ func (r *NodeReportReconciler) mapDiagnosticJobToReports(ctx context.Context, ob
 	if err != nil {
 		return nil
 	}
-	ownerUID := obj.GetAnnotations()[ReportUIDAnnotation]
+	return matchDiagnosticOwnerReports(items, jobRef, obj.GetAnnotations()[ReportUIDAnnotation], reportLabel)
+}
+
+func matchDiagnosticOwnerReports(
+	items []nhv1alpha1.NodeReport,
+	jobRef, ownerUID, reportLabel string,
+) []reconcile.Request {
 	var reqs []reconcile.Request
 	for i := range items {
 		item := &items[i]
@@ -777,17 +791,7 @@ func (r *NodeReportReconciler) mapDiagnosticPodToReports(ctx context.Context, ob
 	if err != nil {
 		return nil
 	}
-	var reqs []reconcile.Request
-	for i := range items {
-		item := &items[i]
-		if item.Status.Phase.IsTerminal() {
-			continue
-		}
-		if item.Status.DiagnosticJob == jobRef {
-			reqs = append(reqs, reconcile.Request{Name: item.Name})
-		}
-	}
-	return reqs
+	return matchDiagnosticOwnerReports(items, jobRef, pod.Annotations[ReportUIDAnnotation], pod.Labels[ReportLabel])
 }
 
 // SetupWithManager registers the field index and NodeReportReconciler.

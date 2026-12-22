@@ -1167,38 +1167,53 @@ func TestE2E_DiagnosticNotExecutedKeepsSuspectedAlertsAndRecovers(t *testing.T) 
 		}
 	}
 
-	var diagJobName string
-	waitUntil(t, 15*time.Second, "node-1 suspected and diagnostic Job created", func() bool {
+	var diagJob batchv1.Job
+	waitUntil(t, 15*time.Second, "node-1 suspected and diagnostic Job bound to report", func() bool {
 		var n corev1.Node
 		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-node-1"}, &n); err != nil {
 			return false
 		}
-		var jobs batchv1.JobList
-		if err := k8sClient.List(c, &jobs, client.InNamespace(diagNS),
-			client.MatchingLabels{nodehealth.NodeLabel: "e2e-ne-node-1"}); err != nil {
+		if !nodehealth.HasTaint(&n, nodehealth.DefaultSuspectedTaintKey) {
 			return false
 		}
-		if nodehealth.HasTaint(&n, nodehealth.DefaultSuspectedTaintKey) && len(jobs.Items) == 1 {
-			diagJobName = jobs.Items[0].Name
-			return true
+		for _, repName := range []string{"e2e-ne-rep-a", "e2e-ne-rep-b"} {
+			var cur nhv1alpha1.NodeReport
+			if err := k8sClient.Get(c, types.NamespacedName{Name: repName}, &cur); err != nil {
+				continue
+			}
+			if cur.Status.Phase == nhv1alpha1.ReportPhaseDiagnosing && cur.Status.DiagnosticJob != "" {
+				ns, name, _ := strings.Cut(cur.Status.DiagnosticJob, "/")
+				if err := k8sClient.Get(c, types.NamespacedName{Namespace: ns, Name: name}, &diagJob); err == nil {
+					return true
+				}
+			}
 		}
 		return false
 	})
+	diagJobName := diagJob.Name
 
 	// 2. Simulate ImagePullBackOff on the diagnostic Pod -> Pod Watch triggers
 	// fast transition to Inconclusive while preserving suspected taint.
+	podLabels := map[string]string{
+		nodehealth.ManagedByLabel: nodehealth.ManagedByValue,
+		nodehealth.NodeLabel:      "e2e-ne-node-1",
+		"job-name":                diagJobName,
+	}
+	for k, v := range diagJob.Spec.Template.Labels {
+		podLabels[k] = v
+	}
+	podAnnotations := map[string]string{
+		nodehealth.NodeNameAnnotation: "e2e-ne-node-1",
+	}
+	for k, v := range diagJob.Spec.Template.Annotations {
+		podAnnotations[k] = v
+	}
 	imgPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      diagJobName + "-pod",
-			Namespace: diagNS,
-			Labels: map[string]string{
-				nodehealth.ManagedByLabel: nodehealth.ManagedByValue,
-				nodehealth.NodeLabel:      "e2e-ne-node-1",
-				"job-name":                diagJobName,
-			},
-			Annotations: map[string]string{
-				nodehealth.NodeNameAnnotation: "e2e-ne-node-1",
-			},
+			Name:        diagJobName + "-pod",
+			Namespace:   diagNS,
+			Labels:      podLabels,
+			Annotations: podAnnotations,
 		},
 		Spec: corev1.PodSpec{
 			NodeName:   "e2e-ne-node-1",

@@ -393,6 +393,10 @@ func (r *NodeReportReconciler) settleSiblingReports(
 			sib.Status.Phase.IsTerminal() || !sib.DeletionTimestamp.IsZero() {
 			continue
 		}
+		if settled.Status.Phase == nhv1alpha1.ReportPhaseInconclusive &&
+			sib.Spec.Severity == nhv1alpha1.SeverityConfirmed && sib.Spec.SkipDiagnostic {
+			continue
+		}
 		r.applySettledStatus(sib, settled, reason, now)
 		if err := r.Status().Update(ctx, sib); err != nil {
 			if apierrors.IsNotFound(err) {

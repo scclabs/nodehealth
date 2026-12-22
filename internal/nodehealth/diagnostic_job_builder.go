@@ -229,7 +229,8 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: jobLabels,
 					Annotations: map[string]string{
-						NodeNameAnnotation: report.Spec.NodeName,
+						NodeNameAnnotation:  report.Spec.NodeName,
+						ReportUIDAnnotation: string(report.UID),
 					},
 				},
 				Spec: corev1.PodSpec{

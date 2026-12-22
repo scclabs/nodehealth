@@ -815,7 +815,7 @@ func TestManualInterventionGuardAndRecoveryPaths(t *testing.T) {
 			NodeName:       testNode1,
 			Severity:       nhv1alpha1.SeverityConfirmed,
 			SkipDiagnostic: true,
-			Reason:         "HardwareFault",
+			Reason:         "ManualHardwareFault",
 		},
 	}
 
@@ -893,6 +893,49 @@ func TestManualInterventionGuardAndRecoveryPaths(t *testing.T) {
 	}
 	if len(notif.snapshot()) != 0 {
 		t.Fatalf("expected no duplicate webhook alert on re-entry block, got %+v", notif.snapshot())
+	}
+
+	// 2b. A Diagnosing report retrying after annotation write preserves the
+	// original failure reason and settles Pending siblings without double alerts.
+	repDiagRetry := &nhv1alpha1.NodeReport{
+		Name:              "nr-diag-retry",
+		CreationTimestamp: metav1.NewTime(now),
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: testNode1,
+			Severity: nhv1alpha1.SeveritySuspected,
+			TaskRef:  "ml/job-diag-retry",
+			Reason:   testNCCLReason,
+		},
+		Status: nhv1alpha1.NodeReportStatus{
+			Phase:         nhv1alpha1.ReportPhaseDiagnosing,
+			DiagnosticJob: defaultDiagNamespace + "/diag-nr-diag-retry",
+		},
+	}
+	repPendingSib := &nhv1alpha1.NodeReport{
+		Name:              "nr-pending-sib",
+		CreationTimestamp: metav1.NewTime(now),
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: testNode1,
+			Severity: nhv1alpha1.SeveritySuspected,
+			TaskRef:  "ml/job-pending-sib",
+			Reason:   testNCCLReason,
+		},
+		Status: nhv1alpha1.NodeReportStatus{
+			Phase: nhv1alpha1.ReportPhasePending,
+		},
+	}
+	if err := c.Create(context.Background(), repDiagRetry); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(context.Background(), repPendingSib); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: repDiagRetry.Name}); err != nil {
+		t.Fatal(err)
+	}
+	assertReportsInconclusive(t, c, []string{repDiagRetry.Name, repPendingSib.Name}, ReasonDiagnosticImagePullFailed)
+	if len(notif.snapshot()) != 0 {
+		t.Fatalf("expected no duplicate webhook alert on Diagnosing retry settlement, got %+v", notif.snapshot())
 	}
 
 	// 3. Confirmed + SkipDiagnostic penetrates the guard, escalates to unhealthy, and clears manual annotation.
@@ -985,7 +1028,7 @@ func TestVerifyAndPatrolInconclusiveHandling(t *testing.T) {
 			Spec: nhv1alpha1.NodeReportSpec{
 				NodeName: testNode1,
 				Action:   nhv1alpha1.ActionPatrol,
-				Reason:   "IdlePatrol",
+				Reason:   testPatrolReason,
 			},
 		}
 		c := fake.NewClientBuilder().WithScheme(s).WithObjects(node, rep).WithStatusSubresource(rep).Build()
@@ -1075,5 +1118,21 @@ func TestReportTrackerCountsInconclusiveAndPodPredicate(t *testing.T) {
 	}}
 	if !pred.Update(event.UpdateEvent{ObjectOld: p1, ObjectNew: p2}) {
 		t.Fatal("expected ImagePullBackOff transition to trigger diagnostic Pod predicate")
+	}
+
+	// Verify mapDiagnosticPodToReports falls back to ReportUIDAnnotation / ReportLabel
+	// when the NodeReport informer cache has not yet reflected Status.DiagnosticJob.
+	s := testScheme(t)
+	unboundRep := &nhv1alpha1.NodeReport{
+		Name: "nr-pod-fallback",
+		UID:  types.UID("uid-pod-fallback"),
+		Spec: nhv1alpha1.NodeReportSpec{NodeName: testNode1, Reason: testNCCLReason},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(unboundRep).Build()
+	r := &NodeReportReconciler{Client: c, Scheme: s}
+	p2.Annotations[ReportUIDAnnotation] = string(unboundRep.UID)
+	reqs := r.mapDiagnosticPodToReports(context.Background(), p2)
+	if len(reqs) != 1 || reqs[0].Name != unboundRep.Name {
+		t.Fatalf("expected Pod fallback mapping to %s, got %+v", unboundRep.Name, reqs)
 	}
 }
