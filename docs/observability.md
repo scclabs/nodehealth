@@ -5,7 +5,7 @@
 - **安全指标端点**：Helm Chart 默认在 `:8443` 暴露受 `TokenReview` / `SubjectAccessReview` 保护的 HTTPS Prometheus 指标（直接运行二进制时 `--metrics-bind-address` 默认为 `0` 关闭），并支持通过 `--metrics-cert-dir`（Helm：`metrics.tls.secretName`）挂载正式 CA 签发证书。
 - **真实缓存同步就绪探针**：`/readyz` 在 Informer Cache 完成首次同步前返回 `503`，同步完成后返回 `200`（多副本选主场景下主备副本均会同步缓存并独立就绪）。
 - **`ServiceMonitor`**：通过 `metrics.serviceMonitor.enabled=true` 启用，支持自定义 `interval`、`scrapeTimeout`、`scheme`、`bearerTokenFile`、`additionalLabels` 及 `metrics.serviceMonitor.tlsConfig`（生产环境推荐配置 `caFile` 与 `serverName` 进行完整 TLS 校验）。
-- **`PrometheusRule`**：通过 `metrics.prometheusRule.enabled=true` 启用，内置 11 条生产告警规则：
+- **`PrometheusRule`**：通过 `metrics.prometheusRule.enabled=true` 启用，内置 12 条生产告警规则：
   - `NodeHealthBudgetBlocked`（`critical`）：过去 15 分钟内触发总爆炸半径熔断拦截（`scope="total"`）
   - `NodeHealthSuspectedBudgetBlocked`（`warning`）：过去 15 分钟内触发 L2 疑似子配额上限拦截（`scope="suspected"`，剩余池额度为 L1/确诊故障预留）
   - `NodeHealthQuarantineBudgetNearLimit`（`warning`）：任意节点池（按 `pool` 独立计算）隔离节点数持续达到该池预算上限的 80%
@@ -17,6 +17,7 @@
   - `NodeHealthWebhookDrops`（`warning`）：15 分钟内存在因队列满被丢弃的 Webhook 通知
   - `NodeHealthWebhookCircuitOpen`（`warning`）：Webhook 连续投递失败导致熔断器持续打开超过 5 分钟
   - `NodeHealthPolicyInvalid`（`warning`）：存在编译失败或违反安全上限的无效 `NodeHealthPolicy`
+  - `NodeHealthStandbyDepleted`（`warning`）：15 分钟内存在确诊故障节点未能匹配到可用热备节点进行定向补位
 - **Grafana Dashboard**：内置看板 JSON 位于 [charts/nodehealth/dashboards/nodehealth-overview.json](../charts/nodehealth/dashboards/nodehealth-overview.json)，可通过 `metrics.grafanaDashboard.enabled=true` 渲染为带 `grafana_dashboard: "1"` 标签的 `ConfigMap`。
 - **`PodDisruptionBudget`**：通过 `podDisruptionBudget.enabled=true` 启用（默认 `minAvailable: 1`），保障多副本部署时的滚动更新与节点维护可用性。
 
@@ -50,6 +51,11 @@
 | `nodehealth_drains_total` | Counter | `result` | 安全驱逐执行结果计数 |
 | `nodehealth_drain_evictions_total` | Counter | `result` | 安全驱逐过程中 Pod Eviction 结果计数 |
 | `nodehealth_event_bridge_events_total` | Counter | `result,reason` | `SuspectedNodeFault` 事件桥接器处理结果计数（`created\|deduplicated\|skipped\|error`） |
+| `nodehealth_standby_nodes` | Gauge | `gpu_type,topology` | 按机型与拓扑域统计的当前健康可用热备节点数 |
+| `nodehealth_reserved_nodes` | Gauge | `gpu_type,topology` | 按机型与拓扑域统计的当前处于定向补位留机状态的备机数 |
+| `nodehealth_failover_allocations_total` | Counter | `result` | 确诊故障节点触发备机定向分配结果计数（`allocated\|no_standby\|no_victim\|conflict_exhausted`） |
+| `nodehealth_failover_reservations_total` | Counter | `outcome` | 备机定向留机租约核销结果计数（`claimed\|expired\|aborted`） |
+| `nodehealth_failover_claim_seconds` | Histogram | `gpu_type` | 备机定向留机到故障 Workload 成功绑定认领的耗时分布（秒） |
 | `nodehealth_webhook_events_total` | Counter | `event,result` | Webhook 告警事件投递结果计数 |
 | `nodehealth_webhook_dropped_total` | Counter | `event` | 因异步队列饱和而被丢弃的 Webhook 事件计数 |
 

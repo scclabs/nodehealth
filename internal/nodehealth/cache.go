@@ -21,6 +21,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
@@ -246,6 +247,78 @@ func TransformPodForCache(obj any) (any, error) {
 		ContainerStatuses:     compactContainerStatuses(pod.Status.ContainerStatuses),
 	}
 	return pod, nil
+}
+
+// NewFailoverPodTransform returns a Pod cache transform used when standby failover is
+// enabled across the cluster: controller-owned diagnostic Pods retain full compact
+// diagnostic status via TransformPodForCache, while all other workload Pods are stripped
+// down to an ultra-compact shell (~300 B) containing only Name, Namespace, UID,
+// CreationTimestamp, OwnerReferences, failover/owner Labels, Spec.NodeName, summed
+// target resource units, and Status.Phase.
+func NewFailoverPodTransform(diagNamespace string, stableOwnerLabelKeys, targetResources []string) func(any) (any, error) {
+	keptLabelKeys := make(map[string]struct{}, len(stableOwnerLabelKeys)+2)
+	keptLabelKeys[FailoverEligibleLabel] = struct{}{}
+	keptLabelKeys[ManagedByLabel] = struct{}{}
+	for _, k := range stableOwnerLabelKeys {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			keptLabelKeys[trimmed] = struct{}{}
+		}
+	}
+	var canonicalRes corev1.ResourceName
+	for _, r := range targetResources {
+		if trimmed := strings.TrimSpace(r); trimmed != "" && trimmed != failoverWildcardResource {
+			canonicalRes = corev1.ResourceName(trimmed)
+			break
+		}
+	}
+	if canonicalRes == "" {
+		canonicalRes = corev1.ResourceName(DefaultAcceleratorResource)
+	}
+
+	return func(obj any) (any, error) {
+		pod, ok := obj.(*corev1.Pod)
+		if !ok {
+			return TransformStripHeavyMetadata(obj)
+		}
+		if pod.Namespace == diagNamespace && pod.Labels[ManagedByLabel] == ManagedByValue {
+			return TransformPodForCache(pod)
+		}
+		units := PodTargetResourceUnits(pod, targetResources)
+		nodeName := pod.Spec.NodeName
+		phase := pod.Status.Phase
+
+		pod.ManagedFields = nil
+		pod.Annotations = nil
+		pod.Finalizers = nil
+		if len(pod.Labels) > 0 {
+			var kept map[string]string
+			for k, v := range pod.Labels {
+				if _, keep := keptLabelKeys[k]; keep {
+					if kept == nil {
+						kept = make(map[string]string, 2)
+					}
+					kept[k] = v
+				}
+			}
+			pod.Labels = kept
+		}
+		var containers []corev1.Container
+		if units > 0 {
+			qty := *resource.NewQuantity(units, resource.DecimalSI)
+			containers = []corev1.Container{{
+				Name: "r",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{canonicalRes: qty},
+				},
+			}}
+		}
+		pod.Spec = corev1.PodSpec{
+			NodeName:   nodeName,
+			Containers: containers,
+		}
+		pod.Status = corev1.PodStatus{Phase: phase}
+		return pod, nil
+	}
 }
 
 // TransformEventForCache strips unused metadata from cached events.k8s.io/v1

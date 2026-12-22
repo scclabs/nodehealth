@@ -61,6 +61,10 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 		--set controller.eventBridge.allowedKinds="TrainTask" \
 		--set controller.eventBridge.allowedNamespaces="ml" \
 		--set controller.eventBridge.maxAge="15m" \
+		--set controller.failover.enabled=true \
+		--set controller.failover.standbyTargetPerTopology=2 \
+		--set controller.failover.webhook.enabled=true \
+		--set controller.failover.webhook.certManager.enabled=true \
 		--set controller.diagnosticRuntimeClassName=nvidia \
 		--set controller.allowedDiagnosticHostPathPrefixes="/mnt/diag-storage" \
 		--set controller.diagnosticRunAsNonRoot=true \
@@ -81,6 +85,10 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 		--set metrics.serviceMonitor.enabled=true \
 		--set metrics.prometheusRule.enabled=true \
 		--set metrics.grafanaDashboard.enabled=true >/dev/null
+	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
+		--set controller.failover.enabled=true \
+		--set controller.failover.webhook.enabled=true \
+		--set controller.failover.webhook.certManager.enabled=false >/dev/null
 
 .PHONY: helm-package
 helm-package: helm-lint ## Package the nodehealth chart into dist/.

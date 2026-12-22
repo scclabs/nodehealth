@@ -120,6 +120,7 @@ type ResolvedPolicy struct {
 	DiagnosticCooldown        time.Duration
 	FlappingWindow            time.Duration
 	MaxDiagnosticsPerWindow   int
+	StandbyTargetPerTopology  int
 	DefaultProfile            DiagnosticProfileConfig
 	Profiles                  []DiagnosticProfileConfig
 }

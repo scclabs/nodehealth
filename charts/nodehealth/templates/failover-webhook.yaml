@@ -1,0 +1,129 @@
+{{- if and .Values.controller.failover .Values.controller.failover.webhook .Values.controller.failover.webhook.enabled }}
+{{- $wh := .Values.controller.failover.webhook }}
+{{- $cm := $wh.certManager | default dict }}
+{{- $svcName := printf "%s-nodehealth-webhook" .Release.Name }}
+{{- $certName := $wh.secretName | default (printf "%s-nodehealth-failover-webhook-cert" .Release.Name) }}
+{{- $dnsNames := list $svcName (printf "%s.%s" $svcName .Release.Namespace) (printf "%s.%s.svc" $svcName .Release.Namespace) (printf "%s.%s.svc.cluster.local" $svcName .Release.Namespace) }}
+{{- $caBundle := "" }}
+{{- if $cm.enabled }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $certName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: nodehealth
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  secretName: {{ $certName }}
+  duration: 8760h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages:
+    - server auth
+  dnsNames:
+    {{- range $dnsNames }}
+    - {{ . }}
+    {{- end }}
+  issuerRef:
+    {{- toYaml $cm.issuerRef | nindent 4 }}
+---
+{{- else if not $wh.secretName }}
+{{- $ca := genCA (printf "%s-nodehealth-failover-ca" .Release.Name) 3650 }}
+{{- $cert := genSignedCert $svcName nil $dnsNames 3650 $ca }}
+{{- $caBundle = $ca.Cert | b64enc }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $certName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: nodehealth
+    app.kubernetes.io/instance: {{ .Release.Name }}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $cert.Cert | b64enc }}
+  tls.key: {{ $cert.Key | b64enc }}
+  ca.crt: {{ $caBundle }}
+---
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ printf "%s-nodehealth-failover" .Release.Name | trunc 63 | trimSuffix "-" }}
+  labels:
+    app.kubernetes.io/name: nodehealth
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  {{- if $cm.enabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ $certName }}
+  {{- end }}
+webhooks:
+  - name: failover-toleration.nodehealth.scclabs.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Ignore
+    reinvocationPolicy: IfNeeded
+    timeoutSeconds: {{ default 2 $wh.timeoutSeconds }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - {{ .Release.Namespace }}
+    clientConfig:
+      {{- if $caBundle }}
+      caBundle: {{ $caBundle }}
+      {{- end }}
+      service:
+        name: {{ $svcName }}
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-v1-pod
+        port: 443
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+        scope: Namespaced
+  - name: failover-template.nodehealth.scclabs.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Ignore
+    reinvocationPolicy: IfNeeded
+    timeoutSeconds: {{ default 2 $wh.timeoutSeconds }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - {{ .Release.Namespace }}
+    clientConfig:
+      {{- if $caBundle }}
+      caBundle: {{ $caBundle }}
+      {{- end }}
+      service:
+        name: {{ $svcName }}
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-failover-template
+        port: 443
+    rules:
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["jobs"]
+        scope: Namespaced
+      - apiGroups: ["jobset.x-k8s.io"]
+        apiVersions: ["v1alpha2"]
+        operations: ["CREATE"]
+        resources: ["jobsets"]
+        scope: Namespaced
+{{- end }}

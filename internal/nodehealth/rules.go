@@ -220,6 +220,8 @@ func ClearQuarantineAnnotations(node *corev1.Node) bool {
 		QuarantineSourceAnnotation,
 		QuarantinedAtAnnotation,
 		ManualInterventionAnnotation,
+		FailoverVictimAnnotation,
+		FailoverAllocatedAnnotation,
 	} {
 		if _, exists := node.Annotations[key]; exists {
 			delete(node.Annotations, key)

@@ -31,8 +31,9 @@ import (
 )
 
 const (
-	labelResult = "result"
-	labelReason = "reason"
+	labelResult  = "result"
+	labelReason  = "reason"
+	labelGPUType = "gpu_type"
 
 	// ReasonOther is the fallback metric label value used when a reason is empty
 	// or exceeds the dynamic cardinality cap.
@@ -225,6 +226,25 @@ var (
 		Help: "Total number of SuspectedNodeFault Kubernetes Events processed by the event bridge by result and reason.",
 	}, []string{labelResult, labelReason})
 
+	// FailoverAllocationsTotal counts standby node allocation attempts for confirmed unhealthy nodes.
+	FailoverAllocationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nodehealth_failover_allocations_total",
+		Help: "Total number of standby failover allocation attempts partitioned by result.",
+	}, []string{labelResult})
+
+	// FailoverReservationsTotal counts standby reservation resolution outcomes (claimed, expired, aborted).
+	FailoverReservationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nodehealth_failover_reservations_total",
+		Help: "Total number of standby node reservation outcomes partitioned by outcome.",
+	}, []string{"outcome"})
+
+	// FailoverClaimSeconds observes elapsed seconds from standby reservation to workload pod claim.
+	FailoverClaimSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "nodehealth_failover_claim_seconds",
+		Help:    "Elapsed seconds between reserving a standby node and the recovering workload claiming it.",
+		Buckets: []float64{5, 15, 30, 60, 120, 300, 600},
+	}, []string{labelGPUType})
+
 	registerOnce sync.Once
 )
 
@@ -277,6 +297,19 @@ type WebhookStatsProvider interface {
 	WebhookCircuitOpen() bool
 }
 
+// FailoverBucketSnapshot holds live healthy standby and reserved node counts for one hardware/topology bucket.
+type FailoverBucketSnapshot struct {
+	GPUType  string
+	Topology string
+	Standby  int
+	Reserved int
+}
+
+// FailoverStatsProvider exposes live standby and reserved node counts per hardware/topology bucket.
+type FailoverStatsProvider interface {
+	FailoverSnapshots() []FailoverBucketSnapshot
+}
+
 // ReportStatsProvider returns point-in-time NodeReport counts per phase in
 // lock-free O(1) without allocating a map.
 type ReportStatsProvider interface {
@@ -298,6 +331,9 @@ func RegisteredMetricNames() []string {
 		"nodehealth_drain_evictions_total",
 		"nodehealth_drains_total",
 		"nodehealth_event_bridge_events_total",
+		"nodehealth_failover_allocations_total",
+		"nodehealth_failover_claim_seconds",
+		"nodehealth_failover_reservations_total",
 		"nodehealth_node_flapping_total",
 		"nodehealth_policies_invalid",
 		"nodehealth_pool_budget_limit",
@@ -309,6 +345,8 @@ func RegisteredMetricNames() []string {
 		"nodehealth_quarantined_nodes",
 		"nodehealth_reports",
 		"nodehealth_reports_gc_total",
+		"nodehealth_reserved_nodes",
+		"nodehealth_standby_nodes",
 		"nodehealth_webhook_circuit_open",
 		"nodehealth_webhook_dropped_total",
 		"nodehealth_webhook_events_total",
@@ -335,6 +373,13 @@ func WithWebhookStats(p WebhookStatsProvider) CollectorOption {
 	}
 }
 
+// WithFailoverStats attaches a FailoverStatsProvider to the live Collector.
+func WithFailoverStats(p FailoverStatsProvider) CollectorOption {
+	return func(c *Collector) {
+		c.FailoverStats = p
+	}
+}
+
 // Register registers counters, build metadata, and the live node/report collector
 // on the controller-runtime Prometheus registry.
 func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider, opts ...CollectorOption) {
@@ -355,6 +400,9 @@ func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider, opts
 			WebhookEventsTotal,
 			WebhookDroppedTotal,
 			EventBridgeEventsTotal,
+			FailoverAllocationsTotal,
+			FailoverReservationsTotal,
+			FailoverClaimSeconds,
 		)
 		collector := &Collector{
 			NodeStats:   nodeStats,
@@ -366,7 +414,8 @@ func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider, opts
 			}
 		}
 		if collector.NodeStats != nil || collector.ReportStats != nil ||
-			collector.DrainStats != nil || collector.WebhookStats != nil {
+			collector.DrainStats != nil || collector.WebhookStats != nil ||
+			collector.FailoverStats != nil {
 			ctrlmetrics.Registry.MustRegister(collector)
 		}
 	})
@@ -442,16 +491,27 @@ var (
 		"Whether the outbound webhook circuit breaker is currently open (1) or closed/probing (0).",
 		nil, nil,
 	)
+	standbyNodesDesc = prometheus.NewDesc(
+		"nodehealth_standby_nodes",
+		"Current number of healthy available standby nodes by GPU type and topology.",
+		[]string{labelGPUType, "topology"}, nil,
+	)
+	reservedNodesDesc = prometheus.NewDesc(
+		"nodehealth_reserved_nodes",
+		"Current number of standby nodes currently reserved for recovering workloads by GPU type and topology.",
+		[]string{labelGPUType, "topology"}, nil,
+	)
 )
 
 const labelPool = "pool"
 
 // Collector emits point-in-time gauges from O(1) trackers.
 type Collector struct {
-	NodeStats    NodeStatsProvider
-	ReportStats  ReportStatsProvider
-	DrainStats   DrainStatsProvider
-	WebhookStats WebhookStatsProvider
+	NodeStats     NodeStatsProvider
+	ReportStats   ReportStatsProvider
+	DrainStats    DrainStatsProvider
+	WebhookStats  WebhookStatsProvider
+	FailoverStats FailoverStatsProvider
 }
 
 // Describe implements prometheus.Collector.
@@ -468,6 +528,8 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- activeDrainsDesc
 	ch <- webhookQueueLengthDesc
 	ch <- webhookCircuitOpenDesc
+	ch <- standbyNodesDesc
+	ch <- reservedNodesDesc
 }
 
 // Collect implements prometheus.Collector.
@@ -518,4 +580,11 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	}
 	ch <- prometheus.MustNewConstMetric(webhookQueueLengthDesc, prometheus.GaugeValue, float64(queueLen))
 	ch <- prometheus.MustNewConstMetric(webhookCircuitOpenDesc, prometheus.GaugeValue, circuitOpen)
+
+	if c.FailoverStats != nil {
+		for _, fs := range c.FailoverStats.FailoverSnapshots() {
+			ch <- prometheus.MustNewConstMetric(standbyNodesDesc, prometheus.GaugeValue, float64(fs.Standby), fs.GPUType, fs.Topology)
+			ch <- prometheus.MustNewConstMetric(reservedNodesDesc, prometheus.GaugeValue, float64(fs.Reserved), fs.GPUType, fs.Topology)
+		}
+	}
 }

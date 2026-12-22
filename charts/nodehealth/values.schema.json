@@ -203,6 +203,51 @@
             "maxAge": { "type": "string" }
           }
         },
+        "failover": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "standbyTaintKey": { "type": "string" },
+            "reservedTaintKey": { "type": "string" },
+            "reservationTTL": { "type": "string" },
+            "victimRetentionWindow": { "type": "string" },
+            "targetResources": { "type": "string" },
+            "stableOwnerLabels": { "type": "string" },
+            "matchNodeLabels": { "type": "string" },
+            "topologyLabels": { "type": "string" },
+            "allowCrossTopologyFallback": { "type": "boolean" },
+            "standbyTargetPerTopology": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "webhook": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 30 },
+                "certDir": { "type": "string" },
+                "certName": { "type": "string" },
+                "keyName": { "type": "string" },
+                "secretName": { "type": "string" },
+                "certManager": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": { "type": "boolean" },
+                    "issuerRef": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "name": { "type": "string" },
+                        "kind": { "type": "string" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "webhook": {
           "type": "object",
           "additionalProperties": false,

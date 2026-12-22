@@ -16,3 +16,22 @@ spec:
     app.kubernetes.io/name: nodehealth
     app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+{{- if and .Values.controller.failover .Values.controller.failover.webhook .Values.controller.failover.webhook.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-nodehealth-webhook
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: nodehealth
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  ports:
+    - name: webhook
+      port: 443
+      targetPort: webhook
+  selector:
+    app.kubernetes.io/name: nodehealth
+    app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}

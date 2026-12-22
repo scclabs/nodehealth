@@ -223,6 +223,14 @@ func (s stubWebhookStats) WebhookCircuitOpen() bool {
 	return s.circuitOpen
 }
 
+type stubFailoverStats struct {
+	snapshots []FailoverBucketSnapshot
+}
+
+func (s stubFailoverStats) FailoverSnapshots() []FailoverBucketSnapshot {
+	return s.snapshots
+}
+
 type stubReportStats struct {
 	counts map[nhv1alpha1.NodeReportPhase]int
 	calls  int
@@ -264,6 +272,9 @@ func TestRegisteredMetricNames(t *testing.T) {
 	WebhookEventsTotal.WithLabelValues("quarantined", "ok").Add(0)
 	WebhookDroppedTotal.WithLabelValues("quarantined").Add(0)
 	EventBridgeEventsTotal.WithLabelValues("created", "created").Add(0)
+	FailoverAllocationsTotal.WithLabelValues("allocated").Add(0)
+	FailoverReservationsTotal.WithLabelValues("claimed").Add(0)
+	FailoverClaimSeconds.WithLabelValues("RTX-5090").Observe(0)
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(
@@ -281,6 +292,9 @@ func TestRegisteredMetricNames(t *testing.T) {
 		WebhookEventsTotal,
 		WebhookDroppedTotal,
 		EventBridgeEventsTotal,
+		FailoverAllocationsTotal,
+		FailoverReservationsTotal,
+		FailoverClaimSeconds,
 		&Collector{
 			NodeStats: stubNodeStats{
 				unhealthy:       1,
@@ -302,6 +316,14 @@ func TestRegisteredMetricNames(t *testing.T) {
 			},
 			DrainStats:   stubDrainStats{active: 1},
 			WebhookStats: stubWebhookStats{queueLen: 3, circuitOpen: true},
+			FailoverStats: stubFailoverStats{
+				snapshots: []FailoverBucketSnapshot{{
+					GPUType:  "RTX-5090",
+					Topology: "su1",
+					Standby:  2,
+					Reserved: 1,
+				}},
+			},
 		},
 	)
 

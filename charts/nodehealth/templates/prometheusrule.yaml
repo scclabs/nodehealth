@@ -102,4 +102,12 @@ spec:
           annotations:
             summary: One or more NodeHealthPolicies failed compilation or security validation
             description: Check NodeHealthPolicy status conditions for InvalidSpec or SecurityPolicyViolation details.
+        - alert: NodeHealthStandbyDepleted
+          expr: increase(nodehealth_failover_allocations_total{result="no_standby"}[15m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: NodeHealth has no matching standby node for failover replacement
+            description: One or more confirmed unhealthy nodes could not reserve a matching standby replacement node in the last 15 minutes.
 {{- end }}

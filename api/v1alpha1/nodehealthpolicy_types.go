@@ -331,6 +331,17 @@ type DiagnosticsSpec struct {
 	Profiles []DiagnosticProfile `json:"profiles,omitempty"`
 }
 
+// FailoverSpec configures per-pool standby failover replenishment settings.
+type FailoverSpec struct {
+	// StandbyTargetPerTopology is the target number of standby (plus active
+	// reserved) nodes maintained per matching hardware/topology bucket when
+	// verified nodes recover from unhealthy quarantine (0 disables automatic refill).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	StandbyTargetPerTopology *int32 `json:"standbyTargetPerTopology,omitempty"`
+}
+
 // NodeHealthPolicySpec defines health isolation, budget, cooldown, and diagnostic
 // settings for a selected pool of nodes.
 type NodeHealthPolicySpec struct {
@@ -389,6 +400,10 @@ type NodeHealthPolicySpec struct {
 	// Diagnostics configures active diagnostic benchmark profiles for this pool.
 	// +optional
 	Diagnostics *DiagnosticsSpec `json:"diagnostics,omitempty"`
+
+	// Failover configures per-pool standby node failover and replenishment settings.
+	// +optional
+	Failover *FailoverSpec `json:"failover,omitempty"`
 }
 
 // NodeHealthPolicyStatus reports the live pool size and quarantine budget usage.

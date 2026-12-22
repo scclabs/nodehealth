@@ -454,6 +454,20 @@ spec:
                   mutating Node taints or launching diagnostic Jobs. Global --dry-run=true
                   always takes precedence and cannot be overridden to false by a policy.
                 type: boolean
+              failover:
+                description: Failover configures per-pool standby node failover and
+                  replenishment settings.
+                properties:
+                  standbyTargetPerTopology:
+                    description: |-
+                      StandbyTargetPerTopology is the target number of standby (plus active
+                      reserved) nodes maintained per matching hardware/topology bucket when
+                      verified nodes recover from unhealthy quarantine (0 disables automatic refill).
+                    format: int32
+                    maximum: 100
+                    minimum: 0
+                    type: integer
+                type: object
               nodeSelector:
                 description: NodeSelector selects the Kubernetes Nodes governed by
                   this policy.

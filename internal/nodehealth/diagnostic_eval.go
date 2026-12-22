@@ -74,13 +74,30 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 
 	if isVerify {
 		if passed {
+			refillStandby := false
+			if r.StandbyRefill != nil && eff.StandbyTargetPerTopology > 0 {
+				var refillErr error
+				refillStandby, refillErr = r.StandbyRefill.ShouldRefillStandby(ctx, node, eff.StandbyTargetPerTopology)
+				if refillErr != nil {
+					return ctrl.Result{}, refillErr
+				}
+			}
 			orig := node.DeepCopy()
 			RemoveTaint(node, r.unhealthyKey())
 			RemoveTaint(node, r.suspectedKey())
 			ClearQuarantineAnnotations(node)
 			RecordDiagnosticClear(node, now, eff.FlappingWindow, max(eff.MaxDiagnosticsPerWindow, 10))
+			if refillStandby {
+				EnsureTaint(node, r.standbyKey(), TaintValueTrue)
+			}
 			if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 				return ctrl.Result{}, err
+			}
+			if refillStandby {
+				log.FromContext(ctx).Info("Refilled verified Node into standby pool",
+					"node", node.Name, "policy", eff.PolicyName, "standbyTarget", eff.StandbyTargetPerTopology)
+				r.event(report, corev1.EventTypeNormal, "StandbyNodeRefilled",
+					fmt.Sprintf("verified node %s returned to standby pool (%s=true)", node.Name, r.standbyKey()))
 			}
 			metrics.RecordQuarantineAction("L3", "clear_taint", report.Spec.Reason, false)
 			metrics.DiagnosticsTotal.WithLabelValues("cleared").Inc()
@@ -162,7 +179,8 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "AlreadyUnhealthy", msg, now, true)
 	}
 
-	if err := r.escalateNode(ctx, node, report.Spec.Reason, "L3/nodereport/"+report.Name, now); err != nil {
+	victimID := r.resolveReportVictimID(report, node, now)
+	if err := r.escalateNodeWithVictim(ctx, node, report.Spec.Reason, "L3/nodereport/"+report.Name, victimID, now); err != nil {
 		return ctrl.Result{}, err
 	}
 	metrics.RecordQuarantineAction("L3", "escalate_unhealthy", report.Spec.Reason, false)

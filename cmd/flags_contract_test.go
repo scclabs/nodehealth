@@ -377,6 +377,67 @@ func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
 	}
 }
 
+func TestBuildManagerOptionsFailoverPodCacheAndWebhook(t *testing.T) {
+	fs := flag.NewFlagSet("nodehealth", flag.ContinueOnError)
+	var cfg managerConfig
+	registerFlags(fs, &cfg)
+
+	cfg.enableFailover = true
+	cfg.enableFailoverWebhook = true
+	parsed, err := validateAndParseConfig(cfg)
+	if err != nil {
+		t.Fatalf("validateAndParseConfig: %v", err)
+	}
+
+	failoverOpts := buildManagerOptions(cfg, parsed.shardSel, parsed.shard)
+	if failoverOpts.WebhookServer == nil {
+		t.Fatal("expected WebhookServer configured when enableFailoverWebhook=true")
+	}
+	for obj, byObj := range failoverOpts.Cache.ByObject {
+		if _, isPod := obj.(*corev1.Pod); isPod {
+			if len(byObj.Namespaces) != 0 || byObj.Label != nil {
+				t.Fatalf("expected cluster-wide Pod cache with compact transform when enableFailover=true, got %+v", byObj)
+			}
+			if byObj.Transform == nil {
+				t.Fatal("expected failover Pod cache transform configured")
+			}
+		}
+	}
+}
+
+func TestFailoverFlagValidation(t *testing.T) {
+	fs := flag.NewFlagSet("nodehealth", flag.ContinueOnError)
+	var cfg managerConfig
+	registerFlags(fs, &cfg)
+
+	badDupStandby := cfg
+	badDupStandby.standbyTaintKey = badDupStandby.unhealthyTaintKey
+	if _, err := validateAndParseConfig(badDupStandby); err == nil {
+		t.Fatal("expected error when standby-taint-key equals unhealthy-taint-key")
+	}
+	badDupReserved := cfg
+	badDupReserved.reservedTaintKey = badDupReserved.standbyTaintKey
+	if _, err := validateAndParseConfig(badDupReserved); err == nil {
+		t.Fatal("expected error when reserved-taint-key equals standby-taint-key")
+	}
+	badTTL := cfg
+	badTTL.failoverReservationTTL = 0
+	if _, err := validateAndParseConfig(badTTL); err == nil {
+		t.Fatal("expected error for zero failover-reservation-ttl")
+	}
+	badTarget := cfg
+	badTarget.failoverStandbyTargetPerTopo = 101
+	if _, err := validateAndParseConfig(badTarget); err == nil {
+		t.Fatal("expected error for failover-standby-target-per-topology > 100")
+	}
+	badPort := cfg
+	badPort.enableFailoverWebhook = true
+	badPort.failoverWebhookPort = 0
+	if _, err := validateAndParseConfig(badPort); err == nil {
+		t.Fatal("expected error for invalid failover-webhook-port when webhook enabled")
+	}
+}
+
 func extractContainerArgsBlock(content string) string {
 	lines := strings.Split(content, "\n")
 	var (
@@ -668,6 +729,7 @@ func TestCRDTypesDocumentedInReference(t *testing.T) {
 		reflect.TypeFor[nhv1alpha1.DiagnosticsSpec](),
 		reflect.TypeFor[nhv1alpha1.DiagnosticProfile](),
 		reflect.TypeFor[nhv1alpha1.MetricRule](),
+		reflect.TypeFor[nhv1alpha1.FailoverSpec](),
 		reflect.TypeFor[nhv1alpha1.NodeHealthPolicyStatus](),
 	}
 	for _, rt := range crdTypes {

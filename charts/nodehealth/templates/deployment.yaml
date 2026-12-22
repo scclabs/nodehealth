@@ -174,6 +174,24 @@ spec:
             {{- else }}
             - --enable-event-bridge=false
             {{- end }}
+            {{- $fo := .Values.controller.failover | default dict }}
+            {{- $fowh := $fo.webhook | default dict }}
+            - --enable-failover={{ default false $fo.enabled }}
+            - --standby-taint-key={{ default "scclabs.dev/standby" $fo.standbyTaintKey }}
+            - --reserved-taint-key={{ default "scclabs.dev/reserved-for" $fo.reservedTaintKey }}
+            - --failover-reservation-ttl={{ default "10m" $fo.reservationTTL }}
+            - --failover-victim-retention={{ default "10m" $fo.victimRetentionWindow }}
+            - --failover-target-resources={{ default "nvidia.com/gpu,amd.com/gpu,huawei.com/Ascend910" $fo.targetResources }}
+            - --failover-stable-owner-labels={{ default "training.scclabs.dev/task,jobset.sigs.k8s.io/jobset-name,leaderworkerset.sigs.k8s.io/name,ray.io/cluster,training.kubeflow.org/job-name" $fo.stableOwnerLabels }}
+            - --failover-match-node-labels={{ default "nvidia.com/gpu.product" $fo.matchNodeLabels }}
+            - --failover-topology-labels={{ default "topology.kubernetes.io/zone" $fo.topologyLabels }}
+            - --failover-allow-cross-topology={{ default false $fo.allowCrossTopologyFallback }}
+            - --failover-standby-target-per-topology={{ default 0 $fo.standbyTargetPerTopology }}
+            - --enable-failover-webhook={{ default false $fowh.enabled }}
+            - --failover-webhook-port={{ default 9443 $fowh.port }}
+            - --failover-webhook-cert-dir={{ default "/tmp/k8s-webhook-server/serving-certs" $fowh.certDir }}
+            - --failover-webhook-cert-name={{ default "tls.crt" $fowh.certName }}
+            - --failover-webhook-key-name={{ default "tls.key" $fowh.keyName }}
             {{- if and .Values.controller.webhook .Values.controller.webhook.url }}
             - {{ printf "--webhook-url=%s" .Values.controller.webhook.url | quote }}
             - --webhook-allow-http={{ default false .Values.controller.webhook.allowHTTP }}
@@ -197,9 +215,18 @@ spec:
             - name: metrics
               containerPort: {{ .Values.metrics.port }}
             {{- end }}
+            {{- if and .Values.controller.failover .Values.controller.failover.webhook .Values.controller.failover.webhook.enabled }}
+            - name: webhook
+              containerPort: {{ default 9443 .Values.controller.failover.webhook.port }}
+            {{- end }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if and .Values.controller.failover .Values.controller.failover.webhook .Values.controller.failover.webhook.enabled }}
+            - name: failover-webhook-certs
+              mountPath: {{ default "/tmp/k8s-webhook-server/serving-certs" .Values.controller.failover.webhook.certDir }}
+              readOnly: true
+            {{- end }}
             {{- if and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.tls .Values.metrics.tls.secretName }}
             - name: metrics-certs
               mountPath: /etc/nodehealth/metrics-certs
@@ -238,6 +265,12 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
+        {{- if and .Values.controller.failover .Values.controller.failover.webhook .Values.controller.failover.webhook.enabled }}
+        - name: failover-webhook-certs
+          secret:
+            secretName: {{ .Values.controller.failover.webhook.secretName | default (printf "%s-nodehealth-failover-webhook-cert" .Release.Name) }}
+            defaultMode: 292
+        {{- end }}
         {{- if and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.tls .Values.metrics.tls.secretName }}
         - name: metrics-certs
           secret:

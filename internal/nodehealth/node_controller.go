@@ -83,6 +83,10 @@ type NodeConditionReconciler struct {
 	// Notifier optionally dispatches asynchronous webhook notifications.
 	Notifier notify.Notifier
 
+	// VictimTracker optionally snapshots the primary workload failover ID onto
+	// quarantined Nodes when L1 applies the permanent unhealthy taint.
+	VictimTracker *NodeVictimTracker
+
 	// Now returns the current time; defaults to time.Now when nil.
 	Now func() time.Time
 
@@ -213,6 +217,15 @@ func (r *NodeConditionReconciler) reconcileUnhealthy(
 	taintChanged := EnsureTaint(node, taintKey, TaintValueTrue)
 	annChanged := SetQuarantineAnnotations(node, fmt.Sprintf("%s=%s", rule.Type, rule.UnhealthyStatus), "L1/condition", now)
 	clearedManual := ClearManualInterventionAnnotation(node)
+	if r.VictimTracker != nil && node.Annotations[FailoverVictimAnnotation] == "" {
+		if victimID, ok := r.VictimTracker.VictimForNode(node.Name, now); ok && victimID != "" {
+			if node.Annotations == nil {
+				node.Annotations = make(map[string]string, 1)
+			}
+			node.Annotations[FailoverVictimAnnotation] = victimID
+			annChanged = true
+		}
+	}
 	if taintChanged || annChanged || clearedManual {
 		if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 			eff.Budget.ReleaseReservation(node.Name)

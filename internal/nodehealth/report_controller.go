@@ -147,11 +147,21 @@ type NodeReportReconciler struct {
 	Shard ShardConfig
 
 	// Global taint keys and cluster-level runtime settings.
-	UnhealthyTaintKey   string
-	SuspectedTaintKey   string
-	AllowControlPlane   bool
-	DiagnosticNamespace string
-	ExtraTolerationKeys []string
+	UnhealthyTaintKey    string
+	SuspectedTaintKey    string
+	StandbyTaintKey      string
+	AllowControlPlane    bool
+	DiagnosticNamespace  string
+	ExtraTolerationKeys  []string
+	StableOwnerLabelKeys []string
+
+	// VictimTracker optionally snapshots the affected primary workload failover ID
+	// onto fault NodeReports and escalated Nodes.
+	VictimTracker *NodeVictimTracker
+
+	// StandbyRefill optionally checks whether a Verify-cleared Node should atomically
+	// return to the standby pool when its topology bucket is below target.
+	StandbyRefill StandbyRefillChecker
 
 	// ReportTTL controls garbage collection of terminal NodeReports (0 = disabled).
 	ReportTTL time.Duration
@@ -257,6 +267,10 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	if action == nhv1alpha1.ActionPatrol {
 		return r.reconcilePatrol(ctx, &report, beforeStatus, &node, eff, prof, now)
+	}
+
+	if err := r.ensureReportVictimSnapshot(ctx, &report, &node, now); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	return r.reconcileFaultReport(ctx, &report, beforeStatus, &node, eff, prof, now)
@@ -545,15 +559,77 @@ func (r *NodeReportReconciler) ensureSuspectedTaint(ctx context.Context, node *c
 }
 
 func (r *NodeReportReconciler) escalateNode(ctx context.Context, node *corev1.Node, reason, source string, now time.Time) error {
+	return r.escalateNodeWithVictim(ctx, node, reason, source, "", now)
+}
+
+func (r *NodeReportReconciler) escalateNodeWithVictim(
+	ctx context.Context,
+	node *corev1.Node,
+	reason, source, victimID string,
+	now time.Time,
+) error {
 	orig := node.DeepCopy()
 	removed := RemoveTaint(node, r.suspectedKey())
 	added := EnsureTaint(node, r.unhealthyKey(), TaintValueTrue)
 	annChanged := SetQuarantineAnnotations(node, reason, source, now)
 	clearedManual := ClearManualInterventionAnnotation(node)
+	if victimID != "" && strings.TrimSpace(node.Annotations[FailoverVictimAnnotation]) == "" {
+		if node.Annotations == nil {
+			node.Annotations = make(map[string]string, 1)
+		}
+		node.Annotations[FailoverVictimAnnotation] = victimID
+		annChanged = true
+	}
 	if !removed && !added && !annChanged && !clearedManual {
 		return nil
 	}
 	return patchNodeOptimistic(ctx, r.Client, orig, node)
+}
+
+func (r *NodeReportReconciler) resolveReportVictimID(report *nhv1alpha1.NodeReport, node *corev1.Node, now time.Time) string {
+	if report != nil {
+		if id := strings.TrimSpace(report.Annotations[FailoverVictimAnnotation]); id != "" {
+			return id
+		}
+	}
+	if node != nil {
+		if id := strings.TrimSpace(node.Annotations[FailoverVictimAnnotation]); id != "" {
+			return id
+		}
+		if r.VictimTracker != nil {
+			if id, ok := r.VictimTracker.VictimForNode(node.Name, now); ok && id != "" {
+				return id
+			}
+		}
+	}
+	if report != nil && report.Spec.TaskRef != "" {
+		return DeriveFailoverIDFromTaskRef(report.Spec.TaskRef, r.StableOwnerLabelKeys)
+	}
+	return ""
+}
+
+func (r *NodeReportReconciler) ensureReportVictimSnapshot(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	node *corev1.Node,
+	now time.Time,
+) error {
+	if r.VictimTracker == nil || report == nil || node == nil {
+		return nil
+	}
+	if strings.TrimSpace(report.Annotations[FailoverVictimAnnotation]) != "" {
+		return nil
+	}
+	victimID := r.resolveReportVictimID(report, node, now)
+	if victimID == "" {
+		return nil
+	}
+	orig := report.DeepCopy()
+	if report.Annotations == nil {
+		report.Annotations = make(map[string]string, 1)
+	}
+	report.Annotations[FailoverVictimAnnotation] = victimID
+	return r.Patch(ctx, report, client.MergeFrom(orig))
 }
 
 func (r *NodeReportReconciler) updateStatusIfChanged(
@@ -573,6 +649,10 @@ func (r *NodeReportReconciler) unhealthyKey() string {
 
 func (r *NodeReportReconciler) suspectedKey() string {
 	return ResolveTaintKey(r.SuspectedTaintKey, DefaultSuspectedTaintKey)
+}
+
+func (r *NodeReportReconciler) standbyKey() string {
+	return ResolveTaintKey(r.StandbyTaintKey, DefaultStandbyTaintKey)
 }
 
 func (r *NodeReportReconciler) diagnosticNamespace() string {

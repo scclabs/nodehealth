@@ -105,6 +105,22 @@ type managerConfig struct {
 	eventBridgeAllowedKinds           string
 	eventBridgeAllowedNamespaces      string
 	eventBridgeMaxAge                 time.Duration
+	enableFailover                    bool
+	standbyTaintKey                   string
+	reservedTaintKey                  string
+	failoverReservationTTL            time.Duration
+	failoverVictimRetention           time.Duration
+	failoverTargetResources           string
+	failoverStableOwnerLabels         string
+	failoverMatchNodeLabels           string
+	failoverTopologyLabels            string
+	failoverAllowCrossTopology        bool
+	failoverStandbyTargetPerTopo      int
+	enableFailoverWebhook             bool
+	failoverWebhookPort               int
+	failoverWebhookCertDir            string
+	failoverWebhookCertName           string
+	failoverWebhookKeyName            string
 	webhookURL                        string
 	webhookAllowHTTP                  bool
 	webhookAllowPrivateIPs            bool
@@ -273,6 +289,45 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"Optional comma-separated allowlist of Event namespaces admitted by the event bridge (empty allows any).")
 	fs.DurationVar(&cfg.eventBridgeMaxAge, "event-bridge-max-age", nodehealth.DefaultEventBridgeMaxAge,
 		"Maximum age of SuspectedNodeFault Events ingested by the event bridge (0 disables age filtering).")
+	fs.BoolVar(&cfg.enableFailover, "enable-failover", false,
+		"Enable workload-level standby node failover controller for confirmed unhealthy nodes.")
+	fs.StringVar(&cfg.standbyTaintKey, "standby-taint-key", nodehealth.DefaultStandbyTaintKey,
+		"NoSchedule taint key applied to idle hot-standby nodes.")
+	fs.StringVar(&cfg.reservedTaintKey, "reserved-taint-key", nodehealth.DefaultReservedTaintKey,
+		"NoSchedule taint key applied to standby nodes reserved exclusively for a recovering workload ID.")
+	fs.DurationVar(&cfg.failoverReservationTTL, "failover-reservation-ttl", nodehealth.DefaultFailoverReservationTTL,
+		"Timeout before an unclaimed standby node reservation is returned to the standby pool.")
+	fs.DurationVar(&cfg.failoverVictimRetention, "failover-victim-retention", nodehealth.DefaultFailoverVictimRetention,
+		"Sliding window retaining an abnormally departed primary workload ID on a node for standby failover.")
+	fs.StringVar(&cfg.failoverTargetResources, "failover-target-resources",
+		strings.Join(nodehealth.DefaultFailoverTargetResources(), ","),
+		"Comma-separated Pod resource names eligible for standby failover tracking and webhook injection "+
+			"('*' matches all non-system workload Pods).")
+	fs.StringVar(&cfg.failoverStableOwnerLabels, "failover-stable-owner-labels",
+		strings.Join(nodehealth.DefaultFailoverStableOwnerLabelKeys(), ","),
+		"Comma-separated ordered Pod label keys checked before OwnerReferences to derive stable workload failover IDs.")
+	fs.StringVar(&cfg.failoverMatchNodeLabels, "failover-match-node-labels",
+		strings.Join(nodehealth.DefaultFailoverMatchNodeLabels(), ","),
+		"Comma-separated Node label keys that must strictly match between an unhealthy node and replacement standby node.")
+	fs.StringVar(&cfg.failoverTopologyLabels, "failover-topology-labels",
+		strings.Join(nodehealth.DefaultFailoverTopologyLabels(), ","),
+		"Comma-separated Node topology label keys matched when selecting replacement standby nodes.")
+	fs.BoolVar(&cfg.failoverAllowCrossTopology, "failover-allow-cross-topology", false,
+		"Allow selecting a standby node from another topology domain when no same-topology standby node is available.")
+	fs.IntVar(&cfg.failoverStandbyTargetPerTopo, "failover-standby-target-per-topology", 0,
+		"Default target count of standby (plus reserved) nodes per hardware/topology bucket "+
+			"when Verify clears an unhealthy node (0 disables automatic refill).")
+	fs.BoolVar(&cfg.enableFailoverWebhook, "enable-failover-webhook", false,
+		"Enable built-in Pod Mutating Webhook (/mutate-v1-pod) "+
+			"to inject workload-scoped standby reservation tolerations.")
+	fs.IntVar(&cfg.failoverWebhookPort, "failover-webhook-port", 9443,
+		"Port served by the built-in Pod Mutating Webhook server.")
+	fs.StringVar(&cfg.failoverWebhookCertDir, "failover-webhook-cert-dir", "/tmp/k8s-webhook-server/serving-certs",
+		"Directory containing TLS certificate and key for the built-in Pod Mutating Webhook server.")
+	fs.StringVar(&cfg.failoverWebhookCertName, "failover-webhook-cert-name", "tls.crt",
+		"TLS certificate filename inside --failover-webhook-cert-dir.")
+	fs.StringVar(&cfg.failoverWebhookKeyName, "failover-webhook-key-name", "tls.key",
+		"TLS private key filename inside --failover-webhook-cert-dir.")
 	fs.StringVar(&cfg.webhookURL, "webhook-url", "",
 		"Optional webhook endpoint URL for asynchronous quarantine and drain notifications.")
 	fs.BoolVar(&cfg.webhookAllowHTTP, "webhook-allow-http", false,
@@ -409,14 +464,8 @@ func validateNumericAndDurationFlags(cfg managerConfig) error {
 			"invalid flag max-suspected-percent=%d: must be <= max-unhealthy-percent (%d) or 100",
 			cfg.maxSuspectedPercent, cfg.maxUnhealthyPercent)
 	}
-	unhealthyKey := strings.TrimSpace(cfg.unhealthyTaintKey)
-	suspectedKey := strings.TrimSpace(cfg.suspectedTaintKey)
-	if unhealthyKey == "" || suspectedKey == "" {
-		return fmt.Errorf("invalid flags: unhealthy-taint-key and suspected-taint-key must not be empty")
-	}
-	if unhealthyKey == suspectedKey {
-		return fmt.Errorf(
-			"invalid flags: unhealthy-taint-key and suspected-taint-key must be distinct (got %q)", unhealthyKey)
+	if err := validateFailoverAndTaintFlags(cfg); err != nil {
+		return err
 	}
 	for _, d := range []struct {
 		name string
@@ -431,6 +480,8 @@ func validateNumericAndDurationFlags(cfg managerConfig) error {
 		{"aggregation-window", cfg.aggregationWindow, true},
 		{"drain-timeout", cfg.drainTimeout, true},
 		{"webhook-timeout", cfg.webhookTimeout, true},
+		{"failover-reservation-ttl", cfg.failoverReservationTTL, true},
+		{"failover-victim-retention", cfg.failoverVictimRetention, true},
 	} {
 		if d.pos && d.val <= 0 {
 			return fmt.Errorf("invalid flag %s=%s: must be > 0", d.name, d.val)
@@ -462,6 +513,37 @@ func validateNumericAndDurationFlags(cfg managerConfig) error {
 			return fmt.Errorf(
 				"invalid flag event-bridge-allowed-namespaces entry %q: %s", ns, strings.Join(errs, "; "))
 		}
+	}
+	return nil
+}
+
+func validateFailoverAndTaintFlags(cfg managerConfig) error {
+	taintFlags := []struct {
+		name string
+		val  string
+	}{
+		{"unhealthy-taint-key", strings.TrimSpace(cfg.unhealthyTaintKey)},
+		{"suspected-taint-key", strings.TrimSpace(cfg.suspectedTaintKey)},
+		{"standby-taint-key", strings.TrimSpace(cfg.standbyTaintKey)},
+		{"reserved-taint-key", strings.TrimSpace(cfg.reservedTaintKey)},
+	}
+	seenTaints := make(map[string]string, len(taintFlags))
+	for _, tf := range taintFlags {
+		if tf.val == "" {
+			return fmt.Errorf("invalid flag %s: must not be empty", tf.name)
+		}
+		if prevFlag, dup := seenTaints[tf.val]; dup {
+			return fmt.Errorf("invalid flags: %s and %s must be distinct (got %q)", prevFlag, tf.name, tf.val)
+		}
+		seenTaints[tf.val] = tf.name
+	}
+	if cfg.failoverStandbyTargetPerTopo < 0 || cfg.failoverStandbyTargetPerTopo > 100 {
+		return fmt.Errorf("invalid flag failover-standby-target-per-topology=%d: must be between 0 and 100",
+			cfg.failoverStandbyTargetPerTopo)
+	}
+	if cfg.enableFailoverWebhook && (cfg.failoverWebhookPort <= 0 || cfg.failoverWebhookPort > 65535) {
+		return fmt.Errorf("invalid flag failover-webhook-port=%d: must be between 1 and 65535",
+			cfg.failoverWebhookPort)
 	}
 	return nil
 }

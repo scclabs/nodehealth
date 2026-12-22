@@ -165,6 +165,27 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.eventBridge.allowedKinds` | `""` | 可选允许接入的 Event `regarding.kind` 白名单（逗号分隔，如 `"TrainTask,Pod"`，留空不限制） |
 | `controller.eventBridge.allowedNamespaces` | `""` | 可选允许接入的 Event / `regarding` 命名空间白名单（逗号分隔，留空不限制） |
 | `controller.eventBridge.maxAge` | `"30m"` | 事件桥接器接纳的历史 Event 最大年龄（`"0"` 关闭时间过滤） |
+| `controller.failover.enabled` | `false` | 是否启用 Workload 级备机定向补位控制器（开启时额外授予集群范围 `pods` 只读权限） |
+| `controller.failover.standbyTaintKey` | `"scclabs.dev/standby"` | 热备节点待命污点键（`NoSchedule`） |
+| `controller.failover.reservedTaintKey` | `"scclabs.dev/reserved-for"` | 定向留机给故障 Workload 的污点键（`NoSchedule`） |
+| `controller.failover.reservationTTL` | `"10m"` | 未认领定向备机租约的自动回池超时时间 |
+| `controller.failover.victimRetentionWindow` | `"10m"` | Pod 异常退出/删除后在内存中保留主 Workload 身份的滑动窗口 |
+| `controller.failover.targetResources` | `"nvidia.com/gpu,amd.com/gpu,huawei.com/Ascend910"` | 触发备机追踪与 Webhook 容忍注入的目标资源名（逗号分隔，`"*"` 表示全部非系统业务 Pod） |
+| `controller.failover.stableOwnerLabels` | `"training.scclabs.dev/task,jobset.sigs.k8s.io/jobset-name,leaderworkerset.sigs.k8s.io/name,ray.io/cluster,training.kubeflow.org/job-name"` | 优先于 `ownerReferences` 推导稳定 Workload 身份的标签键列表 |
+| `controller.failover.matchNodeLabels` | `"nvidia.com/gpu.product"` | 故障节点与替补备机必须严格匹配的机型标签键列表 |
+| `controller.failover.topologyLabels` | `"topology.kubernetes.io/zone"` | 备机选址匹配的拓扑域标签键列表 |
+| `controller.failover.allowCrossTopologyFallback` | `false` | 同拓扑无可用备机时是否允许跨拓扑降级选备机 |
+| `controller.failover.standbyTargetPerTopology` | `0` | 默认每个机型+拓扑域在 `Verify` 验收通过后自动回填的目标热备节点数（`0` 关闭自动回填） |
+| `controller.failover.webhook.enabled` | `false` | 是否启用内置 `admissionregistration.k8s.io/v1` Pod Mutating Webhook（`failurePolicy: Ignore`、`reinvocationPolicy: IfNeeded`） |
+| `controller.failover.webhook.port` | `9443` | 内置 Pod Mutating Webhook 监听端口 |
+| `controller.failover.webhook.timeoutSeconds` | `2` | Webhook 准入回调超时秒数 |
+| `controller.failover.webhook.certDir` | `"/tmp/k8s-webhook-server/serving-certs"` | Webhook TLS 证书挂载目录 |
+| `controller.failover.webhook.certName` | `"tls.crt"` | Webhook TLS 证书文件名 |
+| `controller.failover.webhook.keyName` | `"tls.key"` | Webhook TLS 私钥文件名 |
+| `controller.failover.webhook.secretName` | `""` | 可选自定义 Webhook TLS Secret 名称（留空时自动生成） |
+| `controller.failover.webhook.certManager.enabled` | `false` | 是否使用 `cert-manager` 签发并自动注入 Webhook CA（关闭且 `secretName` 留空时由 Helm `genCA` 生成自签证书） |
+| `controller.failover.webhook.certManager.issuerRef.name` | `"selfsigned-cluster-issuer"` | `cert-manager` Issuer / ClusterIssuer 名称 |
+| `controller.failover.webhook.certManager.issuerRef.kind` | `"ClusterIssuer"` | `cert-manager` Issuer 类型 |
 | `controller.webhook.url` | `""` | 外部告警 Webhook URL（默认要求 `https://`） |
 | `controller.webhook.allowHTTP` | `false` | 是否放行明文 `http://` Webhook |
 | `controller.webhook.allowPrivateIPs` | `false` | 是否放行私网/回环/CGNAT IP（链路本地、广播、NAT64 与多云元数据 IP 始终阻断） |
