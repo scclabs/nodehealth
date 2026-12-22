@@ -316,18 +316,9 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		return DiagnosticProfileConfig{}, err
 	}
 
-	timeout := prof.TimeoutSeconds
-	if timeout <= 0 {
-		timeout = fallback.TimeoutSeconds
-	}
-
-	pendingTimeout := prof.PendingTimeoutSeconds
-	if pendingTimeout < 0 || pendingTimeout > 3600 {
-		return DiagnosticProfileConfig{}, fmt.Errorf("invalid pendingTimeoutSeconds %d: must be between 0 and 3600",
-			pendingTimeout)
-	}
-	if pendingTimeout == 0 {
-		pendingTimeout = fallback.PendingTimeoutSeconds
+	timeout, pendingTimeout, startTimeout, imagePullGrace, err := compileDiagnosticTimeouts(prof, fallback)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
 	}
 
 	priorityClassName := strings.TrimSpace(prof.PriorityClassName)
@@ -405,11 +396,45 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		ImagePullSecrets:      pullSecrets,
 		PriorityClassName:     priorityClassName,
 		PendingTimeoutSeconds: pendingTimeout,
+		StartTimeoutSeconds:   startTimeout,
+		ImagePullGraceSeconds: imagePullGrace,
 		TimeoutSeconds:        timeout,
 		MetricRules:           metricRules,
 		MinMetricValue:        minVal,
 		MetricOperator:        op,
 	}, nil
+}
+
+func compileDiagnosticTimeouts(
+	prof nhv1alpha1.DiagnosticProfile,
+	fallback DiagnosticProfileConfig,
+) (timeout, pendingTimeout, startTimeout, imagePullGrace int64, err error) {
+	timeout = prof.TimeoutSeconds
+	if timeout <= 0 {
+		timeout = fallback.TimeoutSeconds
+	}
+	pendingTimeout = prof.PendingTimeoutSeconds
+	if pendingTimeout < 0 || pendingTimeout > 3600 {
+		return 0, 0, 0, 0, fmt.Errorf("invalid pendingTimeoutSeconds %d: must be between 0 and 3600", pendingTimeout)
+	}
+	if pendingTimeout == 0 {
+		pendingTimeout = fallback.PendingTimeoutSeconds
+	}
+	startTimeout = fallback.StartTimeoutSeconds
+	if prof.StartTimeoutSeconds != nil {
+		if *prof.StartTimeoutSeconds < 0 || *prof.StartTimeoutSeconds > 86400 {
+			return 0, 0, 0, 0, fmt.Errorf("invalid startTimeoutSeconds %d: must be between 0 and 86400", *prof.StartTimeoutSeconds)
+		}
+		startTimeout = *prof.StartTimeoutSeconds
+	}
+	imagePullGrace = fallback.ImagePullGraceSeconds
+	if prof.ImagePullGraceSeconds != nil {
+		if *prof.ImagePullGraceSeconds < 0 || *prof.ImagePullGraceSeconds > 3600 {
+			return 0, 0, 0, 0, fmt.Errorf("invalid imagePullGraceSeconds %d: must be between 0 and 3600", *prof.ImagePullGraceSeconds)
+		}
+		imagePullGrace = *prof.ImagePullGraceSeconds
+	}
+	return timeout, pendingTimeout, startTimeout, imagePullGrace, nil
 }
 
 func validateProfileSecurity(prof nhv1alpha1.DiagnosticProfile, sec PolicySecurityConfig) error {

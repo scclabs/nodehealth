@@ -27,13 +27,14 @@ NodeHealth 在 API Group `nodehealth.scclabs.dev/v1alpha1` 下提供两个集群
 
 | 字段 | 说明 |
 | --- | --- |
-| `phase` | 生命周期阶段：`Pending`、`BlockedByBudget`、`Diagnosing`、`Cleared`（终态）、`ConfirmedUnhealthy`（终态） |
+| `phase` | 生命周期阶段：`Pending`、`BlockedByBudget`、`Diagnosing`、`Cleared`（终态）、`ConfirmedUnhealthy`（终态）、`Inconclusive`（终态：压测未能运行，保持原隔离态并转人工） |
 | `message` | 当前阶段或最终判决的可读说明 |
 | `distinctTasks` | 聚合时间窗内上报同一节点的不同 `taskRef` 计数 |
 | `diagnosticJob` | 关联的诊断 `batch/v1 Job` 引用（`namespace/name`） |
+| `diagnosticStartedAt` | 诊断容器首次被观测到实际启动运行的时间戳，用于区分“压测未能运行”与“压测执行期失败/超时” |
 | `metric` | **Deprecated（`v1beta1` 计划移除）**：诊断 `Job` 输出的主指标（`metrics` 的最后一项），包含 `name`、`value`、`unit` |
 | `metrics` | 诊断 `Job` 按时间顺序解析出的全部指标列表 |
-| `completedAt` | 进入终态（`Cleared` / `ConfirmedUnhealthy`）的时间戳 |
+| `completedAt` | 进入终态（`Cleared` / `ConfirmedUnhealthy` / `Inconclusive`）的时间戳 |
 | `observedGeneration` | 控制器最近一次协调处理的 `metadata.generation` |
 | `conditions` | 标准 Kubernetes `Condition` 列表 |
 
@@ -55,7 +56,7 @@ NodeHealth 在 API Group `nodehealth.scclabs.dev/v1alpha1` 下提供两个集群
 
 ### 终态 TTL 自动回收（GC）
 
-通过 `--report-ttl`（Helm：`controller.reportTTL`，默认 `72h`，设为 `0` 关闭），控制器自动删除已进入终态（`Cleared` / `ConfirmedUnhealthy`）且无 Finalizer 的过期 `NodeReport`，防止长期运行导致 etcd 与 Informer 缓存膨胀。
+通过 `--report-ttl`（Helm：`controller.reportTTL`，默认 `72h`，设为 `0` 关闭），控制器自动删除已进入终态（`Cleared` / `ConfirmedUnhealthy` / `Inconclusive`）且无 Finalizer 的过期 `NodeReport`，防止长期运行导致 etcd 与 Informer 缓存膨胀。
 
 ### 使用示例
 
@@ -155,7 +156,9 @@ spec:
 | `imagePullSecrets` | 私有镜像拉取 Secret 名称列表（最多 16 项，单项 ≤253 字符） |
 | `priorityClassName` | 可选诊断 Pod `PriorityClass` 名称（≤253 字符，需满足 DNS-1123 子域名格式；空闲巡检建议设为低优先级无抢占类如 `nodehealth-patrol-low`） |
 | `pendingTimeoutSeconds` | 可选 `action: Patrol` 诊断 `Job` 处于 `Pending` 态的最大等待秒数（`0` ~ `3600`，`0` 关闭）；超时未调度说明节点被正式任务占用，自动删除 `Job` 并收口为 `Cleared(NodeBusy)` |
-| `timeoutSeconds` | 诊断 `Job` `activeDeadlineSeconds`（`0` ~ `86400` 秒） |
+| `startTimeoutSeconds` | 可选诊断 `Job` 从创建到容器启动运行前的最大排队等待秒数（`0` ~ `86400`，留空继承全局 `--diagnostic-start-timeout-seconds`，`0` 关闭独立排队超时）；超时未运行保持疑似并收口为 `Inconclusive`，绝不判为确诊 |
+| `imagePullGraceSeconds` | 可选诊断 Pod 调度后容忍 `ErrImagePull`/`ImagePullBackOff`/`RegistryUnavailable` 重试的宽限秒数（`0` ~ `3600`，留空继承全局 `--diagnostic-image-pull-grace-seconds`，`0` 立即失败转人工） |
+| `timeoutSeconds` | 诊断容器启动后的执行超时秒数（`0` ~ `86400` 秒）；`Job.spec.activeDeadlineSeconds` 自动按 `min(timeoutSeconds + 排队预算, 86400)` 兜底 |
 | `metricRules` | 结构化多指标联合阈值规则列表（最多 16 条，每条含 `name`、`operator`（`gte` / `lte` / `eq`）、`threshold`、`required`）；非空时优先生效 |
 | `minMetricValue` | **Deprecated（`v1beta1` 计划收口至 `metricRules`）**：单指标阈值（字符串形式的十进制数） |
 | `metricOperator` | **Deprecated（`v1beta1` 计划收口至 `metricRules`）**：单指标阈值比较方向 `gte` 或 `lte` |

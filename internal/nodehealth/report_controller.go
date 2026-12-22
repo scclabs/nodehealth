@@ -56,7 +56,9 @@ const (
 	JobNodeLabelIndexField = "metadata.labels." + NodeLabel
 
 	// PodJobNameIndexField indexes diagnostic Pods by their job-name label in O(1).
-	PodJobNameIndexField = "metadata.labels.job-name"
+	PodJobNameIndexField = "metadata.labels." + podJobNameLabel
+
+	podJobNameLabel = "job-name"
 
 	// HostnameLabel pins diagnostic Jobs to the target Node via NodeAffinity.
 	HostnameLabel = "kubernetes.io/hostname"
@@ -119,7 +121,7 @@ func ExtractPodJobName(rawObj client.Object) []string {
 	if !ok || pod.Labels[ManagedByLabel] != ManagedByValue {
 		return nil
 	}
-	if val := pod.Labels["job-name"]; val != "" {
+	if val := pod.Labels[podJobNameLabel]; val != "" {
 		return []string{val}
 	}
 	return nil
@@ -279,6 +281,28 @@ func (r *NodeReportReconciler) reconcileFaultReport(
 	severity := report.Spec.Severity
 	if severity == "" {
 		severity = nhv1alpha1.SeveritySuspected
+	}
+
+	// If a previous diagnostic on this suspected node could not execute and
+	// flagged manual intervention, keep the node suspected without launching
+	// repeated failing Jobs unless an operator explicitly escalates with
+	// Confirmed + SkipDiagnostic. If this report was already Diagnosing (e.g.
+	// retrying after a status conflict right after writing the annotation),
+	// preserve the recorded failure reason and settle sibling reports.
+	if HasTaint(node, r.suspectedKey()) && NeedsManualIntervention(node) &&
+		(severity != nhv1alpha1.SeverityConfirmed || !report.Spec.SkipDiagnostic) {
+		reason := ManualInterventionReason(node)
+		condReason := ReasonManualInterventionRequired
+		settleSiblings := false
+		msg := fmt.Sprintf(
+			"Node %s remains suspected awaiting manual intervention (%s); clear %s or remove %s taint to resume diagnostics",
+			node.Name, reason, ManualInterventionAnnotation, r.suspectedKey())
+		if report.Status.Phase == nhv1alpha1.ReportPhaseDiagnosing {
+			condReason = reason
+			settleSiblings = true
+		}
+		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseInconclusive,
+			condReason, msg, now, settleSiblings)
 	}
 
 	// Step 1: Multi-task aggregation, window expiry, cooldown, and flapping checks for Suspected reports.
@@ -525,7 +549,8 @@ func (r *NodeReportReconciler) escalateNode(ctx context.Context, node *corev1.No
 	removed := RemoveTaint(node, r.suspectedKey())
 	added := EnsureTaint(node, r.unhealthyKey(), TaintValueTrue)
 	annChanged := SetQuarantineAnnotations(node, reason, source, now)
-	if !removed && !added && !annChanged {
+	clearedManual := ClearManualInterventionAnnotation(node)
+	if !removed && !added && !annChanged && !clearedManual {
 		return nil
 	}
 	return patchNodeOptimistic(ctx, r.Client, orig, node)
@@ -686,7 +711,13 @@ func (r *NodeReportReconciler) mapDiagnosticJobToReports(ctx context.Context, ob
 	if err != nil {
 		return nil
 	}
-	ownerUID := obj.GetAnnotations()[ReportUIDAnnotation]
+	return matchDiagnosticOwnerReports(items, jobRef, obj.GetAnnotations()[ReportUIDAnnotation], reportLabel)
+}
+
+func matchDiagnosticOwnerReports(
+	items []nhv1alpha1.NodeReport,
+	jobRef, ownerUID, reportLabel string,
+) []reconcile.Request {
 	var reqs []reconcile.Request
 	for i := range items {
 		item := &items[i]
@@ -707,6 +738,60 @@ func (r *NodeReportReconciler) mapDiagnosticJobToReports(ctx context.Context, ob
 		}
 	}
 	return reqs
+}
+
+// DiagnosticPodPredicate triggers NodeReport reconciliation when a diagnostic
+// Pod changes phase, scheduling state, or container waiting/running/terminated
+// state so DiagnosticStartedAt and image/startup failures are observed promptly.
+func DiagnosticPodPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			pod, ok := e.Object.(*corev1.Pod)
+			if !ok {
+				return false
+			}
+			return podContainerSignalKey(pod) != ""
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPod, ok1 := e.ObjectOld.(*corev1.Pod)
+			newPod, ok2 := e.ObjectNew.(*corev1.Pod)
+			if !ok1 || !ok2 {
+				return false
+			}
+			return podContainerSignalKey(oldPod) != podContainerSignalKey(newPod)
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// mapDiagnosticPodToReports maps a diagnostic Pod update back to the non-terminal
+// NodeReport(s) bound to the owning diagnostic Job.
+func (r *NodeReportReconciler) mapDiagnosticPodToReports(ctx context.Context, obj client.Object) []reconcile.Request {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok || pod == nil {
+		return nil
+	}
+	jobName := pod.Labels[podJobNameLabel]
+	if jobName == "" {
+		return nil
+	}
+	nodeName := pod.Annotations[NodeNameAnnotation]
+	if nodeName == "" {
+		nodeName = pod.Spec.NodeName
+	}
+	if nodeName == "" {
+		nodeName = pod.Labels[NodeLabel]
+	}
+	if nodeName == "" || !r.Shard.OwnsNode(nodeName) {
+		return nil
+	}
+	jobRef := pod.Namespace + "/" + jobName
+	items, err := r.listReportsForNode(ctx, nodeName)
+	if err != nil {
+		return nil
+	}
+	return matchDiagnosticOwnerReports(items, jobRef, pod.Annotations[ReportUIDAnnotation], pod.Labels[ReportLabel])
 }
 
 // SetupWithManager registers the field index and NodeReportReconciler.
@@ -758,6 +843,8 @@ func (r *NodeReportReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(NodeReportSiblingRefreshPredicate())).
 		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.mapDiagnosticJobToReports),
 			builder.WithPredicates(DiagnosticJobPredicate())).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapDiagnosticPodToReports),
+			builder.WithPredicates(DiagnosticPodPredicate())).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: maxConc,
 			RateLimiter:             DefaultControllerRateLimiter(),

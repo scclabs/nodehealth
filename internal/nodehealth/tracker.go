@@ -485,6 +485,8 @@ func phaseIndex(p nhv1alpha1.NodeReportPhase) int {
 		return 3
 	case nhv1alpha1.ReportPhaseConfirmedUnhealthy:
 		return 4
+	case nhv1alpha1.ReportPhaseInconclusive:
+		return 5
 	default:
 		return -1
 	}
@@ -496,7 +498,7 @@ type ReportTracker struct {
 	shardID     atomic.Int64
 	shardCount  atomic.Int64
 	phases      map[string]nhv1alpha1.NodeReportPhase
-	phaseCounts [5]atomic.Int64
+	phaseCounts [6]atomic.Int64
 }
 
 // NewReportTracker constructs a ReportTracker.

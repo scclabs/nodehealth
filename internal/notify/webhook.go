@@ -86,6 +86,7 @@ const (
 	EventNodeQuarantined           = "NodeQuarantined"
 	EventQuarantineBlockedByBudget = "QuarantineBlockedByBudget"
 	EventDiagnosticFailed          = "DiagnosticFailed"
+	EventDiagnosticInconclusive    = "DiagnosticInconclusive"
 	EventNodeDrained               = "NodeDrained"
 	EventNodeDrainTimeout          = "NodeDrainTimeout"
 	EventNodeRecovered             = "NodeRecovered"
@@ -134,6 +135,7 @@ func DefaultEvents() []string {
 		EventNodeQuarantined,
 		EventQuarantineBlockedByBudget,
 		EventDiagnosticFailed,
+		EventDiagnosticInconclusive,
 		EventNodeDrained,
 		EventNodeDrainTimeout,
 		EventNodeRecovered,

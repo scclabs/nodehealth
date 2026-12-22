@@ -46,6 +46,14 @@ spec:
           annotations:
             summary: High rate of confirmed unhealthy nodes from diagnostics
             description: Three or more nodes failed active diagnostics and were confirmed unhealthy within the last 30 minutes.
+        - alert: NodeHealthDiagnosticInconclusive
+          expr: increase(nodehealth_diagnostics_total{verdict="inconclusive"}[15m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: NodeHealth diagnostic failed to run and requires manual intervention
+            description: One or more diagnostic Jobs failed to start (e.g. queue timeout, image pull failure, or container startup error) in the last 15 minutes. Affected nodes remain suspected and were not escalated to unhealthy.
         - alert: NodeHealthReportStuckDiagnosing
           expr: nodehealth_reports{phase="Diagnosing"} > 0
           for: 45m

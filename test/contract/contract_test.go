@@ -434,7 +434,7 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 						CPULimit:              "4",
 						MemoryLimit:           "8Gi",
 						TmpSizeLimit:          "256Mi",
-						Env:                 map[string]string{"NCCL_DEBUG": "INFO"},
+						Env:                   map[string]string{"NCCL_DEBUG": "INFO"},
 						MetricRules: []nhv1alpha1.MetricRule{
 							{Name: "avg-bus-bandwidth", Operator: "gte", Threshold: "300"},
 							{Name: "ecc-uncorrected", Operator: "eq", Threshold: "0"},

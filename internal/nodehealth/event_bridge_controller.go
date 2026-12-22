@@ -100,6 +100,9 @@ type EventBridgeReconciler struct {
 	// UnhealthyTaintKey defaults to DefaultUnhealthyTaintKey.
 	UnhealthyTaintKey string
 
+	// SuspectedTaintKey defaults to DefaultSuspectedTaintKey.
+	SuspectedTaintKey string
+
 	// AllowControlPlane allows bridging Events targeting control-plane/master nodes.
 	AllowControlPlane bool
 
@@ -272,6 +275,10 @@ func (r *EventBridgeReconciler) checkNodeEligibility(node *corev1.Node) (Resolve
 	}
 	if HasTaint(node, ResolveTaintKey(r.UnhealthyTaintKey, DefaultUnhealthyTaintKey)) {
 		recordBridgeMetric(bridgeResultSkipped, "already_unhealthy")
+		return ResolvedPolicy{}, false
+	}
+	if HasTaint(node, ResolveTaintKey(r.SuspectedTaintKey, DefaultSuspectedTaintKey)) && NeedsManualIntervention(node) {
+		recordBridgeMetric(bridgeResultSkipped, "manual_intervention")
 		return ResolvedPolicy{}, false
 	}
 	return eff, true

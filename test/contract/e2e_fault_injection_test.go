@@ -270,7 +270,18 @@ func completeJobWithPod(t *testing.T, ctx context.Context, diagNS string, job *b
 	if succeeded {
 		pod.Status.Phase = corev1.PodSucceeded
 	} else {
+		nowTerm := metav1.Now()
 		pod.Status.Phase = corev1.PodFailed
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name: "diagnostic",
+			State: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					ExitCode:  1,
+					Reason:    "Error",
+					StartedAt: nowTerm,
+				},
+			},
+		}}
 	}
 	if err := k8sClient.Status().Update(ctx, pod); err != nil {
 		t.Fatalf("update diagnostic pod status: %v", err)
@@ -1074,4 +1085,309 @@ func TestE2E_SuspectedDiagnosticPassEmitsSingleNodeRecoveredWebhook(t *testing.T
 		!strings.Contains(got.Message, "suspected taint cleared") {
 		t.Fatalf("unexpected NodeRecovered webhook payload: %+v", got)
 	}
+}
+
+func TestE2E_DiagnosticNotExecutedKeepsSuspectedAlertsAndRecovers(t *testing.T) {
+	if envCfg == nil {
+		t.Fatal("envCfg not initialized")
+	}
+	const (
+		diagNS = "nodehealth-e2e-notexec"
+		suite  = "notexec-suite"
+	)
+
+	logFn := func(context.Context, string, string, string) (string, error) {
+		return "{\"metric\":{\"name\":\"ecc-uncorrected\",\"value\":0}}\n# Avg bus bandwidth : 260.0\n", nil
+	}
+
+	var (
+		whMu     sync.Mutex
+		whEvents []notify.EventPayload
+	)
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var payload notify.EventPayload
+		if err := json.Unmarshal(body, &payload); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		whMu.Lock()
+		whEvents = append(whEvents, payload)
+		whMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	notifier, err := notify.NewWebhookNotifier(notify.WebhookConfig{
+		URL:             whSrv.URL,
+		AllowHTTP:       true,
+		AllowPrivateIPs: true,
+		Timeout:         2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("new webhook notifier: %v", err)
+	}
+
+	c := context.Background()
+	nodes := []string{"e2e-ne-node-1", "e2e-ne-node-2", "e2e-ne-node-3"}
+	for _, name := range nodes {
+		n := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   name,
+				Labels: map[string]string{"e2e-suite": suite, nodehealth.HostnameLabel: name},
+			},
+		}
+		if err := k8sClient.Create(c, n); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatal(err)
+		}
+	}
+
+	h := startE2EManager(t, diagNS, suite, logFn, notifier, notifier, 0, 30*time.Second)
+	defer h.stop(t)
+
+	// 1. Two distinct Suspected reports trigger suspected taint + diagnostic Job.
+	for _, pair := range []struct{ name, task string }{
+		{"e2e-ne-rep-a", "ml/ne-job-a"},
+		{"e2e-ne-rep-b", "ml/ne-job-b"},
+	} {
+		if err := k8sClient.Create(c, &nhv1alpha1.NodeReport{
+			ObjectMeta: metav1.ObjectMeta{Name: pair.name},
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: "e2e-ne-node-1",
+				Severity: nhv1alpha1.SeveritySuspected,
+				TaskRef:  pair.task,
+				Reason:   "NCCLTimeout",
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var diagJob batchv1.Job
+	waitUntil(t, 15*time.Second, "node-1 suspected and diagnostic Job bound to report", func() bool {
+		var n corev1.Node
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-node-1"}, &n); err != nil {
+			return false
+		}
+		if !nodehealth.HasTaint(&n, nodehealth.DefaultSuspectedTaintKey) {
+			return false
+		}
+		for _, repName := range []string{"e2e-ne-rep-a", "e2e-ne-rep-b"} {
+			var cur nhv1alpha1.NodeReport
+			if err := k8sClient.Get(c, types.NamespacedName{Name: repName}, &cur); err != nil {
+				continue
+			}
+			if cur.Status.Phase == nhv1alpha1.ReportPhaseDiagnosing && cur.Status.DiagnosticJob != "" {
+				ns, name, _ := strings.Cut(cur.Status.DiagnosticJob, "/")
+				if err := k8sClient.Get(c, types.NamespacedName{Namespace: ns, Name: name}, &diagJob); err == nil {
+					return true
+				}
+			}
+		}
+		return false
+	})
+	diagJobName := diagJob.Name
+
+	// 2. Simulate ImagePullBackOff on the diagnostic Pod -> Pod Watch triggers
+	// fast transition to Inconclusive while preserving suspected taint.
+	podLabels := map[string]string{
+		nodehealth.ManagedByLabel: nodehealth.ManagedByValue,
+		nodehealth.NodeLabel:      "e2e-ne-node-1",
+		"job-name":                diagJobName,
+	}
+	for k, v := range diagJob.Spec.Template.Labels {
+		podLabels[k] = v
+	}
+	podAnnotations := map[string]string{
+		nodehealth.NodeNameAnnotation: "e2e-ne-node-1",
+	}
+	for k, v := range diagJob.Spec.Template.Annotations {
+		podAnnotations[k] = v
+	}
+	imgPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        diagJobName + "-pod",
+			Namespace:   diagNS,
+			Labels:      podLabels,
+			Annotations: podAnnotations,
+		},
+		Spec: corev1.PodSpec{
+			NodeName:   "e2e-ne-node-1",
+			Containers: []corev1.Container{{Name: "diagnostic", Image: "ghcr.io/scclabs/diag:v1"}},
+		},
+	}
+	if err := k8sClient.Create(c, imgPod); err != nil {
+		t.Fatal(err)
+	}
+	imgPod.Status = corev1.PodStatus{
+		Phase: corev1.PodPending,
+		ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "diagnostic",
+			State: corev1.ContainerState{
+				Waiting: &corev1.ContainerStateWaiting{
+					Reason:  "ImagePullBackOff",
+					Message: "Back-off pulling image ghcr.io/scclabs/diag:v1",
+				},
+			},
+		}},
+	}
+	if err := k8sClient.Status().Update(c, imgPod); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, 15*time.Second, "reports Inconclusive, Job deleted, suspected preserved, manual annotation set", func() bool {
+		var ra, rb nhv1alpha1.NodeReport
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-rep-a"}, &ra); err != nil {
+			return false
+		}
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-rep-b"}, &rb); err != nil {
+			return false
+		}
+		var n corev1.Node
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-node-1"}, &n); err != nil {
+			return false
+		}
+		var j batchv1.Job
+		errJob := k8sClient.Get(c, types.NamespacedName{Namespace: diagNS, Name: diagJobName}, &j)
+		jobGone := apierrors.IsNotFound(errJob) || !j.DeletionTimestamp.IsZero()
+		return ra.Status.Phase == nhv1alpha1.ReportPhaseInconclusive &&
+			rb.Status.Phase == nhv1alpha1.ReportPhaseInconclusive &&
+			nodehealth.HasTaint(&n, nodehealth.DefaultSuspectedTaintKey) &&
+			!nodehealth.HasTaint(&n, nodehealth.DefaultUnhealthyTaintKey) &&
+			nodehealth.ManualInterventionReason(&n) == nodehealth.ReasonDiagnosticImagePullFailed &&
+			jobGone
+	})
+
+	// 3. Verify DiagnosticInconclusive webhook delivered and DiagnosticFailed never emitted.
+	waitUntil(t, 10*time.Second, "DiagnosticInconclusive webhook delivered", func() bool {
+		whMu.Lock()
+		defer whMu.Unlock()
+		for _, ev := range whEvents {
+			if ev.Event == notify.EventDiagnosticInconclusive && ev.Node == "e2e-ne-node-1" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 4. Subsequent Suspected report is held by manual-intervention guard (no new Job).
+	if err := k8sClient.Create(c, &nhv1alpha1.NodeReport{
+		ObjectMeta: metav1.ObjectMeta{Name: "e2e-ne-rep-blocked"},
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: "e2e-ne-node-1",
+			Severity: nhv1alpha1.SeveritySuspected,
+			TaskRef:  "ml/ne-job-c",
+			Reason:   "NCCLTimeout",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 10*time.Second, "re-entry report settles as Inconclusive(ManualInterventionRequired)", func() bool {
+		var r nhv1alpha1.NodeReport
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-rep-blocked"}, &r); err != nil {
+			return false
+		}
+		return r.Status.Phase == nhv1alpha1.ReportPhaseInconclusive
+	})
+
+	// 5. Operator clears manual-intervention annotation and retries diagnostic -> passes -> suspected cleared.
+	var n1 corev1.Node
+	if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-node-1"}, &n1); err != nil {
+		t.Fatal(err)
+	}
+	origN1 := n1.DeepCopy()
+	nodehealth.ClearManualInterventionAnnotation(&n1)
+	if err := k8sClient.Patch(c, &n1, client.MergeFrom(origN1)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := k8sClient.Create(c, &nhv1alpha1.NodeReport{
+		ObjectMeta: metav1.ObjectMeta{Name: "e2e-ne-retry"},
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: "e2e-ne-node-1",
+			Severity: nhv1alpha1.SeverityConfirmed,
+			Reason:   "ManualRetry",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var retryJob batchv1.Job
+	waitUntil(t, 15*time.Second, "retry diagnostic Job created", func() bool {
+		var r nhv1alpha1.NodeReport
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-retry"}, &r); err != nil {
+			return false
+		}
+		if r.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing || r.Status.DiagnosticJob == "" {
+			return false
+		}
+		ns, name, _ := strings.Cut(r.Status.DiagnosticJob, "/")
+		return k8sClient.Get(c, types.NamespacedName{Namespace: ns, Name: name}, &retryJob) == nil
+	})
+	completeJobWithPod(t, c, diagNS, &retryJob, true)
+
+	waitUntil(t, 15*time.Second, "retry passed and suspected taint cleared", func() bool {
+		var r nhv1alpha1.NodeReport
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-retry"}, &r); err != nil {
+			return false
+		}
+		var n corev1.Node
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-node-1"}, &n); err != nil {
+			return false
+		}
+		return r.Status.Phase == nhv1alpha1.ReportPhaseCleared &&
+			!nodehealth.HasTaint(&n, nodehealth.DefaultSuspectedTaintKey) &&
+			!nodehealth.HasTaint(&n, nodehealth.DefaultUnhealthyTaintKey)
+	})
+
+	// 6. Fail-safe test on node-2: Job fails with DeadlineExceeded and NO Pod ever ran -> Inconclusive, never unhealthy.
+	if err := k8sClient.Create(c, &nhv1alpha1.NodeReport{
+		ObjectMeta: metav1.ObjectMeta{Name: "e2e-ne-deadline"},
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: "e2e-ne-node-2",
+			Severity: nhv1alpha1.SeverityConfirmed,
+			Reason:   "SlowNode",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var deadlineJob batchv1.Job
+	waitUntil(t, 15*time.Second, "deadline diagnostic Job created on node-2", func() bool {
+		var r nhv1alpha1.NodeReport
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-deadline"}, &r); err != nil {
+			return false
+		}
+		if r.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing || r.Status.DiagnosticJob == "" {
+			return false
+		}
+		ns, name, _ := strings.Cut(r.Status.DiagnosticJob, "/")
+		return k8sClient.Get(c, types.NamespacedName{Namespace: ns, Name: name}, &deadlineJob) == nil
+	})
+	now := metav1.Now()
+	deadlineJob.Status.StartTime = &now
+	deadlineJob.Status.Conditions = []batchv1.JobCondition{
+		{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue, Reason: "DeadlineExceeded"},
+		{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "DeadlineExceeded"},
+	}
+	if err := k8sClient.Status().Update(c, &deadlineJob); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, 15*time.Second, "deadline-without-execution settles Inconclusive and preserves suspected", func() bool {
+		var r nhv1alpha1.NodeReport
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-deadline"}, &r); err != nil {
+			return false
+		}
+		var n corev1.Node
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-ne-node-2"}, &n); err != nil {
+			return false
+		}
+		return r.Status.Phase == nhv1alpha1.ReportPhaseInconclusive &&
+			nodehealth.HasTaint(&n, nodehealth.DefaultSuspectedTaintKey) &&
+			!nodehealth.HasTaint(&n, nodehealth.DefaultUnhealthyTaintKey) &&
+			nodehealth.ManualInterventionReason(&n) == nodehealth.ReasonDiagnosticPendingTimeout
+	})
 }

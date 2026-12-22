@@ -407,6 +407,30 @@ func TestConfirmedReportsAndPatrolUseUnhealthyTierWhenSuspectedFrozen(t *testing
 	if err := c.Status().Update(ctx, &job); err != nil {
 		t.Fatal(err)
 	}
+	failedPod := &corev1.Pod{
+		Name:      jobName + "-pod",
+		Namespace: ns,
+		Labels: map[string]string{
+			ManagedByLabel:   ManagedByValue,
+			testJobNameLabel: jobName,
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: diagnosticContainerName,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode:  1,
+						Reason:    terminatedReasonError,
+						StartedAt: metav1.NewTime(now),
+					},
+				},
+			}},
+		},
+	}
+	if err := c.Create(ctx, failedPod); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := r.Reconcile(ctx, ctrl.Request{Name: patrolRep.Name}); err != nil {
 		t.Fatal(err)
 	}

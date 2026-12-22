@@ -100,6 +100,8 @@ controller:
   diagnosticAcceleratorResource: "nvidia.com/gpu"
   diagnosticRuntimeClassName: ""
   allowedDiagnosticImagePrefixes: ""
+  diagnosticStartTimeoutSeconds: 1800
+  diagnosticImagePullGraceSeconds: 60
   diagnosticTimeoutSeconds: 300
   diagnosticCPULimit: "2"
   diagnosticMemoryLimit: "2Gi"

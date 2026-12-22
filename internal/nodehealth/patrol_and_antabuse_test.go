@@ -292,6 +292,30 @@ func TestPatrolFailWithinBudgetAppliesUnhealthyTaint(t *testing.T) {
 			}
 			if tc.jobFailed {
 				job.Status.Failed = 1
+				pod := &corev1.Pod{
+					Name:      jobName + "-pod",
+					Namespace: ns,
+					Labels: map[string]string{
+						ManagedByLabel:   ManagedByValue,
+						testJobNameLabel: jobName,
+					},
+					Status: corev1.PodStatus{
+						Phase: corev1.PodFailed,
+						ContainerStatuses: []corev1.ContainerStatus{{
+							Name: diagnosticContainerName,
+							State: corev1.ContainerState{
+								Terminated: &corev1.ContainerStateTerminated{
+									ExitCode:  1,
+									Reason:    terminatedReasonError,
+									StartedAt: metav1.NewTime(now),
+								},
+							},
+						}},
+					},
+				}
+				if err := c.Create(ctx, pod); err != nil {
+					t.Fatal(err)
+				}
 			} else {
 				job.Status.Succeeded = 1
 				pod := &corev1.Pod{
@@ -411,6 +435,30 @@ func TestPatrolFailBlockedByBudgetRetriesWithoutDuplicateJob(t *testing.T) {
 	}
 	job.Status.Failed = 1
 	if err := c.Status().Update(ctx, &job); err != nil {
+		t.Fatal(err)
+	}
+	failedPod := &corev1.Pod{
+		Name:      jobName + "-pod",
+		Namespace: ns,
+		Labels: map[string]string{
+			ManagedByLabel:   ManagedByValue,
+			testJobNameLabel: jobName,
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: diagnosticContainerName,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode:  1,
+						Reason:    terminatedReasonError,
+						StartedAt: metav1.NewTime(now),
+					},
+				},
+			}},
+		},
+	}
+	if err := c.Create(ctx, failedPod); err != nil {
 		t.Fatal(err)
 	}
 

@@ -8,7 +8,7 @@ Kubernetes 集群级 GPU/RDMA 节点故障隔离、灰故障交叉聚合与主�
 | --- | --- | --- | --- |
 | **L1 确定性快路** | NPD / DCGM `NodeCondition`（默认 `GPUXidError=True,RDMALinkDown=True,GPUHealthy=False`） | 经 `QuarantineBudget`（默认池内上限 `5%`，保底 `1` 台）熔断校验 | 直接施加永久污点 `scclabs.dev/node-unhealthy:NoSchedule` |
 | **L2 疑似聚合层** | 工作负载算子发出的 `SuspectedNodeFault` K8s Warning Event（经内置事件桥接）或直接提交的 `Suspected` `NodeReport` | 时间窗（默认 `30m`）内满 `minDistinctTasks`（默认 `2`）个不同 `taskRef` 交叉上报 | 施加临时污点 `scclabs.dev/node-suspected:NoSchedule`（仅拦新调度，不杀在途任务） |
-| **L3 主动压测与巡检层** | 达聚合阈值的节点、未跳过诊断的 `Confirmed` 上报、维修复检（`action: Verify`）或空闲池巡检（`action: Patrol`） | 通过 `NodeAffinity` 排队运行独占诊断 `Job`（如 DCGM / `nccl-tests` / RDMA）并校验 `metricRules`；`Patrol` 不打 `suspected` 污点且支持节点繁忙自动让出 | 通过则恢复调度或记录 `last-patrolled-at`（`Cleared`）；失败经 `QuarantineBudget` 熔断校验升级为 `scclabs.dev/node-unhealthy` |
+| **L3 主动压测与巡检层** | 达聚合阈值的节点、未跳过诊断的 `Confirmed` 上报、维修复检（`action: Verify`）或空闲池巡检（`action: Patrol`） | 通过 `NodeAffinity` 排队运行独占诊断 `Job`（如 DCGM / `nccl-tests` / RDMA）并校验 `metricRules`；`Patrol` 不打 `suspected` 污点且支持节点繁忙自动让出 | 通过则恢复调度或记录 `last-patrolled-at`（`Cleared`）；未能运行（排队超时/镜像拉取失败等）保持疑似、告警转人工（`Inconclusive`）绝不判确诊；实际运行失败经 `QuarantineBudget` 熔断校验升级为 `scclabs.dev/node-unhealthy` |
 
 ## 快速安装
 

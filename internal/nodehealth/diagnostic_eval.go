@@ -335,11 +335,49 @@ func (r *NodeReportReconciler) listDiagnosticPodsForJob(
 	if err := r.APIReader.List(ctx, &direct,
 		client.InNamespace(namespace),
 		client.MatchingLabels{
-			ManagedByLabel: ManagedByValue,
-			"job-name":     jobName,
+			ManagedByLabel:  ManagedByValue,
+			podJobNameLabel: jobName,
 		},
 	); err != nil {
 		return nil, err
+	}
+	return direct.Items, nil
+}
+
+// listDiagnosticPodsForJobFresh fetches diagnostic Pods and falls back to the
+// direct APIReader when a Job has already failed but cached Pods are empty or
+// still report non-terminal phases due to informer propagation lag.
+func (r *NodeReportReconciler) listDiagnosticPodsForJobFresh(
+	ctx context.Context,
+	namespace, jobName string,
+) ([]corev1.Pod, error) {
+	pods, err := r.listDiagnosticPodsForJob(ctx, namespace, jobName)
+	if err != nil || r.APIReader == nil {
+		return pods, err
+	}
+	needsDirect := len(pods) == 0
+	if !needsDirect {
+		allNonTerminal := true
+		for i := range pods {
+			if pods[i].Status.Phase == corev1.PodSucceeded || pods[i].Status.Phase == corev1.PodFailed {
+				allNonTerminal = false
+				break
+			}
+		}
+		needsDirect = allNonTerminal
+	}
+	if !needsDirect {
+		return pods, nil
+	}
+	var direct corev1.PodList
+	if err := r.APIReader.List(ctx, &direct,
+		client.InNamespace(namespace),
+		client.MatchingLabels{
+			ManagedByLabel:  ManagedByValue,
+			podJobNameLabel: jobName,
+		},
+	); err != nil {
+		return pods, nil
 	}
 	return direct.Items, nil
 }

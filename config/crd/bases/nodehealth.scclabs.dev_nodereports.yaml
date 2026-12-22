@@ -207,6 +207,13 @@ spec:
                 description: DiagnosticJob is the namespace/name of the batch Job
                   verifying the node.
                 type: string
+              diagnosticStartedAt:
+                description: |-
+                  DiagnosticStartedAt records when the diagnostic container was first
+                  observed running so timeout and failure classification can distinguish
+                  diagnostics that never started from those that failed during execution.
+                format: date-time
+                type: string
               distinctTasks:
                 description: |-
                   DistinctTasks is the number of distinct tasks that reported this node within
@@ -263,6 +270,7 @@ spec:
                 - Diagnosing
                 - Cleared
                 - ConfirmedUnhealthy
+                - Inconclusive
                 type: string
             type: object
         type: object

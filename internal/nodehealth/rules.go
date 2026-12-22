@@ -88,6 +88,11 @@ const (
 	// (e.g. "tenant-pod" from training.scclabs.dev/evidence-source).
 	EvidenceSourceAnnotation = DefaultAnnotationPrefix + "evidence-source"
 
+	// ManualInterventionAnnotation records why a suspected node requires operator
+	// intervention (e.g. DiagnosticImagePullFailed or DiagnosticPendingTimeout)
+	// after a diagnostic Job could not run, preventing repeated failed Job loops.
+	ManualInterventionAnnotation = DefaultAnnotationPrefix + "manual-intervention-reason"
+
 	controlPlaneRoleLabel = "node-role.kubernetes.io/control-plane"
 	legacyMasterRoleLabel = "node-role.kubernetes.io/master"
 )
@@ -128,6 +133,53 @@ func IsAutoVerifyNode(node *corev1.Node) bool {
 	return node.Annotations[AutoVerifyAnnotation] == annotationValueTrue
 }
 
+// ManualInterventionReason returns the non-empty manual intervention reason
+// annotation recorded on node, or empty string when absent.
+func ManualInterventionReason(node *corev1.Node) string {
+	if node == nil || len(node.Annotations) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(node.Annotations[ManualInterventionAnnotation])
+}
+
+// NeedsManualIntervention reports whether node is flagged for manual operator intervention.
+func NeedsManualIntervention(node *corev1.Node) bool {
+	return ManualInterventionReason(node) != ""
+}
+
+// SetManualInterventionAnnotation records reason in ManualInterventionAnnotation,
+// returning true if the annotation value changed.
+func SetManualInterventionAnnotation(node *corev1.Node, reason string) bool {
+	if node == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" {
+		return false
+	}
+	if node.Annotations == nil {
+		node.Annotations = make(map[string]string, 1)
+	}
+	if node.Annotations[ManualInterventionAnnotation] == trimmed {
+		return false
+	}
+	node.Annotations[ManualInterventionAnnotation] = trimmed
+	return true
+}
+
+// ClearManualInterventionAnnotation removes ManualInterventionAnnotation from node,
+// returning true if it was present.
+func ClearManualInterventionAnnotation(node *corev1.Node) bool {
+	if node == nil || len(node.Annotations) == 0 {
+		return false
+	}
+	if _, exists := node.Annotations[ManualInterventionAnnotation]; !exists {
+		return false
+	}
+	delete(node.Annotations, ManualInterventionAnnotation)
+	return true
+}
+
 // SetQuarantineAnnotations writes quarantine provenance annotations on node,
 // returning true if any annotation was added or modified.
 func SetQuarantineAnnotations(node *corev1.Node, reason, source string, now time.Time) bool {
@@ -163,7 +215,12 @@ func ClearQuarantineAnnotations(node *corev1.Node) bool {
 		return false
 	}
 	changed := false
-	for _, key := range []string{QuarantineReasonAnnotation, QuarantineSourceAnnotation, QuarantinedAtAnnotation} {
+	for _, key := range []string{
+		QuarantineReasonAnnotation,
+		QuarantineSourceAnnotation,
+		QuarantinedAtAnnotation,
+		ManualInterventionAnnotation,
+	} {
 		if _, exists := node.Annotations[key]; exists {
 			delete(node.Annotations, key)
 			changed = true

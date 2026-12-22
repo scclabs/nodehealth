@@ -256,6 +256,15 @@ spec:
                           maxLength: 512
                           minLength: 1
                           type: string
+                        imagePullGraceSeconds:
+                          description: |-
+                            ImagePullGraceSeconds optionally bounds how long a diagnostic Pod may stay
+                            in ErrImagePull/ImagePullBackOff/RegistryUnavailable after scheduling
+                            before aborting as Inconclusive (0 fails immediately on detection).
+                          format: int64
+                          maximum: 3600
+                          minimum: 0
+                          type: integer
                         imagePullSecrets:
                           description: ImagePullSecrets lists Secret names used to
                             pull private diagnostic images.
@@ -377,9 +386,19 @@ spec:
                             size limit (e.g. "4Gi").
                           maxLength: 32
                           type: string
+                        startTimeoutSeconds:
+                          description: |-
+                            StartTimeoutSeconds optionally bounds how long a diagnostic Job may wait
+                            before its container starts running (e.g. queuing behind existing workloads)
+                            before aborting as Inconclusive without escalating to unhealthy (0 disables
+                            the separate start deadline and relies on TimeoutSeconds).
+                          format: int64
+                          maximum: 86400
+                          minimum: 0
+                          type: integer
                         timeoutSeconds:
-                          description: TimeoutSeconds is the activeDeadlineSeconds
-                            for the diagnostic Job.
+                          description: TimeoutSeconds is the execution timeout in
+                            seconds for the diagnostic Job.
                           format: int64
                           maximum: 86400
                           minimum: 0
@@ -820,6 +839,13 @@ spec:
                 description: DiagnosticJob is the namespace/name of the batch Job
                   verifying the node.
                 type: string
+              diagnosticStartedAt:
+                description: |-
+                  DiagnosticStartedAt records when the diagnostic container was first
+                  observed running so timeout and failure classification can distinguish
+                  diagnostics that never started from those that failed during execution.
+                format: date-time
+                type: string
               distinctTasks:
                 description: |-
                   DistinctTasks is the number of distinct tasks that reported this node within
@@ -876,6 +902,7 @@ spec:
                 - Diagnosing
                 - Cleared
                 - ConfirmedUnhealthy
+                - Inconclusive
                 type: string
             type: object
         type: object

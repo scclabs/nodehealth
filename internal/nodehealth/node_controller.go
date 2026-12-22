@@ -212,7 +212,8 @@ func (r *NodeConditionReconciler) reconcileUnhealthy(
 	orig := node.DeepCopy()
 	taintChanged := EnsureTaint(node, taintKey, TaintValueTrue)
 	annChanged := SetQuarantineAnnotations(node, fmt.Sprintf("%s=%s", rule.Type, rule.UnhealthyStatus), "L1/condition", now)
-	if taintChanged || annChanged {
+	clearedManual := ClearManualInterventionAnnotation(node)
+	if taintChanged || annChanged || clearedManual {
 		if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 			eff.Budget.ReleaseReservation(node.Name)
 			return ctrl.Result{}, err

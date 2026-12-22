@@ -40,6 +40,7 @@ import (
 const (
 	diagCacheSyncGrace   = 15 * time.Second
 	diagCacheSyncRequeue = 2 * time.Second
+	maxDiagDeadlineSec   = int64(86400)
 	minDiagCPUReqMilli   = int64(100)
 	minDiagMemReqBytes   = int64(128 * 1024 * 1024)
 )
@@ -107,6 +108,14 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 	}
 	unlock()
 	if err != nil {
+		if isDeterministicJobCreateRejection(err) {
+			return r.finishDiagnosticInconclusive(ctx, report, beforeStatus, node, eff, nil, diagnosticNotExecutedResult{
+				Matched:         true,
+				ConditionReason: ReasonDiagnosticJobCreateRejected,
+				MetricReason:    metricReasonJobCreateRejected,
+				Detail:          err.Error(),
+			}, false, now)
+		}
 		return ctrl.Result{}, err
 	}
 	if waitingCacheSync {
@@ -131,81 +140,288 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 		if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
 			return ctrl.Result{}, err
 		}
-		requeue := diagPollRequeue
-		if report.Spec.Action == nhv1alpha1.ActionPatrol && prof.PendingTimeoutSeconds > 0 {
-			requeue = min(requeue, time.Duration(prof.PendingTimeoutSeconds)*time.Second)
-		}
-		return ctrl.Result{RequeueAfter: requeue}, nil
+		return ctrl.Result{RequeueAfter: nextActiveDiagRequeue(report.Spec.Action, prof)}, nil
 	}
 
 	jobRef := job.Namespace + "/" + job.Name
 	report.Status.DiagnosticJob = jobRef
 	succeeded, failed := jobOutcome(job)
 	if !succeeded && !failed {
-		requeue := diagPollRequeue
-		if report.Spec.Action == nhv1alpha1.ActionPatrol && prof.PendingTimeoutSeconds > 0 {
-			yielded, rem, yieldErr := r.reconcilePatrolPendingTimeout(ctx, report, beforeStatus, node, job, prof.PendingTimeoutSeconds, now)
-			if yielded || yieldErr != nil {
-				return ctrl.Result{}, yieldErr
-			}
-			if rem > 0 {
-				requeue = min(requeue, rem)
-			}
+		return r.reconcileActiveDiagnosticJob(ctx, report, beforeStatus, node, job, eff, prof, now)
+	}
+
+	r.clearActiveNodeJob(node.Name, jobRef)
+
+	if failed {
+		pods, podErr := r.listDiagnosticPodsForJobFresh(ctx, job.Namespace, job.Name)
+		if podErr != nil {
+			return ctrl.Result{}, podErr
 		}
+		if notExec, res := classifyFailedDiagnosticJob(report, job, pods, now); notExec {
+			return r.finishDiagnosticInconclusive(ctx, report, beforeStatus, node, eff, job, res, false, now)
+		}
+		msg := fmt.Sprintf("Diagnostic job %s/%s failed; node permanently quarantined", job.Namespace, job.Name)
+		if report.Spec.Action == nhv1alpha1.ActionPatrol {
+			msg = fmt.Sprintf("Patrol diagnostic job %s/%s failed; node permanently quarantined", job.Namespace, job.Name)
+		}
+		return r.handleDiagnosticExecutionFailed(ctx, report, beforeStatus, node, eff, job, "DiagnosticFailed", msg, now)
+	}
+
+	return r.applyDiagnosticVerdict(ctx, report, beforeStatus, node, job, eff, prof, now)
+}
+
+func effectiveExecTimeout(prof DiagnosticProfileConfig) time.Duration {
+	if prof.TimeoutSeconds > 0 {
+		return time.Duration(prof.TimeoutSeconds) * time.Second
+	}
+	return time.Duration(defaultDiagTimeoutSec) * time.Second
+}
+
+func nextActiveDiagRequeue(action nhv1alpha1.NodeReportAction, prof DiagnosticProfileConfig) time.Duration {
+	requeue := diagPollRequeue
+	if action == nhv1alpha1.ActionPatrol && prof.PendingTimeoutSeconds > 0 {
+		requeue = min(requeue, time.Duration(prof.PendingTimeoutSeconds)*time.Second)
+	} else if prof.StartTimeoutSeconds > 0 {
+		requeue = min(requeue, time.Duration(prof.StartTimeoutSeconds)*time.Second)
+	}
+	if prof.ImagePullGraceSeconds > 0 {
+		requeue = min(requeue, time.Duration(prof.ImagePullGraceSeconds)*time.Second)
+	}
+	if execTimeout := effectiveExecTimeout(prof); execTimeout > 0 {
+		requeue = min(requeue, execTimeout)
+	}
+	return max(requeue, time.Second)
+}
+
+func (r *NodeReportReconciler) reconcileActiveDiagnosticJob(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	node *corev1.Node,
+	job *batchv1.Job,
+	eff ResolvedPolicy,
+	prof DiagnosticProfileConfig,
+	now time.Time,
+) (ctrl.Result, error) {
+	requeue := diagPollRequeue
+	pods, err := r.listDiagnosticPodsForJob(ctx, job.Namespace, job.Name)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if startedAt, ran := diagnosticExecutionObservedAt(pods); ran && report.Status.DiagnosticStartedAt == nil {
+		if startedAt.IsZero() {
+			startedAt = now
+		}
+		report.Status.DiagnosticStartedAt = &metav1.Time{Time: startedAt}
+	}
+
+	if report.Status.DiagnosticStartedAt != nil {
+		execTimeout := effectiveExecTimeout(prof)
+		elapsed := now.Sub(report.Status.DiagnosticStartedAt.Time)
+		if elapsed >= execTimeout {
+			if err := r.deleteDiagnosticJob(ctx, node.Name, job); err != nil {
+				return ctrl.Result{}, err
+			}
+			msg := fmt.Sprintf("Diagnostic job %s/%s exceeded execution timeout (%s) after starting; node permanently quarantined",
+				job.Namespace, job.Name, execTimeout)
+			if report.Spec.Action == nhv1alpha1.ActionPatrol {
+				msg = fmt.Sprintf("Patrol diagnostic job %s/%s exceeded execution timeout (%s) after starting; node permanently quarantined",
+					job.Namespace, job.Name, execTimeout)
+			}
+			return r.handleDiagnosticExecutionFailed(ctx, report, beforeStatus, node, eff, job, ReasonDiagnosticExecutionTimeout, msg, now)
+		}
+		requeue = min(requeue, execTimeout-elapsed)
 		report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
 		report.Status.Message = fmt.Sprintf("Waiting for diagnostic job %s/%s", job.Namespace, job.Name)
 		r.setReadyCondition(report, metav1.ConditionFalse, "Diagnosing", report.Status.Message)
 		if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: requeue}, nil
+		return ctrl.Result{RequeueAfter: max(requeue, time.Second)}, nil
 	}
 
-	r.clearActiveNodeJob(node.Name, jobRef)
-
-	if failed {
-		if report.Spec.Action == nhv1alpha1.ActionPatrol {
-			msg := fmt.Sprintf("Patrol diagnostic job %s/%s failed; node permanently quarantined", job.Namespace, job.Name)
-			return r.escalatePatrolFailure(ctx, report, beforeStatus, node, eff, "DiagnosticFailed", msg, nil, job, now)
-		}
-		isVerify := report.Spec.Action == nhv1alpha1.ActionVerify
-		if !isVerify {
-			if err := r.escalateNode(ctx, node, report.Spec.Reason, "L3/nodereport/"+report.Name, now); err != nil {
-				return ctrl.Result{}, err
-			}
-			metrics.RecordQuarantineAction("L3", "escalate_unhealthy", report.Spec.Reason, false)
-		}
-		metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
-		if !job.CreationTimestamp.IsZero() {
-			metrics.DiagnosticDurationSeconds.WithLabelValues("confirmed_unhealthy").Observe(now.Sub(job.CreationTimestamp.Time).Seconds())
-		}
-		msg := fmt.Sprintf("Diagnostic job %s/%s failed; node permanently quarantined", job.Namespace, job.Name)
-		r.notify(notify.EventPayload{
-			Event:     notify.EventDiagnosticFailed,
-			Timestamp: now.UTC(),
-			Policy:    eff.PolicyName,
-			Node:      node.Name,
-			Layer:     "L3",
-			Reason:    report.Spec.Reason,
-			Report:    report.Name,
-			Message:   msg,
-		})
-		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "DiagnosticFailed", msg, now, !isVerify)
+	imagePullGrace := time.Duration(prof.ImagePullGraceSeconds) * time.Second
+	if res, graceRem := classifyActivePodNotExecuted(pods, imagePullGrace, now); res.Matched {
+		return r.finishDiagnosticInconclusive(ctx, report, beforeStatus, node, eff, job, res, true, now)
+	} else if graceRem > 0 {
+		requeue = min(requeue, graceRem)
 	}
 
-	return r.applyDiagnosticVerdict(ctx, report, beforeStatus, node, job, eff, prof, now)
+	if report.Spec.Action == nhv1alpha1.ActionPatrol && prof.PendingTimeoutSeconds > 0 {
+		yielded, rem, yieldErr := r.reconcilePatrolPendingTimeoutWithPods(
+			ctx, report, beforeStatus, node, job, pods, prof.PendingTimeoutSeconds, now)
+		if yielded || yieldErr != nil {
+			return ctrl.Result{}, yieldErr
+		}
+		if rem > 0 {
+			requeue = min(requeue, rem)
+		}
+	} else if prof.StartTimeoutSeconds > 0 && !job.CreationTimestamp.IsZero() {
+		startTimeout := time.Duration(prof.StartTimeoutSeconds) * time.Second
+		elapsed := now.Sub(job.CreationTimestamp.Time)
+		if elapsed >= startTimeout {
+			res := classifyPendingTimeout(pods, elapsed)
+			return r.finishDiagnosticInconclusive(ctx, report, beforeStatus, node, eff, job, res, true, now)
+		}
+		requeue = min(requeue, startTimeout-elapsed)
+	}
+
+	report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
+	report.Status.Message = fmt.Sprintf("Waiting for diagnostic job %s/%s", job.Namespace, job.Name)
+	r.setReadyCondition(report, metav1.ConditionFalse, "Diagnosing", report.Status.Message)
+	if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: max(requeue, time.Second)}, nil
 }
 
-// reconcilePatrolPendingTimeout yields a Patrol diagnostic Job when it has
+func (r *NodeReportReconciler) deleteDiagnosticJob(ctx context.Context, nodeName string, job *batchv1.Job) error {
+	if job == nil {
+		return nil
+	}
+	jobRef := job.Namespace + "/" + job.Name
+	prop := metav1.DeletePropagationBackground
+	if err := r.Delete(ctx, job, &client.DeleteOptions{PropagationPolicy: &prop}); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	r.clearActiveNodeJob(nodeName, jobRef)
+	return nil
+}
+
+func (r *NodeReportReconciler) handleDiagnosticExecutionFailed(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	job *batchv1.Job,
+	condReason, msg string,
+	now time.Time,
+) (ctrl.Result, error) {
+	if report.Spec.Action == nhv1alpha1.ActionPatrol {
+		return r.escalatePatrolFailure(ctx, report, beforeStatus, node, eff, condReason, msg, nil, job, now)
+	}
+	isVerify := report.Spec.Action == nhv1alpha1.ActionVerify
+	if !isVerify {
+		if err := r.escalateNode(ctx, node, report.Spec.Reason, "L3/nodereport/"+report.Name, now); err != nil {
+			return ctrl.Result{}, err
+		}
+		metrics.RecordQuarantineAction("L3", "escalate_unhealthy", report.Spec.Reason, false)
+	}
+	metrics.DiagnosticsTotal.WithLabelValues("confirmed_unhealthy").Inc()
+	if job != nil && !job.CreationTimestamp.IsZero() {
+		metrics.DiagnosticDurationSeconds.WithLabelValues("confirmed_unhealthy").Observe(now.Sub(job.CreationTimestamp.Time).Seconds())
+	}
+	r.notify(notify.EventPayload{
+		Event:     notify.EventDiagnosticFailed,
+		Timestamp: now.UTC(),
+		Policy:    eff.PolicyName,
+		Node:      node.Name,
+		Layer:     "L3",
+		Reason:    report.Spec.Reason,
+		Report:    report.Name,
+		Message:   msg,
+	})
+	return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, condReason, msg, now, !isVerify)
+}
+
+// finishDiagnosticInconclusive handles any diagnostic Job that could not execute
+// (queue timeout, image pull failure, container startup error, etc.). It keeps
+// suspected nodes suspected without escalating to unhealthy, records a manual
+// intervention annotation to prevent retry storms, and alerts operators.
+func (r *NodeReportReconciler) finishDiagnosticInconclusive(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	job *batchv1.Job,
+	res diagnosticNotExecutedResult,
+	deleteJob bool,
+	now time.Time,
+) (ctrl.Result, error) {
+	if deleteJob && job != nil {
+		if err := r.deleteDiagnosticJob(ctx, node.Name, job); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else if job != nil {
+		r.clearActiveNodeJob(node.Name, job.Namespace+"/"+job.Name)
+	}
+
+	var freshNode corev1.Node
+	if err := r.Get(ctx, types.NamespacedName{Name: node.Name}, &freshNode); err == nil {
+		node = &freshNode
+	} else if !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+
+	isNonFault := isNonFaultAction(report.Spec.Action)
+	if !isNonFault && !HasTaint(node, r.unhealthyKey()) {
+		orig := node.DeepCopy()
+		if SetManualInterventionAnnotation(node, res.ConditionReason) {
+			if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+
+	metrics.DiagnosticsTotal.WithLabelValues("inconclusive").Inc()
+	metrics.DiagnosticInconclusiveTotal.WithLabelValues(res.MetricReason).Inc()
+	if job != nil && !job.CreationTimestamp.IsZero() {
+		metrics.DiagnosticDurationSeconds.WithLabelValues("inconclusive").Observe(now.Sub(job.CreationTimestamp.Time).Seconds())
+	}
+
+	stateDesc := "node remains suspected for manual intervention"
+	switch report.Spec.Action {
+	case nhv1alpha1.ActionVerify:
+		stateDesc = "node remains unhealthy for manual intervention"
+	case nhv1alpha1.ActionPatrol:
+		stateDesc = "node taints left unchanged for manual intervention"
+	}
+	jobDesc := report.Status.DiagnosticJob
+	if job != nil {
+		jobDesc = job.Namespace + "/" + job.Name
+	}
+	var msg string
+	if jobDesc != "" {
+		msg = fmt.Sprintf("Diagnostic job %s did not execute (%s: %s); %s",
+			jobDesc, res.ConditionReason, res.Detail, stateDesc)
+	} else {
+		msg = fmt.Sprintf("Diagnostic job could not start (%s: %s); %s",
+			res.ConditionReason, res.Detail, stateDesc)
+	}
+
+	log.FromContext(ctx).Info("Diagnostic Job did not execute; keeping Node state for manual intervention",
+		"node", node.Name, "report", report.Name, "action", report.Spec.Action,
+		"job", jobDesc, "reason", res.ConditionReason, "detail", res.Detail)
+
+	r.notify(notify.EventPayload{
+		Event:     notify.EventDiagnosticInconclusive,
+		Timestamp: now.UTC(),
+		Policy:    eff.PolicyName,
+		Node:      node.Name,
+		Layer:     "L3",
+		Reason:    report.Spec.Reason,
+		Report:    report.Name,
+		Message:   msg,
+	})
+
+	return ctrl.Result{}, r.finishReport(
+		ctx, report, beforeStatus, nhv1alpha1.ReportPhaseInconclusive, res.ConditionReason, msg, now, !isNonFault)
+}
+
+// reconcilePatrolPendingTimeoutWithPods yields a Patrol diagnostic Job when it has
 // remained Pending beyond pendingTimeoutSeconds so formal workloads are never
 // obstructed. Returns yielded=true if the report was finished as Cleared(NodeBusy),
 // otherwise returns the remaining time until the pending deadline.
-func (r *NodeReportReconciler) reconcilePatrolPendingTimeout(
+func (r *NodeReportReconciler) reconcilePatrolPendingTimeoutWithPods(
 	ctx context.Context,
 	report *nhv1alpha1.NodeReport,
 	beforeStatus *nhv1alpha1.NodeReportStatus,
 	node *corev1.Node,
 	job *batchv1.Job,
+	pods []corev1.Pod,
 	pendingTimeoutSeconds int64,
 	now time.Time,
 ) (bool, time.Duration, error) {
@@ -217,19 +433,13 @@ func (r *NodeReportReconciler) reconcilePatrolPendingTimeout(
 	if elapsed < pendingTimeout {
 		return false, pendingTimeout - elapsed, nil
 	}
-	pending, err := r.isDiagnosticJobPending(ctx, job)
-	if err != nil {
-		return false, 0, err
-	}
-	if !pending {
+	if !isDiagnosticPodsPending(job, pods) {
 		return false, 0, nil
 	}
-	jobRef := job.Namespace + "/" + job.Name
-	prop := metav1.DeletePropagationBackground
-	if err := r.Delete(ctx, job, &client.DeleteOptions{PropagationPolicy: &prop}); err != nil && !apierrors.IsNotFound(err) {
+	if err := r.deleteDiagnosticJob(ctx, node.Name, job); err != nil {
 		return false, 0, err
 	}
-	r.clearActiveNodeJob(node.Name, jobRef)
+	jobRef := job.Namespace + "/" + job.Name
 	metrics.DiagnosticsTotal.WithLabelValues("patrol_busy").Inc()
 	log.FromContext(ctx).Info("Patrol diagnostic Job yielded because Node is busy",
 		"node", node.Name, "report", report.Name, "job", jobRef, "pendingTimeoutSeconds", pendingTimeoutSeconds)
@@ -237,18 +447,14 @@ func (r *NodeReportReconciler) reconcilePatrolPendingTimeout(
 	return true, 0, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "NodeBusy", msg, now, false)
 }
 
-func (r *NodeReportReconciler) isDiagnosticJobPending(ctx context.Context, job *batchv1.Job) (bool, error) {
-	pods, err := r.listDiagnosticPodsForJob(ctx, job.Namespace, job.Name)
-	if err != nil {
-		return false, err
-	}
+func isDiagnosticPodsPending(job *batchv1.Job, pods []corev1.Pod) bool {
 	for i := range pods {
 		switch pods[i].Status.Phase {
 		case corev1.PodRunning, corev1.PodSucceeded, corev1.PodFailed:
-			return false, nil
+			return false
 		}
 	}
-	return job.Status.Active == 0 || len(pods) > 0 || (job.Status.Succeeded == 0 && job.Status.Failed == 0), nil
+	return job.Status.Active == 0 || len(pods) > 0 || (job.Status.Succeeded == 0 && job.Status.Failed == 0)
 }
 
 // getJobDirectFallback tries the informer cache first and falls back to the

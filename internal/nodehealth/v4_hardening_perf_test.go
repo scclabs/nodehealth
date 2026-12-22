@@ -408,7 +408,7 @@ func TestB29PodCacheLagFallbackAndVerifyExclusionAndLayerL2(t *testing.T) {
 		pod := &corev1.Pod{
 			Name:      "diag-lag-pod",
 			Namespace: featTestNS,
-			Labels:    map[string]string{ManagedByLabel: ManagedByValue, "job-name": "diag-lag"},
+			Labels:    map[string]string{ManagedByLabel: ManagedByValue, testJobNameLabel: "diag-lag"},
 			Status:    corev1.PodStatus{Phase: corev1.PodSucceeded},
 		}
 		rep := &nhv1alpha1.NodeReport{

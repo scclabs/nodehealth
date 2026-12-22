@@ -92,6 +92,8 @@ type DiagnosticProfileConfig struct {
 	ImagePullSecrets      []string
 	PriorityClassName     string
 	PendingTimeoutSeconds int64
+	StartTimeoutSeconds   int64
+	ImagePullGraceSeconds int64
 	TimeoutSeconds        int64
 	MetricRules           []CompiledMetricRule
 	MinMetricValue        float64

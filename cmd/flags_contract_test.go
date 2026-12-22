@@ -248,6 +248,17 @@ func TestEventBridgeFlagValidation(t *testing.T) {
 	var cfg managerConfig
 	registerFlags(fs, &cfg)
 
+	badStartTimeout := cfg
+	badStartTimeout.diagnosticStartTimeoutSeconds = -1
+	if _, err := validateAndParseConfig(badStartTimeout); err == nil {
+		t.Fatal("expected validateAndParseConfig to reject negative diagnostic-start-timeout-seconds")
+	}
+	badPullGrace := cfg
+	badPullGrace.diagnosticImagePullGraceSeconds = 3601
+	if _, err := validateAndParseConfig(badPullGrace); err == nil {
+		t.Fatal("expected validateAndParseConfig to reject diagnostic-image-pull-grace-seconds > 3600")
+	}
+
 	badAgeCfg := cfg
 	badAgeCfg.eventBridgeMaxAge = -1
 	if _, err := validateAndParseConfig(badAgeCfg); err == nil {
