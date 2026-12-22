@@ -32,8 +32,18 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 | `nodehealth.scclabs.dev/last-patrolled-at` | Node | 最近一次空闲巡检（`action: Patrol`）通过的 RFC3339 时间戳（不写入 `diag-history`，避免触发震荡保护） |
 | `nodehealth.scclabs.dev/diag-history` | Node | 震荡时间窗内近期诊断通过时间戳列表（逗号分隔） |
 | `nodehealth.scclabs.dev/evidence-source` | NodeReport | 事件桥接器从上游 Event 透传的证据来源标识（如 `tenant-pod`），供审计与多租户跨命名空间聚合策略使用 |
-| `nodehealth.scclabs.dev/drain-state` | Node | 安全驱逐状态：`Draining` / `Drained` / `Timeout`（移除永久污点后自动清理） |
+| `nodehealth.scclabs.dev/drain-state` | Node | 安全驱逐状态：`PreDrainWait` / `Draining` / `Drained` / `Timeout`（移除永久污点后自动清理） |
 | `nodehealth.scclabs.dev/drain-started-at` | Node | 安全驱逐开始的 RFC3339 时间戳 |
+| `nodehealth.scclabs.dev/drain-pending-at` | Node | Pre-Drain 紧急 Checkpoint 宽限窗口开始的 RFC3339 时间戳 |
+| `nodehealth.scclabs.dev/drain-evict-after` | Node | Pre-Drain 宽限窗口截止、开始执行 Pod Eviction 的 RFC3339 时间戳 |
+| `nodehealth.scclabs.dev/skip-pre-drain: "true"` | Node | 跳过 Pre-Drain 宽限窗口立即执行安全驱逐 |
+| `nodehealth.scclabs.dev/remediation-action` | Node | 解耦式分级自愈请求的动作：`GPUReset` / `RestartRuntime` / `NodeReboot` |
+| `nodehealth.scclabs.dev/remediation-state` | Node | 自愈状态机状态：`Requested` / `InProgress` / `Succeeded` / `Failed` / `Verifying` / `Exhausted` |
+| `nodehealth.scclabs.dev/remediation-step` | Node | 当前自愈阶梯从 0 开始的步骤索引 |
+| `nodehealth.scclabs.dev/remediation-requested-at` | Node | 当前自愈步骤下发的 RFC3339 时间戳 |
+| `nodehealth.scclabs.dev/remediation-history` | Node | 防循环窗口内历史自愈尝试时间戳列表（逗号分隔，解封保留用于 24h 防重复重启） |
+| `nodehealth.scclabs.dev/remediation-verify-report` | Node | 自愈后自动创建的 `action: Verify` `NodeReport` 名称 |
+| `nodehealth.scclabs.dev/repair-required: "true"` | Node | 自动自愈阶梯已耗尽且验证仍失败，需要人工硬件检修/RMA |
 | `nodehealth.scclabs.dev/no-drain: "true"` | Pod | 安全驱逐时跳过该 Pod |
 | `nodehealth.scclabs.dev/failover-victim` | Node / NodeReport | 备机定向补位记录的故障主 Workload 身份短哈希，防 Pod 快速退出或重启后丢失 |
 | `nodehealth.scclabs.dev/failover-allocated` | Node | 故障节点的备机分配幂等结果（`<faultToken>:<spareNode\|none>`），解封时自动清理 |
@@ -108,7 +118,7 @@ Safe Drain 默认关闭（`--enable-drain=false` / `controller.drain.enabled=fal
 
 配置 `--webhook-url`（`controller.webhook.url`）后，控制器以异步非阻塞有界队列（支持指数退避重试、连续失败熔断与停机有界队列排空）向外部系统推送标准 JSON 载荷：
 
-- **默认订阅事件**：`NodeQuarantined`、`QuarantineBlockedByBudget`、`DiagnosticFailed`、`DiagnosticInconclusive`、`NodeDrained`、`NodeDrainTimeout`、`NodeRecovered`（涵盖 L1 条件自愈、L3 `Verify` 复检通过及 L3 疑似压测通过解除 `node-suspected` 污点）、`NodeFlappingDetected`、`StandbyUnavailable`（开启备机补位且无可用匹配热备时触发；可通过 `controller.webhook.events` 自定义过滤，另可选订阅 `NodeSuspected`）。
+- **默认订阅事件**：`NodeQuarantined`、`QuarantineBlockedByBudget`、`DomainFaultDetected`、`DiagnosticFailed`、`DiagnosticInconclusive`、`NodeDrainPending`、`NodeDrained`、`NodeDrainTimeout`、`NodeRecovered`（涵盖 L1 条件自愈、L3 `Verify` 复检通过及 L3 疑似压测通过解除 `node-suspected` 污点）、`NodeFlappingDetected`、`StandbyUnavailable`、`NodeRemediationRequested`、`NodeRepairRequired`（可通过 `controller.webhook.events` 自定义过滤，另可选订阅 `NodeSuspected`）。
 - **请求头与鉴权**：`Content-Type: application/json`、`X-NodeHealth-Event: <event>`；配置签名密钥时附加 `X-NodeHealth-Signature: sha256=<hex>`；配置 `--webhook-auth-header-file`（`controller.webhook.authHeaderSecretName`）时热加载并附加 `Authorization` 请求头。
 - **载荷字段**：包含 `cluster`（由 `controller.clusterName` 填充）、`policy`（所属节点池策略名）、`node`、`layer`、`reason`、`report`、`metric`（兼容主指标）、`metrics`（完整多指标列表）、`message`。如需对接飞书/企微/Slack/PagerDuty，建议通过外部轻量 Webhook Adapter 转换报文格式，保持控制器与 IM 厂商协议解耦。
 

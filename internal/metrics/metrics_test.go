@@ -262,6 +262,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 
 	// Touch labeled metrics so every registered MetricFamily is emitted on Gather.
 	BudgetBlocksByLayerTotal.WithLabelValues("L1", "total").Add(0)
+	DomainCorrelationBlocksTotal.WithLabelValues("tor", "RDMALinkDown").Add(0)
 	DiagnosticsTotal.WithLabelValues("cleared").Add(0)
 	DiagnosticProfileResultsTotal.WithLabelValues("default", "default", "cleared", "passed").Add(0)
 	DiagnosticInconclusiveTotal.WithLabelValues("image_pull_failed").Add(0)
@@ -272,6 +273,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 	ReportsGCTotal.WithLabelValues("Cleared").Add(0)
 	DrainsTotal.WithLabelValues("success").Add(0)
 	DrainEvictionsTotal.WithLabelValues("evicted").Add(0)
+	RemediationActionsTotal.WithLabelValues("GPUReset", "requested").Add(0)
 	WebhookEventsTotal.WithLabelValues("quarantined", "ok").Add(0)
 	WebhookDroppedTotal.WithLabelValues("quarantined").Add(0)
 	EventBridgeEventsTotal.WithLabelValues("created", "created").Add(0)
@@ -287,6 +289,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 		BuildInfo,
 		BudgetBlocksTotal,
 		BudgetBlocksByLayerTotal,
+		DomainCorrelationBlocksTotal,
 		DiagnosticsTotal,
 		DiagnosticProfileResultsTotal,
 		DiagnosticInconclusiveTotal,
@@ -298,6 +301,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 		NodeFlappingTotal,
 		DrainsTotal,
 		DrainEvictionsTotal,
+		RemediationActionsTotal,
 		WebhookEventsTotal,
 		WebhookDroppedTotal,
 		EventBridgeEventsTotal,

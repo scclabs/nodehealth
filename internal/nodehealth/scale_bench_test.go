@@ -85,7 +85,7 @@ func makeHeavyNodes(n int) []client.Object {
 			Status: corev1.NodeStatus{
 				Images: images,
 				Conditions: []corev1.NodeCondition{
-					{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Message: "kubelet is posting ready status", Reason: "KubeletReady"},
+					{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Message: testKubeletReadyMsg, Reason: "KubeletReady"},
 					{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionFalse, Message: "kubelet has sufficient memory available"},
 					{Type: corev1.NodeDiskPressure, Status: corev1.ConditionFalse, Message: "kubelet has no disk pressure"},
 					{Type: corev1.NodePIDPressure, Status: corev1.ConditionFalse, Message: "kubelet has sufficient PID available"},

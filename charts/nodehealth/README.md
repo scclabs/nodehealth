@@ -161,7 +161,9 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.drain.enabled` | `false` | 是否启用安全驱逐（仅作用于 `node-unhealthy` 节点） |
 | `controller.drain.maxConcurrentDrains` | `2` | 并发驱逐节点上限 |
 | `controller.drain.timeout` | `"30m"` | 单节点驱逐超时时间（超时不强杀 Pod） |
+| `controller.drain.preDrainGracePeriod` | `"0s"` | 可选驱逐前宽限时长（`"0s"` 关闭）；开启后先置 `PreDrainWait` 并发出 `NodeDrainPending` 通知训练作业执行紧急 Checkpoint |
 | `controller.drain.skipNamespaces` | `"kube-system,nodehealth-system"` | 驱逐时跳过的命名空间列表 |
+| `controller.remediation.enabled` | `false` | 是否启用解耦式分级自愈编排控制器（作为全局安全上限，开启后才允许策略启用 `spec.remediation.enabled=true`） |
 | `controller.eventBridge.enabled` | `true` | 是否启用 `SuspectedNodeFault` K8s Warning Event 桥接器（自动翻译为 `Suspected` `NodeReport`；关闭时不授予 `events.k8s.io/events` 的 `get/list/watch` 权限） |
 | `controller.eventBridge.allowedControllers` | `""` | 可选允许接入的 Event `reportingController` 白名单（逗号分隔，如 `"training"`，留空不限制） |
 | `controller.eventBridge.allowedKinds` | `""` | 可选允许接入的 Event `regarding.kind` 白名单（逗号分隔，如 `"TrainTask,Pod"`，留空不限制） |
@@ -178,6 +180,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.failover.topologyLabels` | `"topology.kubernetes.io/zone"` | 备机选址匹配的拓扑域标签键列表 |
 | `controller.failover.allowCrossTopologyFallback` | `false` | 同拓扑无可用备机时是否允许跨拓扑降级选备机 |
 | `controller.failover.standbyTargetPerTopology` | `0` | 默认每个机型+拓扑域在 `Verify` 验收通过后自动回填的目标热备节点数（`0` 关闭自动回填） |
+| `controller.failover.minWorkloadPriority` | `""` | 可选触发备机定向留机的最小 Pod 优先级（留空不限制，防止低优实验任务耗尽稀缺热备池） |
 | `controller.failover.webhook.enabled` | `false` | 是否启用内置 `admissionregistration.k8s.io/v1` Pod Mutating Webhook（`failurePolicy: Ignore`、`reinvocationPolicy: IfNeeded`） |
 | `controller.failover.webhook.port` | `9443` | 内置 Pod Mutating Webhook 监听端口 |
 | `controller.failover.webhook.timeoutSeconds` | `2` | Webhook 准入回调超时秒数 |
@@ -223,12 +226,15 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `stragglerDetector.consecutiveBreaches` | `5` | 同一节点需连续命中离群判定多少个周期后才提交 `Suspected` `NodeReport` |
 | `stragglerDetector.maxReportsPerEval` | `4` | 单轮评估最多创建的 `NodeReport` 数量上限 |
 | `stragglerDetector.reportCooldown` | `"30m"` | 节点上次诊断放行（`last-cleared-at`）后再次提交慢节点报告的冷却时长 |
-| `stragglerDetector.smClockRatio` | `0.80` | 节点 SM 频率低于同侪中位数该比例时判定为频率离群 |
+| `stragglerDetector.smClockRatio` | `0.80` | 节点最慢单卡 SM 频率低于同侪中位数该比例时判定为频率离群 |
+| `stragglerDetector.intraNodeSMSkewRatio` | `0.80` | 活跃高负载节点本机最慢卡/最快卡 SM 频率比低于该比例时判定为单卡偏斜（覆盖 1–3 节点小作业；`0` 关闭） |
 | `stragglerDetector.rdmaBWRatio` | `0.60` | 节点 RDMA 吞吐低于同侪中位数该比例时判定为带宽离群 |
 | `stragglerDetector.rdmaMinPeerGbps` | `10` | 触发 RDMA 带宽离群判定所需的同侪中位最小吞吐（Gbps） |
 | `stragglerDetector.rdmaErrPerSec` | `20` | 触发局域 RDMA 错误飙升判定的最小错误速率（/s） |
 | `stragglerDetector.gpuUtilRatio` | `0.50` | 高负载同侪中节点 GPU 利用率低于同侪中位数该比例时判定为利用率卡顿 |
 | `stragglerDetector.gpuUtilMinPeerPct` | `70` | 触发 GPU 利用率卡顿判定所需的同侪中位最小 GPU 利用率（%） |
+| `stragglerDetector.tensorActiveRatio` | `0.50` | 节点 Tensor Core 活跃度低于同侪中位数该比例时判定为算力空转/通信卡死离群 |
+| `stragglerDetector.tensorActiveMinPeer` | `0.20` | 触发 Tensor 活跃度离群判定所需的同侪中位最小活跃度（`0`–`1`） |
 | `stragglerDetector.madZScore` | `3.5` | 鲁棒 MAD Z-Score 最小离群阈值 |
 | `stragglerDetector.roleLabels` | `"training.scclabs.dev/role,jobset.sigs.k8s.io/replicatedjob-name,ray.io/node-type"` | 区分同一作业内异构角色的 Pod 标签键列表（逗号分隔） |
 | `stragglerDetector.gpuModelLabel` | `"nvidia.com/gpu.product"` | 区分异构 GPU 机型的节点标签键 |

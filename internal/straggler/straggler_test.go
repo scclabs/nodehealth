@@ -39,10 +39,13 @@ import (
 )
 
 const (
-	testGPU1 = "gpu-1"
-	testGPU2 = "gpu-2"
-	testGPU3 = "gpu-3"
-	testGPU4 = "gpu-4"
+	testGPU1       = "gpu-1"
+	testGPU2       = "gpu-2"
+	testGPU3       = "gpu-3"
+	testGPU4       = "gpu-4"
+	testGPUH100    = "H100"
+	testTaskTrain1 = "ml/train-1"
+	testRoleWorker = "worker"
 )
 
 func TestPromClientValidationAndQueryByNode(t *testing.T) {
@@ -107,7 +110,7 @@ func TestPromClientValidationAndQueryByNode(t *testing.T) {
 		"10.0.0.2": testGPU2,
 	}
 
-	avgVals, err := pc.QueryByNode(context.Background(), "sm_clock", []string{promDefaultNodeLabel, "instance"}, ipToNode, AggAvg)
+	avgVals, err := pc.QueryByNode(context.Background(), "sm_clock", []string{promDefaultNodeLabel, promDefaultRDMANodeLbl}, ipToNode, AggAvg)
 	if err != nil {
 		t.Fatalf("QueryByNode sm_clock: %v", err)
 	}
@@ -118,12 +121,27 @@ func TestPromClientValidationAndQueryByNode(t *testing.T) {
 		t.Fatalf("unexpected avg values: %+v", avgVals)
 	}
 
-	sumVals, err := pc.QueryByNode(context.Background(), "rdma_bw", []string{"instance"}, ipToNode, AggSum)
+	sumVals, err := pc.QueryByNode(context.Background(), "rdma_bw", []string{promDefaultRDMANodeLbl}, ipToNode, AggSum)
 	if err != nil {
 		t.Fatalf("QueryByNode rdma_bw: %v", err)
 	}
 	if sumVals[testGPU1] != 3500 || len(sumVals) != 1 {
 		t.Fatalf("expected unresolved IP 10.0.0.99 dropped and gpu-1 summed to 3500, got %+v", sumVals)
+	}
+
+	minVals, err := pc.QueryByNode(context.Background(), "sm_clock", []string{promDefaultNodeLabel, promDefaultRDMANodeLbl}, ipToNode, AggMin)
+	if err != nil {
+		t.Fatalf("QueryByNode sm_clock AggMin: %v", err)
+	}
+	if minVals[testGPU1] != 1600 || minVals[testGPU2] != 1500 {
+		t.Fatalf("unexpected AggMin values: %+v", minVals)
+	}
+	maxVals, err := pc.QueryByNode(context.Background(), "sm_clock", []string{promDefaultNodeLabel, promDefaultRDMANodeLbl}, ipToNode, AggMax)
+	if err != nil {
+		t.Fatalf("QueryByNode sm_clock AggMax: %v", err)
+	}
+	if maxVals[testGPU1] != 1800 || maxVals[testGPU2] != 1500 {
+		t.Fatalf("unexpected AggMax values: %+v", maxVals)
 	}
 
 	if _, err := pc.QueryByNode(context.Background(), "prom_err", []string{promDefaultNodeLabel}, ipToNode, AggAvg); err == nil {
@@ -246,7 +264,7 @@ func TestBuildPeerGroupsAndCacheTransforms(t *testing.T) {
 		t.Fatalf("expected 1 peer group, got %d: %+v", len(groups), groups)
 	}
 	g := groups[0]
-	if g.TaskRef != "ml/llm-1" || g.Key.Role != "worker" || g.Key.GPUType != "H100" {
+	if g.TaskRef != "ml/llm-1" || g.Key.Role != testRoleWorker || g.Key.GPUType != testGPUH100 {
 		t.Fatalf("unexpected peer group metadata: %+v", g)
 	}
 	if strings.Join(g.Nodes, ",") != "gpu-1,gpu-2,gpu-3,gpu-4" {
@@ -256,8 +274,8 @@ func TestBuildPeerGroupsAndCacheTransforms(t *testing.T) {
 
 func TestDetectorEvaluateDimensionsAndGuards(t *testing.T) {
 	group := PeerGroup{
-		Key:     PeerGroupKey{FailoverID: "ml/train-1", Role: "worker", GPUType: "H100"},
-		TaskRef: "ml/train-1",
+		Key:     PeerGroupKey{FailoverID: testTaskTrain1, Role: testRoleWorker, GPUType: testGPUH100},
+		TaskRef: testTaskTrain1,
 		Nodes:   []string{"n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"},
 	}
 
@@ -392,12 +410,88 @@ func TestDetectorEvaluateDimensionsAndGuards(t *testing.T) {
 	})
 }
 
+func TestDetectorTensorActiveAndIntraNodeSkew(t *testing.T) {
+	const soloNode = "solo-gpu-1"
+	group := PeerGroup{
+		Key:     PeerGroupKey{FailoverID: testTaskTrain1, Role: testRoleWorker, GPUType: testGPUH100},
+		TaskRef: testTaskTrain1,
+		Nodes:   []string{"n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"},
+	}
+
+	t.Run("tensor_active starvation despite 100pct GPU util", func(t *testing.T) {
+		cfg := DefaultDetectorConfig()
+		cfg.ConsecutiveBreaches = 1
+		d := NewDetector(cfg)
+
+		tel := make(map[string]NodeTelemetry, len(group.Nodes))
+		for _, n := range group.Nodes {
+			tel[n] = NodeTelemetry{
+				SMClockMHz:      1980,
+				HasSMClock:      true,
+				GPUUtilPct:      100,
+				HasGPUUtil:      true,
+				TensorActive:    0.65,
+				HasTensorActive: true,
+			}
+		}
+		t5 := tel["n5"]
+		t5.TensorActive = 0.05 // stuck in NCCL spin-wait: GPU_UTIL=100% but tensor active near 0
+		tel["n5"] = t5
+
+		dets, _ := d.Evaluate([]PeerGroup{group}, tel)
+		if len(dets) != 1 || dets[0].NodeName != "n5" || dets[0].Dimension != DimTensorActive {
+			t.Fatalf("expected tensor_active detection on n5, got %+v", dets)
+		}
+	})
+
+	t.Run("intra_node_sm_skew catches single degraded GPU on 1-node workload", func(t *testing.T) {
+		cfg := DefaultDetectorConfig()
+		cfg.ConsecutiveBreaches = 2
+		d := NewDetector(cfg)
+
+		active := []ActiveWorkloadNode{{
+			NodeName:   soloNode,
+			TaskRef:    "infer/vllm-a",
+			FailoverID: "infer/vllm-a",
+		}}
+		tel := map[string]NodeTelemetry{
+			soloNode: {
+				GPUUtilPct:          85,
+				HasGPUUtil:          true,
+				IntraNodeSMRatio:    0.55,
+				HasIntraNodeSMRatio: true,
+			},
+		}
+		dets, _ := d.EvaluateWithIntraNode(nil, active, tel)
+		if len(dets) != 0 {
+			t.Fatalf("tick 1: expected 0 detections before streak reached, got %+v", dets)
+		}
+		dets, _ = d.EvaluateWithIntraNode(nil, active, tel)
+		if len(dets) != 1 || dets[0].NodeName != soloNode || dets[0].Dimension != DimIntraNodeSMSkew {
+			t.Fatalf("tick 2: expected intra_node_sm_skew detection on %s, got %+v", soloNode, dets)
+		}
+
+		tel[soloNode] = NodeTelemetry{
+			GPUUtilPct:          10,
+			HasGPUUtil:          true,
+			IntraNodeSMRatio:    0.40,
+			HasIntraNodeSMRatio: true,
+		}
+		dets, _ = d.EvaluateWithIntraNode(nil, active, tel)
+		if len(dets) != 0 {
+			t.Fatalf("expected idle node skipped for intra_node_sm_skew, got %+v", dets)
+		}
+	})
+}
+
 type fakeTelemetry struct {
-	smClock map[string]float64
-	gpuUtil map[string]float64
-	rdmaBW  map[string]float64
-	rdmaErr map[string]float64
-	err     error
+	smClock      map[string]float64
+	intraSkew    map[string]float64
+	gpuUtil      map[string]float64
+	tensorActive map[string]float64
+	rdmaBW       map[string]float64
+	rdmaErr      map[string]float64
+	err          error
 }
 
 func (f *fakeTelemetry) QueryByNode(
@@ -411,8 +505,12 @@ func (f *fakeTelemetry) QueryByNode(
 		return nil, f.err
 	}
 	switch {
+	case strings.Contains(promQL, "clamp_min"):
+		return f.intraSkew, nil
 	case strings.Contains(promQL, "DCGM_FI_DEV_SM_CLOCK"):
 		return f.smClock, nil
+	case strings.Contains(promQL, "DCGM_FI_PROF_PIPE_TENSOR_ACTIVE"):
+		return f.tensorActive, nil
 	case strings.Contains(promQL, "DCGM_FI_DEV_GPU_UTIL"):
 		return f.gpuUtil, nil
 	case strings.Contains(promQL, "transmitted_bytes"):

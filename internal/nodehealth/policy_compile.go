@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -28,6 +29,17 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
+)
+
+const (
+	defaultDomainCorrelationWindow   = 2 * time.Minute
+	defaultDomainCorrelationMinNodes = 3
+	defaultDomainCorrelationCooldown = 10 * time.Minute
+	defaultExpectedAllocatableHold   = 2 * time.Minute
+	defaultRemediationStepTimeout    = 10 * time.Minute
+	defaultRemediationMaxConcurrent  = 1
+	defaultRemediationMaxAttempts    = 2
+	defaultRemediationWindow         = 24 * time.Hour
 )
 
 func (s *PolicyStore) compilePolicyLocked(pol *nhv1alpha1.NodeHealthPolicy, existing *compiledPolicy) (*compiledPolicy, bool, error) {
@@ -114,6 +126,13 @@ func applyPolicyGeneralSpecs(pol *nhv1alpha1.NodeHealthPolicy, resolved *Resolve
 			return err
 		}
 	}
+	if err := applyPolicyAggregationAndCooldown(pol, resolved); err != nil {
+		return err
+	}
+	return applyPolicyFailoverAndGuards(pol, resolved, sec)
+}
+
+func applyPolicyAggregationAndCooldown(pol *nhv1alpha1.NodeHealthPolicy, resolved *ResolvedPolicy) error {
 	if pol.Spec.Aggregation != nil {
 		if pol.Spec.Aggregation.MinDistinctTasks != nil {
 			if *pol.Spec.Aggregation.MinDistinctTasks < 1 {
@@ -158,13 +177,228 @@ func applyPolicyGeneralSpecs(pol *nhv1alpha1.NodeHealthPolicy, resolved *Resolve
 			resolved.MaxDiagnosticsPerWindow = int(*pol.Spec.Cooldown.MaxDiagnosticsPerWindow)
 		}
 	}
-	if pol.Spec.Failover != nil && pol.Spec.Failover.StandbyTargetPerTopology != nil {
-		if *pol.Spec.Failover.StandbyTargetPerTopology < 0 || *pol.Spec.Failover.StandbyTargetPerTopology > 100 {
-			return fmt.Errorf("invalid failover.standbyTargetPerTopology in policy %q: must be between 0 and 100", pol.Name)
+	return nil
+}
+
+func applyPolicyFailoverAndGuards(pol *nhv1alpha1.NodeHealthPolicy, resolved *ResolvedPolicy, sec PolicySecurityConfig) error {
+	if pol.Spec.Failover != nil {
+		if pol.Spec.Failover.StandbyTargetPerTopology != nil {
+			if *pol.Spec.Failover.StandbyTargetPerTopology < 0 || *pol.Spec.Failover.StandbyTargetPerTopology > 100 {
+				return fmt.Errorf("invalid failover.standbyTargetPerTopology in policy %q: must be between 0 and 100", pol.Name)
+			}
+			resolved.StandbyTargetPerTopology = int(*pol.Spec.Failover.StandbyTargetPerTopology)
 		}
-		resolved.StandbyTargetPerTopology = int(*pol.Spec.Failover.StandbyTargetPerTopology)
+		if pol.Spec.Failover.MinWorkloadPriority != nil {
+			v := *pol.Spec.Failover.MinWorkloadPriority
+			resolved.FailoverMinWorkloadPriority = &v
+		}
+	}
+	if pol.Spec.Budget != nil && pol.Spec.Budget.DomainCorrelation != nil {
+		dc, err := compileDomainCorrelation(pol.Name, pol.Spec.Budget.DomainCorrelation)
+		if err != nil {
+			return err
+		}
+		resolved.DomainCorrelation = dc
+	}
+	if pol.Spec.ExpectedAllocatable != nil {
+		ea, err := compileExpectedAllocatable(pol.Name, pol.Spec.ExpectedAllocatable)
+		if err != nil {
+			return err
+		}
+		resolved.ExpectedAllocatable = ea
+	}
+	if pol.Spec.Remediation != nil {
+		rem, err := compilePolicyRemediation(pol.Name, pol.Spec.Remediation, resolved.DrainEnabled, sec)
+		if err != nil {
+			return err
+		}
+		resolved.Remediation = rem
 	}
 	return nil
+}
+
+func compileDomainCorrelation(policyName string, spec *nhv1alpha1.DomainCorrelationSpec) (DomainCorrelationConfig, error) {
+	if len(spec.TopologyLabels) == 0 {
+		return DomainCorrelationConfig{}, fmt.Errorf("invalid budget.domainCorrelation in policy %q: topologyLabels must not be empty", policyName)
+	}
+	labelsList := make([]string, 0, len(spec.TopologyLabels))
+	seen := make(map[string]struct{}, len(spec.TopologyLabels))
+	for _, raw := range spec.TopologyLabels {
+		k := strings.TrimSpace(raw)
+		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+			return DomainCorrelationConfig{}, fmt.Errorf("invalid budget.domainCorrelation.topologyLabels entry %q in policy %q: %s",
+				raw, policyName, strings.Join(errs, "; "))
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		labelsList = append(labelsList, k)
+	}
+	window := defaultDomainCorrelationWindow
+	if spec.Window != nil {
+		if spec.Window.Duration <= 0 {
+			return DomainCorrelationConfig{}, fmt.Errorf("invalid budget.domainCorrelation.window in policy %q: must be > 0", policyName)
+		}
+		window = spec.Window.Duration
+	}
+	minNodes := defaultDomainCorrelationMinNodes
+	if spec.MinAffectedNodes != nil {
+		if *spec.MinAffectedNodes < 2 || *spec.MinAffectedNodes > 1000 {
+			return DomainCorrelationConfig{}, fmt.Errorf("invalid budget.domainCorrelation.minAffectedNodes=%d in policy %q: must be between 2 and 1000",
+				*spec.MinAffectedNodes, policyName)
+		}
+		minNodes = int(*spec.MinAffectedNodes)
+	}
+	maxPct := 0
+	if spec.MaxDomainPercent != nil {
+		if *spec.MaxDomainPercent < 0 || *spec.MaxDomainPercent > 100 {
+			return DomainCorrelationConfig{}, fmt.Errorf("invalid budget.domainCorrelation.maxDomainPercent=%d in policy %q: must be between 0 and 100",
+				*spec.MaxDomainPercent, policyName)
+		}
+		maxPct = int(*spec.MaxDomainPercent)
+	}
+	cooldown := defaultDomainCorrelationCooldown
+	if spec.Cooldown != nil {
+		if spec.Cooldown.Duration <= 0 {
+			return DomainCorrelationConfig{}, fmt.Errorf("invalid budget.domainCorrelation.cooldown in policy %q: must be > 0", policyName)
+		}
+		cooldown = spec.Cooldown.Duration
+	}
+	return DomainCorrelationConfig{
+		TopologyLabels:   labelsList,
+		Window:           window,
+		MinAffectedNodes: minNodes,
+		MaxDomainPercent: maxPct,
+		Cooldown:         cooldown,
+	}, nil
+}
+
+func compileExpectedAllocatable(policyName string, spec *nhv1alpha1.ExpectedAllocatableSpec) (ExpectedAllocatableConfig, error) {
+	if len(spec.Resources) == 0 {
+		return ExpectedAllocatableConfig{}, fmt.Errorf("invalid expectedAllocatable in policy %q: resources must not be empty", policyName)
+	}
+	resList := make(corev1.ResourceList, len(spec.Resources))
+	for k, v := range spec.Resources {
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		if key == "" || val == "" {
+			return ExpectedAllocatableConfig{}, fmt.Errorf("invalid expectedAllocatable in policy %q: empty resource name or quantity", policyName)
+		}
+		qty, err := resource.ParseQuantity(val)
+		if err != nil {
+			return ExpectedAllocatableConfig{}, fmt.Errorf("invalid expectedAllocatable quantity %q for %q in policy %q: %w", val, key, policyName, err)
+		}
+		if qty.Sign() <= 0 {
+			return ExpectedAllocatableConfig{}, fmt.Errorf("invalid expectedAllocatable quantity %q for %q in policy %q: must be > 0", val, key, policyName)
+		}
+		resList[corev1.ResourceName(key)] = qty
+	}
+	action := spec.Action
+	switch action {
+	case "":
+		action = nhv1alpha1.ConditionActionUnhealthy
+	case nhv1alpha1.ConditionActionUnhealthy, nhv1alpha1.ConditionActionSuspected:
+	default:
+		return ExpectedAllocatableConfig{}, fmt.Errorf("invalid expectedAllocatable.action %q in policy %q", action, policyName)
+	}
+	hold := defaultExpectedAllocatableHold
+	if spec.HoldDuration != nil {
+		if spec.HoldDuration.Duration < 0 {
+			return ExpectedAllocatableConfig{}, fmt.Errorf("invalid expectedAllocatable.holdDuration in policy %q: must be >= 0", policyName)
+		}
+		hold = spec.HoldDuration.Duration
+	}
+	return ExpectedAllocatableConfig{
+		Resources:    resList,
+		Action:       action,
+		HoldDuration: hold,
+	}, nil
+}
+
+func compilePolicyRemediation(
+	policyName string,
+	spec *nhv1alpha1.RemediationSpec,
+	drainEnabled bool,
+	sec PolicySecurityConfig,
+) (RemediationConfig, error) {
+	enabled := spec.Enabled != nil && *spec.Enabled
+	if enabled && !sec.EnableRemediation {
+		return RemediationConfig{}, &SecurityPolicyError{
+			Message: fmt.Sprintf("policy %q requests remediation.enabled=true, which is disabled by controller security policy", policyName),
+		}
+	}
+	steps := make([]RemediationStepConfig, 0, len(spec.Steps))
+	for _, st := range spec.Steps {
+		switch st.Action {
+		case nhv1alpha1.RemediationActionGPUReset,
+			nhv1alpha1.RemediationActionRestartRuntime,
+			nhv1alpha1.RemediationActionNodeReboot:
+		default:
+			return RemediationConfig{}, fmt.Errorf("invalid remediation step action %q in policy %q", st.Action, policyName)
+		}
+		timeout := defaultRemediationStepTimeout
+		if st.Timeout != nil {
+			if st.Timeout.Duration <= 0 {
+				return RemediationConfig{}, fmt.Errorf("invalid remediation step %q timeout in policy %q: must be > 0", st.Action, policyName)
+			}
+			timeout = st.Timeout.Duration
+		}
+		steps = append(steps, RemediationStepConfig{Action: st.Action, Timeout: timeout})
+	}
+	if enabled && len(steps) == 0 {
+		steps = []RemediationStepConfig{
+			{Action: nhv1alpha1.RemediationActionGPUReset, Timeout: defaultRemediationStepTimeout},
+			{Action: nhv1alpha1.RemediationActionNodeReboot, Timeout: defaultRemediationStepTimeout},
+		}
+	}
+	reasons := make([]string, 0, len(spec.MatchReasons))
+	for _, r := range spec.MatchReasons {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			reasons = append(reasons, trimmed)
+		}
+	}
+	requireDrained := drainEnabled
+	if spec.RequireDrained != nil {
+		requireDrained = *spec.RequireDrained
+	}
+	maxConc := defaultRemediationMaxConcurrent
+	if spec.MaxConcurrent != nil {
+		if *spec.MaxConcurrent < 1 || *spec.MaxConcurrent > 100 {
+			return RemediationConfig{}, fmt.Errorf("invalid remediation.maxConcurrent=%d in policy %q: must be between 1 and 100",
+				*spec.MaxConcurrent, policyName)
+		}
+		maxConc = int(*spec.MaxConcurrent)
+	}
+	maxAttempts := defaultRemediationMaxAttempts
+	if spec.MaxAttemptsPerWindow != nil {
+		if *spec.MaxAttemptsPerWindow < 1 || *spec.MaxAttemptsPerWindow > 10 {
+			return RemediationConfig{}, fmt.Errorf("invalid remediation.maxAttemptsPerWindow=%d in policy %q: must be between 1 and 10",
+				*spec.MaxAttemptsPerWindow, policyName)
+		}
+		maxAttempts = int(*spec.MaxAttemptsPerWindow)
+	}
+	window := defaultRemediationWindow
+	if spec.Window != nil {
+		if spec.Window.Duration <= 0 {
+			return RemediationConfig{}, fmt.Errorf("invalid remediation.window in policy %q: must be > 0", policyName)
+		}
+		window = spec.Window.Duration
+	}
+	triggerVerify := true
+	if spec.TriggerVerifyAfterRemediation != nil {
+		triggerVerify = *spec.TriggerVerifyAfterRemediation
+	}
+	return RemediationConfig{
+		Enabled:                       enabled,
+		Steps:                         steps,
+		MatchReasons:                  reasons,
+		RequireDrained:                requireDrained,
+		MaxConcurrent:                 maxConc,
+		MaxAttemptsPerWindow:          maxAttempts,
+		Window:                        window,
+		TriggerVerifyAfterRemediation: triggerVerify,
+	}, nil
 }
 
 func compileMergedPolicyConditions(
@@ -236,6 +470,12 @@ func applyPolicyDrainSpec(policyName string, drain *nhv1alpha1.DrainSpec, resolv
 			return fmt.Errorf("invalid drain.timeout in policy %q: must be > 0", policyName)
 		}
 		resolved.DrainTimeout = drain.Timeout.Duration
+	}
+	if drain.PreDrainGracePeriod != nil {
+		if drain.PreDrainGracePeriod.Duration < 0 {
+			return fmt.Errorf("invalid drain.preDrainGracePeriod in policy %q: must be >= 0", policyName)
+		}
+		resolved.DrainPreGracePeriod = drain.PreDrainGracePeriod.Duration
 	}
 	if len(drain.SkipNamespaces) > 0 {
 		skipNS := make([]string, 0, len(drain.SkipNamespaces))
@@ -452,6 +692,11 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		pullSecrets = slices.Clone(fallback.ImagePullSecrets)
 	}
 
+	peerMode, peerFallback, peerPort, err := compileProfilePeerSettings(prof)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
+	}
+
 	return DiagnosticProfileConfig{
 		Name:                  prof.Name,
 		MatchReasons:          slices.Clone(prof.MatchReasons),
@@ -481,7 +726,39 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		MetricRules:           metricRules,
 		MinMetricValue:        minVal,
 		MetricOperator:        op,
+		PeerMode:              peerMode,
+		PeerFallbackMode:      peerFallback,
+		PeerPort:              peerPort,
 	}, nil
+}
+
+func compileProfilePeerSettings(prof nhv1alpha1.DiagnosticProfile) (mode, fallback string, port int32, err error) {
+	mode = strings.TrimSpace(prof.PeerMode)
+	switch mode {
+	case "", DiagnosticPeerModeSingleNode:
+		mode = DiagnosticPeerModeSingleNode
+	case DiagnosticPeerModeGoldenPeer:
+	default:
+		return "", "", 0, fmt.Errorf("invalid peerMode %q: must be %q or %q",
+			mode, DiagnosticPeerModeSingleNode, DiagnosticPeerModeGoldenPeer)
+	}
+	fallback = strings.TrimSpace(prof.PeerFallbackMode)
+	switch fallback {
+	case "", PeerFallbackModeLocal:
+		fallback = PeerFallbackModeLocal
+	case PeerFallbackModeInconclusive:
+	default:
+		return "", "", 0, fmt.Errorf("invalid peerFallbackMode %q: must be %q or %q",
+			fallback, PeerFallbackModeLocal, PeerFallbackModeInconclusive)
+	}
+	port = prof.PeerPort
+	if port < 0 || port > 65535 {
+		return "", "", 0, fmt.Errorf("invalid peerPort %d: must be between 0 and 65535", port)
+	}
+	if port == 0 {
+		port = DefaultGoldenPeerPort
+	}
+	return mode, fallback, port, nil
 }
 
 func compileDiagnosticTimeouts(

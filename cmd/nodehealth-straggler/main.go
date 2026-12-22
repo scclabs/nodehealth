@@ -82,11 +82,14 @@ type stragglerConfig struct {
 	maxReportsPerEval    int
 	reportCooldown       time.Duration
 	smClockRatio         float64
+	intraNodeSMSkewRatio float64
 	rdmaBWRatio          float64
 	rdmaMinPeerGbps      float64
 	rdmaErrPerSec        float64
 	gpuUtilRatio         float64
 	gpuUtilMinPeerPct    float64
+	tensorActiveRatio    float64
+	tensorActiveMinPeer  float64
 	madZScore            float64
 	targetResources      string
 	stableOwnerLabels    string
@@ -132,7 +135,9 @@ func registerStragglerFlags(fs *flag.FlagSet, cfg *stragglerConfig) {
 	fs.DurationVar(&cfg.reportCooldown, "report-cooldown", 30*time.Minute,
 		"Minimum time after a node's last-cleared-at before filing another straggler NodeReport.")
 	fs.Float64Var(&cfg.smClockRatio, "sm-clock-ratio", 0.80,
-		"Flag node when SM clock drops below this fraction of peer median.")
+		"Flag node when minimum GPU SM clock drops below this fraction of peer median.")
+	fs.Float64Var(&cfg.intraNodeSMSkewRatio, "intra-node-sm-skew-ratio", 0.80,
+		"Flag loaded node when its slowest-to-fastest GPU SM clock ratio drops below this threshold.")
 	fs.Float64Var(&cfg.rdmaBWRatio, "rdma-bw-ratio", 0.60,
 		"Flag node when RDMA bandwidth drops below this fraction of peer median.")
 	fs.Float64Var(&cfg.rdmaMinPeerGbps, "rdma-min-peer-gbps", 10,
@@ -143,6 +148,10 @@ func registerStragglerFlags(fs *flag.FlagSet, cfg *stragglerConfig) {
 		"Flag node when GPU utilization drops below this fraction of busy peer median.")
 	fs.Float64Var(&cfg.gpuUtilMinPeerPct, "gpu-util-min-peer-pct", 70,
 		"Minimum peer median GPU utilization (%) required before flagging utilization stalls.")
+	fs.Float64Var(&cfg.tensorActiveRatio, "tensor-active-ratio", 0.50,
+		"Flag node when tensor-core activity drops below this fraction of busy peer median.")
+	fs.Float64Var(&cfg.tensorActiveMinPeer, "tensor-active-min-peer", 0.20,
+		"Minimum peer median tensor-core active ratio (0-1) required before flagging tensor starvation.")
 	fs.Float64Var(&cfg.madZScore, "mad-z-score", 3.5, "Minimum robust MAD Z-score to flag an outlier.")
 	fs.StringVar(&cfg.targetResources, "target-resources",
 		strings.Join(nodehealth.DefaultFailoverTargetResources(), ","),
@@ -260,11 +269,14 @@ func main() {
 			MinPeerMedianGPUUtil: cfg.minPeerMedianGPUUtil,
 			ConsecutiveBreaches:  cfg.consecutiveBreaches,
 			SMClockRatio:         cfg.smClockRatio,
+			IntraNodeSMSkewRatio: cfg.intraNodeSMSkewRatio,
 			RDMABWRatio:          cfg.rdmaBWRatio,
 			RDMAMinPeerGbps:      cfg.rdmaMinPeerGbps,
 			RDMAErrPerSec:        cfg.rdmaErrPerSec,
 			GPUUtilRatio:         cfg.gpuUtilRatio,
 			GPUUtilMinPeerPct:    cfg.gpuUtilMinPeerPct,
+			TensorActiveRatio:    cfg.tensorActiveRatio,
+			TensorActiveMinPeer:  cfg.tensorActiveMinPeer,
 			MADZScore:            cfg.madZScore,
 		},
 		Queries: straggler.DefaultQueryTemplates(cfg.promNodeLabel, cfg.promRDMANodeLabel),

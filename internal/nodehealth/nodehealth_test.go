@@ -565,8 +565,8 @@ func TestCollectorEmitsQuarantinedAndReportGauges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(mfs) != 11 {
-		t.Fatalf("expected 11 metric families (4 global + 4 per-pool + 3 runtime gauges), got %d", len(mfs))
+	if len(mfs) != 12 {
+		t.Fatalf("expected 12 metric families (4 global + 4 per-pool + 4 runtime gauges), got %d", len(mfs))
 	}
 }
 

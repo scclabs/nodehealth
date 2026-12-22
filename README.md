@@ -37,6 +37,7 @@ helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
 | [多维基准诊断落地执行方案](docs/diagnostic-benchmark-plan.md) | 超越 `nccl-tests` 的多维基准（DCGM / `nvbandwidth` / GEMM+SDC / `perftest` / `STREAM` / `fio`）镜像工程与灰度标定方案 |
 | [备机定向补位（Standby Failover）方案](docs/standby-failover-plan.md) | 跨 Workload 零侵入热备节点定向留机、Pod/JobSet 准入容忍注入与修好自动回池机制 |
 | [运行期慢节点侦测与分级处置实施方案](docs/slow-node-detection-plan.md) | L1 软条件分级（`conditionRules`）、可信基础设施来源（`trustedSources`）、NPD 降级插件、同侪离群检测（`nodehealth-straggler`）与 L3 `slow-node-verify` 压测落地架构 |
+| [GPU/RDMA 集群故障增强处理执行方案](docs/fault-handling-enhancements-plan.md) | Xid 三级分级、拓扑域关联熔断、GPU/RDMA 容量漂移守卫、卡间偏斜/Tensor 活跃度慢检、解耦式分级自愈编排、Golden-Peer 联机诊断与 Pre-Drain Checkpoint 协同 |
 
 ## 许可
 

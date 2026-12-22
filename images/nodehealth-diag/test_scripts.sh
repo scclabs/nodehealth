@@ -28,7 +28,24 @@ if [[ "${1:-}" == "-L" ]]; then
   printf 'GPU 0: NVIDIA H100 (UUID: GPU-0)\nGPU 1: NVIDIA H100 (UUID: GPU-1)\n'
   exit 0
 fi
+if [[ "$*" == *"remapped_rows.pending"* ]]; then
+  if [[ "${MOCK_REMAP_PENDING:-false}" == "true" ]]; then
+    printf 'Yes\nNo\n'
+  else
+    printf 'No\nNo\n'
+  fi
+  exit 0
+fi
 printf '0, 5, 16, 0, 0\n1, 5, 16, 0, 0\n'
+EOF
+
+cat > "${MOCK_BIN}/lspci" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${MOCK_ACS_ENABLED:-false}" == "true" ]]; then
+  printf '00:01.0 PCI bridge\n\tACSCtl:\t+SrcValid -TransBlk +ReqRedir -CmpltRedir\n'
+else
+  printf '00:01.0 PCI bridge\n\tACSCtl:\t-SrcValid -TransBlk -ReqRedir -CmpltRedir\n'
+fi
 EOF
 
 cat > "${MOCK_BIN}/nvbandwidth" <<'EOF'
@@ -148,13 +165,22 @@ while IFS= read -r line; do
 done < "${OUT_FILE}"
 
 # Verify expected metrics are present
-for m in dcgm_diag_pass hbm_min_bw_gbps pcie_h2d_min_bw_gbps pcie_d2h_min_bw_gbps p2p_min_bw_gbps \
+for m in gpu_remap_pending_count fabric_manager_ok pcie_acs_disabled \
+         dcgm_diag_pass hbm_min_bw_gbps pcie_h2d_min_bw_gbps pcie_d2h_min_bw_gbps p2p_min_bw_gbps \
          gemm_min_tflops gemm_skew_pct gemm_sdc_errors gpu_max_temp_c gpu_thermal_throttle_count \
          nccl_allreduce_busbw_gbps nccl_alltoall_busbw_gbps \
          rdma_active_ports rdma_min_rate_gbps rdma_min_bw_gbps rdma_max_lat_us rdma_max_lat_p99_us rdma_err_delta \
          host_mem_bw_gbps storage_seq_write_mbps storage_randread_p99_ms; do
   grep -q "\"name\":\"${m}\"" "${OUT_FILE}" || { echo "Missing metric: ${m}" >&2; cat "${OUT_FILE}" >&2; exit 1; }
 done
+
+# Verify check_fabric_topo.sh detects pending row remaps and enabled PCIe ACS
+TOPO_OUT="${TMP_TEST}/fabric_topo.stdout"
+PATH="${MOCK_BIN}:${PATH}" MOCK_REMAP_PENDING=true MOCK_ACS_ENABLED=true DIAG_FABRIC_MANAGER_CHECK_CMD="false" \
+  "${ROOT_DIR}/bin/check_fabric_topo.sh" >"${TOPO_OUT}"
+grep -q '"name":"gpu_remap_pending_count","value":1' "${TOPO_OUT}" || { echo "Expected gpu_remap_pending_count=1" >&2; cat "${TOPO_OUT}" >&2; exit 1; }
+grep -q '"name":"fabric_manager_ok","value":0' "${TOPO_OUT}" || { echo "Expected fabric_manager_ok=0" >&2; cat "${TOPO_OUT}" >&2; exit 1; }
+grep -q '"name":"pcie_acs_disabled","value":0' "${TOPO_OUT}" || { echo "Expected pcie_acs_disabled=0" >&2; cat "${TOPO_OUT}" >&2; exit 1; }
 
 # Verify RDMA_LAT_STAT=p99 selects percentile_99 for rdma_max_lat_us
 P99_OUT="${TMP_TEST}/rdma_p99.stdout"

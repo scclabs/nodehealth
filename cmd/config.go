@@ -20,6 +20,7 @@ import (
 	"flag"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -100,7 +101,9 @@ type managerConfig struct {
 	enableDrain                       bool
 	maxConcurrentDrains               int
 	drainTimeout                      time.Duration
+	drainPreGracePeriod               time.Duration
 	drainSkipNamespaces               string
+	enableRemediation                 bool
 	enableEventBridge                 bool
 	eventBridgeAllowedControllers     string
 	eventBridgeAllowedKinds           string
@@ -117,6 +120,7 @@ type managerConfig struct {
 	failoverTopologyLabels            string
 	failoverAllowCrossTopology        bool
 	failoverStandbyTargetPerTopo      int
+	failoverMinWorkloadPriority       string
 	enableFailoverWebhook             bool
 	failoverWebhookPort               int
 	failoverWebhookCertDir            string
@@ -136,14 +140,15 @@ type managerConfig struct {
 }
 
 type parsedConfig struct {
-	condRules               []nodehealth.ConditionRule
-	poolSel                 labels.Selector
-	shardSel                labels.Selector
-	shard                   nodehealth.ShardConfig
-	extraRes                corev1.ResourceList
-	diagCmd                 []string
-	allowedImagePrefixes    []string
-	allowedHostPathPrefixes []string
+	condRules                   []nodehealth.ConditionRule
+	poolSel                     labels.Selector
+	shardSel                    labels.Selector
+	shard                       nodehealth.ShardConfig
+	extraRes                    corev1.ResourceList
+	diagCmd                     []string
+	allowedImagePrefixes        []string
+	allowedHostPathPrefixes     []string
+	failoverMinWorkloadPriority *int32
 }
 
 func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
@@ -280,8 +285,14 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"Maximum number of unhealthy nodes drained concurrently when --enable-drain is true.")
 	fs.DurationVar(&cfg.drainTimeout, "drain-timeout", 30*time.Minute,
 		"Timeout per node for safe drain before marking DrainTimeout without force-deleting pods.")
+	fs.DurationVar(&cfg.drainPreGracePeriod, "drain-pre-grace-period", 0,
+		"Optional pre-drain grace period before evicting pods so training workloads can "+
+			"flush emergency checkpoints (0s disables).")
 	fs.StringVar(&cfg.drainSkipNamespaces, "drain-skip-namespaces", "kube-system,nodehealth-system",
 		"Comma-separated namespaces skipped during safe drain.")
+	fs.BoolVar(&cfg.enableRemediation, "enable-remediation", false,
+		"Enable decoupled tiered auto-remediation state machine for confirmed unhealthy "+
+			"nodes (security ceiling for policies).")
 	fs.BoolVar(&cfg.enableEventBridge, "enable-event-bridge", true,
 		"Enable the SuspectedNodeFault Kubernetes Event bridge that translates Warning Events into Suspected NodeReports.")
 	fs.StringVar(&cfg.eventBridgeAllowedControllers, "event-bridge-allowed-controllers", "",
@@ -321,6 +332,8 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 	fs.IntVar(&cfg.failoverStandbyTargetPerTopo, "failover-standby-target-per-topology", 0,
 		"Default target count of standby (plus reserved) nodes per hardware/topology bucket "+
 			"when Verify clears an unhealthy node (0 disables automatic refill).")
+	fs.StringVar(&cfg.failoverMinWorkloadPriority, "failover-min-workload-priority", "",
+		"Optional minimum Pod priority required to reserve a standby failover node (empty disables priority gating).")
 	fs.BoolVar(&cfg.enableFailoverWebhook, "enable-failover-webhook", false,
 		"Enable built-in Pod Mutating Webhook (/mutate-v1-pod) "+
 			"to inject workload-scoped standby reservation tolerations.")
@@ -431,15 +444,26 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 		diagCmd = []string{cfg.diagnosticCommand}
 	}
 
+	var minWorkloadPrio *int32
+	if raw := strings.TrimSpace(cfg.failoverMinWorkloadPriority); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil {
+			return parsedConfig{}, fmt.Errorf("invalid flag failover-min-workload-priority=%q: must be a 32-bit integer", raw)
+		}
+		p := int32(v)
+		minWorkloadPrio = &p
+	}
+
 	return parsedConfig{
-		condRules:               condRules,
-		poolSel:                 poolSel,
-		shardSel:                shardSel,
-		shard:                   shardCfg,
-		extraRes:                extraRes,
-		diagCmd:                 diagCmd,
-		allowedImagePrefixes:    allowedPrefixes,
-		allowedHostPathPrefixes: allowedHostPathPrefixes,
+		condRules:                   condRules,
+		poolSel:                     poolSel,
+		shardSel:                    shardSel,
+		shard:                       shardCfg,
+		extraRes:                    extraRes,
+		diagCmd:                     diagCmd,
+		allowedImagePrefixes:        allowedPrefixes,
+		allowedHostPathPrefixes:     allowedHostPathPrefixes,
+		failoverMinWorkloadPriority: minWorkloadPrio,
 	}, nil
 }
 
@@ -483,6 +507,7 @@ func validateNumericAndDurationFlags(cfg managerConfig) error {
 		{"event-bridge-max-age", cfg.eventBridgeMaxAge, false},
 		{"aggregation-window", cfg.aggregationWindow, true},
 		{"drain-timeout", cfg.drainTimeout, true},
+		{"drain-pre-grace-period", cfg.drainPreGracePeriod, false},
 		{"webhook-timeout", cfg.webhookTimeout, true},
 		{"failover-reservation-ttl", cfg.failoverReservationTTL, true},
 		{"failover-victim-retention", cfg.failoverVictimRetention, true},

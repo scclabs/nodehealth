@@ -83,10 +83,15 @@ type refillReservation struct {
 	expiresAt time.Time
 }
 
+type goldenPeerLease struct {
+	reportName string
+	expiresAt  time.Time
+}
+
 // FailoverNodeIndex tracks per-node standby/reserved state in O(1)/O(S) (where
 // S is standby+reserved count << total cluster nodes N) for candidate selection,
-// crash-recovery deduplication, Verify refill concurrency control, Prometheus
-// scrape snapshots, and low-noise Pod-to-Node watch filtering.
+// crash-recovery deduplication, Verify refill concurrency control, Golden Peer
+// diagnostic leasing, Prometheus scrape snapshots, and low-noise Pod-to-Node watch filtering.
 type FailoverNodeIndex struct {
 	mu                  sync.RWMutex
 	shardID             atomic.Int64
@@ -100,9 +105,13 @@ type FailoverNodeIndex struct {
 	nodes               map[string]failoverNodeState
 	reservedByBadNode   map[string]string
 	refillReservations  map[string]refillReservation
+	goldenPeerLeases    map[string]goldenPeerLease
 }
 
-var _ metrics.FailoverStatsProvider = (*FailoverNodeIndex)(nil)
+var (
+	_ metrics.FailoverStatsProvider = (*FailoverNodeIndex)(nil)
+	_ GoldenPeerLeaseManager        = (*FailoverNodeIndex)(nil)
+)
 
 func cleanLabelKeyList(raw []string) []string {
 	out := make([]string, 0, len(raw))
@@ -152,6 +161,7 @@ func NewFailoverNodeIndex(
 		nodes:               make(map[string]failoverNodeState),
 		reservedByBadNode:   make(map[string]string),
 		refillReservations:  make(map[string]refillReservation),
+		goldenPeerLeases:    make(map[string]goldenPeerLease),
 	}
 	idx.shardCount.Store(1)
 	return idx
@@ -271,6 +281,7 @@ func (idx *FailoverNodeIndex) DeleteNode(nodeName string) {
 	}
 	delete(idx.nodes, nodeName)
 	delete(idx.refillReservations, nodeName)
+	delete(idx.goldenPeerLeases, nodeName)
 	idx.mu.Unlock()
 }
 
@@ -306,12 +317,16 @@ func (idx *FailoverNodeIndex) SelectStandbyNames(
 	wantMatch := extractLabelValues(badNode.Labels, idx.matchNodeLabels)
 	wantTopo := extractLabelValues(badNode.Labels, idx.topologyMatchLabels)
 
+	now := time.Now()
 	idx.mu.RLock()
 	var sameTopo []string
 	var otherTopo []string
 	for name, st := range idx.nodes {
 		if name == badNode.Name || !st.standby || st.reserved || !st.healthy ||
 			st.deleting || st.exempt || st.manualIntervention {
+			continue
+		}
+		if lease, leased := idx.goldenPeerLeases[name]; leased && now.Before(lease.expiresAt) {
 			continue
 		}
 		if !allowControlPlane && st.controlPlane {
@@ -403,6 +418,88 @@ func (idx *FailoverNodeIndex) ReleaseRefillReservation(nodeName string) {
 	idx.mu.Unlock()
 }
 
+// TryAcquireGoldenPeer leases one healthy idle standby Node matching targetNode's
+// hardware labels as a temporary Golden Peer responder for reportName.
+func (idx *FailoverNodeIndex) TryAcquireGoldenPeer(
+	targetNode *corev1.Node,
+	reportName string,
+	ttl time.Duration,
+	now time.Time,
+) (string, bool) {
+	if idx == nil || targetNode == nil || reportName == "" {
+		return "", false
+	}
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	wantMatch := extractLabelValues(targetNode.Labels, idx.matchNodeLabels)
+	wantTopo := extractLabelValues(targetNode.Labels, idx.topologyMatchLabels)
+
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.goldenPeerLeases == nil {
+		idx.goldenPeerLeases = make(map[string]goldenPeerLease)
+	}
+	for n, lease := range idx.goldenPeerLeases {
+		if !now.Before(lease.expiresAt) {
+			delete(idx.goldenPeerLeases, n)
+			continue
+		}
+		if lease.reportName == reportName {
+			idx.goldenPeerLeases[n] = goldenPeerLease{reportName: reportName, expiresAt: now.Add(ttl)}
+			return n, true
+		}
+	}
+
+	var sameTopo []string
+	var otherTopo []string
+	for name, st := range idx.nodes {
+		if name == targetNode.Name || !st.standby || st.reserved || !st.healthy ||
+			st.deleting || st.exempt || st.manualIntervention || st.controlPlane {
+			continue
+		}
+		if _, busy := idx.goldenPeerLeases[name]; busy {
+			continue
+		}
+		if !matchLabelValueSlices(wantMatch, st.matchVals) {
+			continue
+		}
+		if len(wantTopo) == 0 || matchLabelValueSlices(wantTopo, st.topoVals) {
+			sameTopo = append(sameTopo, name)
+		} else {
+			otherTopo = append(otherTopo, name)
+		}
+	}
+	var chosen string
+	if len(sameTopo) > 0 {
+		slices.Sort(sameTopo)
+		chosen = sameTopo[0]
+	} else if len(otherTopo) > 0 {
+		slices.Sort(otherTopo)
+		chosen = otherTopo[0]
+	}
+	if chosen == "" {
+		return "", false
+	}
+	idx.goldenPeerLeases[chosen] = goldenPeerLease{
+		reportName: reportName,
+		expiresAt:  now.Add(ttl),
+	}
+	return chosen, true
+}
+
+// ReleaseGoldenPeer releases the Golden Peer diagnostic lease held by reportName on peerNodeName.
+func (idx *FailoverNodeIndex) ReleaseGoldenPeer(peerNodeName, reportName string) {
+	if idx == nil || peerNodeName == "" {
+		return
+	}
+	idx.mu.Lock()
+	if cur, ok := idx.goldenPeerLeases[peerNodeName]; ok && (reportName == "" || cur.reportName == reportName) {
+		delete(idx.goldenPeerLeases, peerNodeName)
+	}
+	idx.mu.Unlock()
+}
+
 // IsReserved reports whether nodeName currently carries the reserved taint.
 func (idx *FailoverNodeIndex) IsReserved(nodeName string) bool {
 	if idx == nil || nodeName == "" {
@@ -480,6 +577,7 @@ type StandbyFailoverReconciler struct {
 	MatchNodeLabels            []string
 	TopologyMatchLabels        []string
 	AllowCrossTopologyFallback bool
+	MinWorkloadPriority        *int32
 	AllowControlPlane          bool
 	DryRun                     bool
 	UsePodNodeIndex            bool
@@ -729,12 +827,14 @@ func (r *StandbyFailoverReconciler) tryReserveStandbyCandidate(
 func (r *StandbyFailoverReconciler) reconcileUnhealthyNode(ctx context.Context, badNode *corev1.Node) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	var policyName string
+	var policyMinPriority *int32
 	if r.Policies != nil {
 		eff, matched := r.Policies.ResolveForNode(badNode)
 		if !matched {
 			return ctrl.Result{}, nil
 		}
 		policyName = eff.PolicyName
+		policyMinPriority = eff.FailoverMinWorkloadPriority
 	}
 	if IsExemptNode(badNode) {
 		return ctrl.Result{}, nil
@@ -767,10 +867,11 @@ func (r *StandbyFailoverReconciler) reconcileUnhealthyNode(ctx context.Context, 
 		return ctrl.Result{}, nil
 	}
 
-	victimID, err := r.resolveVictimID(ctx, badNode, now)
+	victim, err := r.resolveVictimEntry(ctx, badNode, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	victimID := victim.OwnerID
 	if victimID == "" {
 		if !dryRun {
 			if err := r.markBadNodeAllocated(ctx, badNode, faultToken, failoverAllocatedNoneValue, ""); err != nil {
@@ -778,6 +879,22 @@ func (r *StandbyFailoverReconciler) reconcileUnhealthyNode(ctx context.Context, 
 			}
 		}
 		metrics.FailoverAllocationsTotal.WithLabelValues("no_victim").Inc()
+		return ctrl.Result{}, nil
+	}
+
+	minPrio := r.effectiveMinWorkloadPriority(policyMinPriority)
+	if minPrio != nil && victim.HasPriority && victim.Priority < *minPrio {
+		if !dryRun {
+			if err := r.markBadNodeAllocated(ctx, badNode, faultToken, failoverAllocatedNoneValue, victimID); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		metrics.FailoverAllocationsTotal.WithLabelValues("below_priority").Inc()
+		msg := fmt.Sprintf("skipped standby reservation for workload %s (priority %d < minWorkloadPriority %d)",
+			victimID, victim.Priority, *minPrio)
+		logger.Info("Skipped standby Node reservation because workload priority is below threshold",
+			"node", badNode.Name, "victimID", victimID, "priority", victim.Priority, "minPriority", *minPrio)
+		r.event(badNode, corev1.EventTypeNormal, "StandbySkippedLowPriority", msg)
 		return ctrl.Result{}, nil
 	}
 
@@ -960,20 +1077,30 @@ func (r *StandbyFailoverReconciler) listPodsOnNode(ctx context.Context, nodeName
 	return onNode, nil
 }
 
-func (r *StandbyFailoverReconciler) resolveVictimID(ctx context.Context, badNode *corev1.Node, now time.Time) (string, error) {
-	if id := strings.TrimSpace(badNode.Annotations[FailoverVictimAnnotation]); id != "" {
-		return id, nil
+func (r *StandbyFailoverReconciler) effectiveMinWorkloadPriority(policyMin *int32) *int32 {
+	if policyMin != nil {
+		return policyMin
 	}
+	return r.MinWorkloadPriority
+}
+
+func (r *StandbyFailoverReconciler) resolveVictimEntry(ctx context.Context, badNode *corev1.Node, now time.Time) (NodeVictimEntry, error) {
 	if r.VictimTracker != nil {
-		if id, ok := r.VictimTracker.VictimForNode(badNode.Name, now); ok {
-			return id, nil
+		if entry, ok := r.VictimTracker.VictimDetailForNode(badNode.Name, now); ok && entry.OwnerID != "" {
+			if annID := strings.TrimSpace(badNode.Annotations[FailoverVictimAnnotation]); annID != "" && annID != entry.OwnerID {
+				return NodeVictimEntry{OwnerID: annID}, nil
+			}
+			return entry, nil
 		}
+	}
+	if id := strings.TrimSpace(badNode.Annotations[FailoverVictimAnnotation]); id != "" {
+		return NodeVictimEntry{OwnerID: id}, nil
 	}
 	onNode, err := r.listPodsOnNode(ctx, badNode.Name)
 	if err != nil {
-		return "", err
+		return NodeVictimEntry{}, err
 	}
-	return PrimaryVictimFromPods(onNode, r.targetResources(), r.stableOwnerLabelKeys()), nil
+	return PrimaryVictimEntryFromPods(onNode, r.targetResources(), r.stableOwnerLabelKeys()), nil
 }
 
 func (r *StandbyFailoverReconciler) isReservationClaimed(ctx context.Context, nodeName, ownerID string) (bool, error) {

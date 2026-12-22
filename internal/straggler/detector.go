@@ -32,24 +32,42 @@ const (
 	DimRDMAErr = "rdma_err"
 	// DimGPUUtil identifies sustained GPU utilization stall relative to busy peers.
 	DimGPUUtil = "gpu_util"
+	// DimIntraNodeSMSkew identifies a single degraded GPU lagging behind sibling GPUs on the same Node.
+	DimIntraNodeSMSkew = "intra_node_sm_skew"
+	// DimTensorActive identifies sustained tensor-core compute starvation relative to peers
+	// (catches NCCL spin-wait / hang where GPU_UTIL stays 100% while tensor active drops).
+	DimTensorActive = "tensor_active"
 
 	madScaleConstant      = 0.6745
 	madMinRelativeFloor   = 0.02
 	maxOutliersPerGroup   = 4
 	rdmaErrPeerMultiplier = 10.0
 	rdmaErrMaxPeerMedian  = 1.0
+	maxValidSkewRatio     = 1.05
 )
+
+// ActiveWorkloadNode identifies one eligible GPU Node running a mature workload
+// (used for single-node/small-workload intra-node GPU skew detection).
+type ActiveWorkloadNode struct {
+	NodeName   string
+	TaskRef    string
+	FailoverID string
+}
 
 // NodeTelemetry holds one evaluation cycle's aggregated runtime telemetry for a Node.
 type NodeTelemetry struct {
-	SMClockMHz       float64
-	HasSMClock       bool
-	GPUUtilPct       float64
-	HasGPUUtil       bool
-	RDMABytesPerSec  float64
-	HasRDMABW        bool
-	RDMAErrorsPerSec float64
-	HasRDMAErr       bool
+	SMClockMHz          float64
+	HasSMClock          bool
+	IntraNodeSMRatio    float64
+	HasIntraNodeSMRatio bool
+	GPUUtilPct          float64
+	HasGPUUtil          bool
+	TensorActive        float64
+	HasTensorActive     bool
+	RDMABytesPerSec     float64
+	HasRDMABW           bool
+	RDMAErrorsPerSec    float64
+	HasRDMAErr          bool
 }
 
 // DetectorConfig tunes the peer-group outlier thresholds and anti-flapping windows.
@@ -58,11 +76,14 @@ type DetectorConfig struct {
 	MinPeerMedianGPUUtil float64
 	ConsecutiveBreaches  int
 	SMClockRatio         float64
+	IntraNodeSMSkewRatio float64
 	RDMABWRatio          float64
 	RDMAMinPeerGbps      float64
 	RDMAErrPerSec        float64
 	GPUUtilRatio         float64
 	GPUUtilMinPeerPct    float64
+	TensorActiveRatio    float64
+	TensorActiveMinPeer  float64
 	MADZScore            float64
 }
 
@@ -73,11 +94,14 @@ func DefaultDetectorConfig() DetectorConfig {
 		MinPeerMedianGPUUtil: 30,
 		ConsecutiveBreaches:  5,
 		SMClockRatio:         0.80,
+		IntraNodeSMSkewRatio: 0.80,
 		RDMABWRatio:          0.60,
 		RDMAMinPeerGbps:      10,
 		RDMAErrPerSec:        20,
 		GPUUtilRatio:         0.50,
 		GPUUtilMinPeerPct:    70,
+		TensorActiveRatio:    0.50,
+		TensorActiveMinPeer:  0.20,
 		MADZScore:            3.5,
 	}
 }
@@ -130,6 +154,9 @@ func NewDetector(cfg DetectorConfig) *Detector {
 	if cfg.SMClockRatio <= 0 {
 		cfg.SMClockRatio = def.SMClockRatio
 	}
+	if cfg.IntraNodeSMSkewRatio <= 0 {
+		cfg.IntraNodeSMSkewRatio = def.IntraNodeSMSkewRatio
+	}
 	if cfg.RDMABWRatio <= 0 {
 		cfg.RDMABWRatio = def.RDMABWRatio
 	}
@@ -144,6 +171,12 @@ func NewDetector(cfg DetectorConfig) *Detector {
 	}
 	if cfg.GPUUtilMinPeerPct <= 0 {
 		cfg.GPUUtilMinPeerPct = def.GPUUtilMinPeerPct
+	}
+	if cfg.TensorActiveRatio <= 0 {
+		cfg.TensorActiveRatio = def.TensorActiveRatio
+	}
+	if cfg.TensorActiveMinPeer <= 0 {
+		cfg.TensorActiveMinPeer = def.TensorActiveMinPeer
 	}
 	if cfg.MADZScore <= 0 {
 		cfg.MADZScore = def.MADZScore
@@ -164,6 +197,17 @@ func (d *Detector) Reset() {
 // streaks (pruning stale entries to guarantee bounded memory), and returns
 // detections that have persisted for ConsecutiveBreaches consecutive cycles.
 func (d *Detector) Evaluate(groups []PeerGroup, telemetry map[string]NodeTelemetry) ([]Detection, EvalSummary) {
+	return d.EvaluateWithIntraNode(groups, nil, telemetry)
+}
+
+// EvaluateWithIntraNode evaluates both multi-node peer groups and per-node
+// intra-node GPU SM clock skew across all active GPU workloads (including
+// 1-3 node inference/fine-tuning jobs).
+func (d *Detector) EvaluateWithIntraNode(
+	groups []PeerGroup,
+	activeNodes []ActiveWorkloadNode,
+	telemetry map[string]NodeTelemetry,
+) ([]Detection, EvalSummary) {
 	summary := EvalSummary{ActivePeerGroups: len(groups)}
 	nextStreaks := make(map[breachKey]int, len(d.streaks))
 	var detections []Detection
@@ -214,6 +258,41 @@ func (d *Detector) Evaluate(groups []PeerGroup, telemetry map[string]NodeTelemet
 		}
 	}
 
+	if d.cfg.IntraNodeSMSkewRatio > 0 && len(activeNodes) > 0 {
+		for _, an := range activeNodes {
+			t, ok := telemetry[an.NodeName]
+			if !ok || !t.HasIntraNodeSMRatio || math.IsNaN(t.IntraNodeSMRatio) || math.IsInf(t.IntraNodeSMRatio, 0) {
+				continue
+			}
+			if t.IntraNodeSMRatio <= 0 || t.IntraNodeSMRatio > maxValidSkewRatio {
+				continue
+			}
+			if d.cfg.MinPeerMedianGPUUtil > 0 && t.HasGPUUtil && t.GPUUtilPct < d.cfg.MinPeerMedianGPUUtil {
+				continue
+			}
+			if t.IntraNodeSMRatio >= d.cfg.IntraNodeSMSkewRatio {
+				continue
+			}
+			bk := breachKey{
+				node:       an.NodeName,
+				failoverID: an.FailoverID,
+				dimension:  DimIntraNodeSMSkew,
+			}
+			streak := d.streaks[bk] + 1
+			nextStreaks[bk] = streak
+			if streak >= d.cfg.ConsecutiveBreaches {
+				detections = append(detections, Detection{
+					NodeName:   an.NodeName,
+					Dimension:  DimIntraNodeSMSkew,
+					TaskRef:    an.TaskRef,
+					FailoverID: an.FailoverID,
+					Evidence: fmt.Sprintf("dimension=%s min_to_max_ratio=%.2f threshold=%.2f streaks=%d",
+						DimIntraNodeSMSkew, t.IntraNodeSMRatio, d.cfg.IntraNodeSMSkewRatio, streak),
+				})
+			}
+		}
+	}
+
 	d.streaks = nextStreaks
 	slices.SortFunc(detections, func(a, b Detection) int {
 		if a.NodeName != b.NodeName {
@@ -253,7 +332,14 @@ func (d *Detector) evaluateGroup(g PeerGroup, telemetry map[string]NodeTelemetry
 		func(t NodeTelemetry) (float64, bool) { return t.GPUUtilPct, t.HasGPUUtil },
 	)...)
 
-	// 4. Localized RDMA error-rate surge.
+	// 4. Tensor-core active ratio relative drop (detects spin-wait hangs despite 100% GPU util).
+	out = append(out, d.evalLowerTail(
+		g.Nodes, telemetry, DimTensorActive, "",
+		d.cfg.TensorActiveRatio, d.cfg.TensorActiveMinPeer,
+		func(t NodeTelemetry) (float64, bool) { return t.TensorActive, t.HasTensorActive },
+	)...)
+
+	// 5. Localized RDMA error-rate surge.
 	out = append(out, d.evalRDMAErrorSurge(g.Nodes, telemetry)...)
 	return out
 }

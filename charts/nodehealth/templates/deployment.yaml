@@ -160,7 +160,11 @@ spec:
             - --enable-drain=true
             - --max-concurrent-drains={{ default 2 .Values.controller.drain.maxConcurrentDrains }}
             - --drain-timeout={{ default "30m" .Values.controller.drain.timeout }}
+            - --drain-pre-grace-period={{ default "0s" .Values.controller.drain.preDrainGracePeriod }}
             - --drain-skip-namespaces={{ default "kube-system,nodehealth-system" .Values.controller.drain.skipNamespaces }}
+            {{- end }}
+            {{- if and .Values.controller.remediation .Values.controller.remediation.enabled }}
+            - --enable-remediation=true
             {{- end }}
             {{- if and .Values.controller.eventBridge .Values.controller.eventBridge.enabled }}
             - --enable-event-bridge=true
@@ -190,6 +194,9 @@ spec:
             - --failover-topology-labels={{ default "topology.kubernetes.io/zone" $fo.topologyLabels }}
             - --failover-allow-cross-topology={{ default false $fo.allowCrossTopologyFallback }}
             - --failover-standby-target-per-topology={{ default 0 $fo.standbyTargetPerTopology }}
+            {{- if and (hasKey $fo "minWorkloadPriority") (ne ($fo.minWorkloadPriority | toString) "") }}
+            - --failover-min-workload-priority={{ $fo.minWorkloadPriority }}
+            {{- end }}
             - --enable-failover-webhook={{ default false $fowh.enabled }}
             - --failover-webhook-port={{ default 9443 $fowh.port }}
             - --failover-webhook-cert-dir={{ default "/tmp/k8s-webhook-server/serving-certs" $fowh.certDir }}

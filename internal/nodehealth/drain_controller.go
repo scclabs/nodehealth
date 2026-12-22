@@ -45,11 +45,23 @@ const (
 	// DrainStartedAtAnnotation records the RFC3339 timestamp when draining started.
 	DrainStartedAtAnnotation = DefaultAnnotationPrefix + "drain-started-at"
 
+	// DrainPendingAtAnnotation records the RFC3339 timestamp when PreDrainWait started.
+	DrainPendingAtAnnotation = DefaultAnnotationPrefix + "drain-pending-at"
+
+	// DrainEvictAfterAnnotation records the RFC3339 timestamp after which Pod eviction begins.
+	DrainEvictAfterAnnotation = DefaultAnnotationPrefix + "drain-evict-after"
+
+	// SkipPreDrainAnnotation bypasses PreDrainGracePeriod on a Node when set to "true".
+	SkipPreDrainAnnotation = DefaultAnnotationPrefix + "skip-pre-drain"
+
 	// NoDrainPodAnnotation skips evicting a Pod when set to "true".
 	NoDrainPodAnnotation = DefaultAnnotationPrefix + "no-drain"
 
 	// PodNodeNameIndexField is the field index key for listing Pods by spec.nodeName.
 	PodNodeNameIndexField = "spec.nodeName"
+
+	// DrainStatePreDrainWait indicates the Node is in the pre-drain emergency checkpoint grace window.
+	DrainStatePreDrainWait = "PreDrainWait"
 
 	// DrainStateDraining indicates the Node is actively being drained.
 	DrainStateDraining = "Draining"
@@ -73,6 +85,7 @@ const (
 	drainResultTimeout   = "timeout"
 	drainResultBlocked   = "blocked_by_pdb"
 	drainResultDryRun    = "dry_run"
+	drainResultPreWait   = "pre_drain_wait"
 )
 
 var defaultSkipDrainNamespaces = []string{"kube-system", "nodehealth-system"}
@@ -108,6 +121,11 @@ type NodeDrainReconciler struct {
 	// DrainTimeout caps how long a Node may remain in Draining state before
 	// transitioning to Timeout without force-deleting Pods (default 30m).
 	DrainTimeout time.Duration
+
+	// PreDrainGracePeriod optionally delays Pod eviction after quarantine so
+	// training workloads notified via NodeDrainPending can flush an emergency
+	// checkpoint and exit gracefully before eviction begins (default 0s).
+	PreDrainGracePeriod time.Duration
 
 	// SkipNamespaces lists namespaces whose Pods are never evicted
 	// (default: kube-system, nodehealth-system).
@@ -209,6 +227,12 @@ func (r *NodeDrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	now := r.now().UTC()
+	skipNS := r.effectiveSkipNamespaces(eff)
+	pods, podsListed, preRes, preDone, err := r.maybeWaitPreDrain(ctx, &node, eff, state, skipNS, now)
+	if preDone || err != nil {
+		return preRes, err
+	}
+
 	startedAt, err := r.ensureDrainingAnnotations(ctx, &node, now)
 	if err != nil {
 		if state != DrainStateDraining {
@@ -222,12 +246,14 @@ func (r *NodeDrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return r.handleTimeout(ctx, &node, eff, drainTimeout)
 	}
 
-	pods, err := r.listNodePods(ctx, node.Name)
-	if err != nil {
-		return ctrl.Result{}, err
+	if !podsListed {
+		pods, err = r.listNodePods(ctx, node.Name)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
-	evictedAny, deletingEvictable, pdbBlocked, evictionFailed := r.evictEligiblePods(ctx, &node, pods, r.effectiveSkipNamespaces(eff))
+	evictedAny, deletingEvictable, pdbBlocked, evictionFailed := r.evictEligiblePods(ctx, &node, pods, skipNS)
 
 	if !evictedAny && !deletingEvictable && !pdbBlocked && !evictionFailed {
 		return r.handleDrained(ctx, &node, eff)
@@ -267,6 +293,99 @@ func (r *NodeDrainReconciler) effectiveDrainTimeout(eff ResolvedPolicy) time.Dur
 		return r.DrainTimeout
 	}
 	return defaultDrainTimeout
+}
+
+func (r *NodeDrainReconciler) effectivePreDrainGrace(eff ResolvedPolicy) time.Duration {
+	if eff.DrainPreGracePeriod > 0 {
+		return eff.DrainPreGracePeriod
+	}
+	if r.PreDrainGracePeriod > 0 {
+		return r.PreDrainGracePeriod
+	}
+	return 0
+}
+
+func hasEvictablePods(pods []corev1.Pod, skipNS []string) bool {
+	for i := range pods {
+		if !shouldSkipPodForDrain(&pods[i], skipNS) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *NodeDrainReconciler) maybeWaitPreDrain(
+	ctx context.Context,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	state string,
+	skipNS []string,
+	now time.Time,
+) ([]corev1.Pod, bool, ctrl.Result, bool, error) {
+	grace := r.effectivePreDrainGrace(eff)
+	if grace <= 0 || state == DrainStateDraining || node.Annotations[SkipPreDrainAnnotation] == annotationValueTrue {
+		return nil, false, ctrl.Result{}, false, nil
+	}
+	pods, err := r.listNodePods(ctx, node.Name)
+	if err != nil {
+		if state != DrainStatePreDrainWait {
+			r.releaseSlot(node.Name)
+		}
+		return nil, false, ctrl.Result{}, true, err
+	}
+	if !hasEvictablePods(pods, skipNS) {
+		res, drainErr := r.handleDrained(ctx, node, eff)
+		return pods, true, res, true, drainErr
+	}
+	waitRes, waiting, waitErr := r.reconcilePreDrainGrace(ctx, node, eff, grace, now)
+	if waiting || waitErr != nil {
+		return pods, true, waitRes, true, waitErr
+	}
+	return pods, true, ctrl.Result{}, false, nil
+}
+
+func (r *NodeDrainReconciler) reconcilePreDrainGrace(
+	ctx context.Context,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	grace time.Duration,
+	now time.Time,
+) (ctrl.Result, bool, error) {
+	if node.Annotations[DrainStateAnnotation] == DrainStatePreDrainWait {
+		if evictAfter, ok := parseNodeTimeAnnotation(node, DrainEvictAfterAnnotation); ok && now.Before(evictAfter) {
+			rem := max(evictAfter.Sub(now), time.Second)
+			return ctrl.Result{RequeueAfter: min(rem, drainPollRequeue)}, true, nil
+		}
+		return ctrl.Result{}, false, nil
+	}
+
+	evictAfter := now.Add(grace)
+	orig := node.DeepCopy()
+	if node.Annotations == nil {
+		node.Annotations = make(map[string]string, 3)
+	}
+	node.Annotations[DrainStateAnnotation] = DrainStatePreDrainWait
+	node.Annotations[DrainPendingAtAnnotation] = now.Format(time.RFC3339)
+	node.Annotations[DrainEvictAfterAnnotation] = evictAfter.Format(time.RFC3339)
+	if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+		r.releaseSlot(node.Name)
+		return ctrl.Result{}, true, err
+	}
+	metrics.DrainsTotal.WithLabelValues(drainResultPreWait).Inc()
+	msg := fmt.Sprintf("pre-drain emergency checkpoint grace window started on node %s; eviction begins after %s",
+		node.Name, evictAfter.Format(time.RFC3339))
+	log.FromContext(ctx).Info("Started pre-drain checkpoint grace period on unhealthy Node",
+		"node", node.Name, "gracePeriod", grace.String(), "evictAfter", evictAfter.Format(time.RFC3339))
+	r.event(node, corev1.EventTypeWarning, "NodeDrainPending", msg)
+	r.notify(notify.EventPayload{
+		Event:   notify.EventNodeDrainPending,
+		Policy:  eff.PolicyName,
+		Node:    node.Name,
+		Layer:   "L3",
+		Reason:  "NodeDrainPending",
+		Message: msg,
+	})
+	return ctrl.Result{RequeueAfter: min(grace, drainPollRequeue)}, true, nil
 }
 
 func (r *NodeDrainReconciler) effectiveSkipNamespaces(eff ResolvedPolicy) []string {
@@ -338,12 +457,17 @@ func (r *NodeDrainReconciler) releaseSlot(nodeName string) {
 }
 
 func (r *NodeDrainReconciler) clearDrainAnnotations(ctx context.Context, node *corev1.Node) error {
-	if node.Annotations[DrainStateAnnotation] == "" && node.Annotations[DrainStartedAtAnnotation] == "" {
+	if node.Annotations[DrainStateAnnotation] == "" &&
+		node.Annotations[DrainStartedAtAnnotation] == "" &&
+		node.Annotations[DrainPendingAtAnnotation] == "" &&
+		node.Annotations[DrainEvictAfterAnnotation] == "" {
 		return nil
 	}
 	orig := node.DeepCopy()
 	delete(node.Annotations, DrainStateAnnotation)
 	delete(node.Annotations, DrainStartedAtAnnotation)
+	delete(node.Annotations, DrainPendingAtAnnotation)
+	delete(node.Annotations, DrainEvictAfterAnnotation)
 	if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
 		return err
 	}
@@ -587,6 +711,9 @@ func (r *NodeDrainReconciler) EventPredicate() predicate.Funcs {
 				return false
 			}
 			if oldNode.Annotations[ExemptAnnotation] != newNode.Annotations[ExemptAnnotation] {
+				return true
+			}
+			if oldNode.Annotations[SkipPreDrainAnnotation] != newNode.Annotations[SkipPreDrainAnnotation] {
 				return true
 			}
 			if oldNode.Annotations[DrainStateAnnotation] != newState {

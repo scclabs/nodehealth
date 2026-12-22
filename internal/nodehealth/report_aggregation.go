@@ -101,6 +101,41 @@ func (r *NodeReportReconciler) checkBudgetAndDryRun(
 	tier QuarantineTier,
 	now time.Time,
 ) (bool, ctrl.Result, error) {
+	if eff.DomainCorrelation.Enabled() && r.DomainTracker != nil &&
+		!eff.Budget.IsQuarantined(node) && tier == QuarantineTierSuspected {
+		dec := r.DomainTracker.CheckAndRecord(
+			eff.PolicyName,
+			eff.DomainCorrelation,
+			node,
+			report.Spec.Reason,
+			r.Policies.CountDomainPoolNodes,
+			now,
+		)
+		if dec.Suppressed {
+			metrics.RecordDomainCorrelationBlock(dec.DomainLabel, report.Spec.Reason)
+			report.Status.Phase = nhv1alpha1.ReportPhaseBlockedByBudget
+			report.Status.Message = dec.Message
+			r.setReadyCondition(report, metav1.ConditionFalse, "DomainFaultCorrelated", dec.Message)
+			r.event(report, corev1.EventTypeWarning, "DomainFaultCorrelated", dec.Message)
+			if dec.NewlyTripped {
+				r.notify(notify.EventPayload{
+					Event:     notify.EventDomainFaultDetected,
+					Timestamp: now.UTC(),
+					Policy:    eff.PolicyName,
+					Node:      node.Name,
+					Layer:     "L2",
+					Reason:    report.Spec.Reason,
+					Report:    report.Name,
+					Message:   dec.Message,
+				})
+			}
+			if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
+				return true, ctrl.Result{}, err
+			}
+			return true, ctrl.Result{RequeueAfter: min(dec.CooldownRemaining, budgetRetryRequeue)}, nil
+		}
+	}
+
 	ok, scope, budgetReason, err := eff.Budget.canQuarantineWithScope(node, tier)
 	if err != nil {
 		return true, ctrl.Result{}, err
@@ -349,6 +384,7 @@ func (r *NodeReportReconciler) finishReport(
 	now time.Time,
 	settleSiblings bool,
 ) error {
+	r.cleanupGoldenPeerJob(ctx, report)
 	report.Status.Phase = phase
 	report.Status.Message = msg
 	report.Status.CompletedAt = &metav1.Time{Time: now}

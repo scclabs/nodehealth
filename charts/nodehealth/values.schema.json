@@ -191,7 +191,15 @@
             "enabled": { "type": "boolean" },
             "maxConcurrentDrains": { "type": "integer", "minimum": 1 },
             "timeout": { "type": "string" },
+            "preDrainGracePeriod": { "type": "string" },
             "skipNamespaces": { "type": "string" }
+          }
+        },
+        "remediation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" }
           }
         },
         "eventBridge": {
@@ -220,6 +228,7 @@
             "topologyLabels": { "type": "string" },
             "allowCrossTopologyFallback": { "type": "boolean" },
             "standbyTargetPerTopology": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "minWorkloadPriority": { "type": ["string", "integer"] },
             "webhook": {
               "type": "object",
               "additionalProperties": false,
@@ -298,11 +307,14 @@
         "maxReportsPerEval": { "type": "integer", "minimum": 1 },
         "reportCooldown": { "type": "string" },
         "smClockRatio": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "intraNodeSMSkewRatio": { "type": "number", "minimum": 0, "maximum": 1 },
         "rdmaBWRatio": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
         "rdmaMinPeerGbps": { "type": "number", "minimum": 0 },
         "rdmaErrPerSec": { "type": "number", "minimum": 0 },
         "gpuUtilRatio": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
         "gpuUtilMinPeerPct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "tensorActiveRatio": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "tensorActiveMinPeer": { "type": "number", "minimum": 0, "maximum": 1 },
         "madZScore": { "type": "number", "exclusiveMinimum": 0 },
         "roleLabels": { "type": "string" },
         "gpuModelLabel": { "type": "string" },

@@ -23,12 +23,27 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+
+	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 )
 
 const (
 	// DefaultAcceleratorResource is the default device-plugin resource name
 	// requested by diagnostic Jobs when not overridden.
 	DefaultAcceleratorResource = "nvidia.com/gpu"
+
+	// DiagnosticPeerModeSingleNode runs diagnostics solely on the target node (default).
+	DiagnosticPeerModeSingleNode = "SingleNode"
+	// DiagnosticPeerModeGoldenPeer borrows a healthy idle standby node as a peer responder.
+	DiagnosticPeerModeGoldenPeer = "GoldenPeer"
+
+	// PeerFallbackModeLocal falls back to local loopback diagnostics when no Golden Peer is available.
+	PeerFallbackModeLocal = "FallbackLocal"
+	// PeerFallbackModeInconclusive terminates as Inconclusive when no Golden Peer is available.
+	PeerFallbackModeInconclusive = "Inconclusive"
+
+	// DefaultGoldenPeerPort is the default TCP base port for Golden Peer RDMA responder Jobs.
+	DefaultGoldenPeerPort = int32(18515)
 
 	defaultPoolLabel = "default"
 	maxEnvKeyLen     = 256
@@ -41,6 +56,7 @@ type PolicySecurityConfig struct {
 	AllowHostNetwork        bool
 	AllowIPCLock            bool
 	EnableDrain             bool
+	EnableRemediation       bool
 	RequireRunAsNonRoot     bool
 	MaxCPULimit             string
 	MaxMemoryLimit          string
@@ -100,30 +116,82 @@ type DiagnosticProfileConfig struct {
 	MetricRules           []CompiledMetricRule
 	MinMetricValue        float64
 	MetricOperator        string
+	PeerMode              string
+	PeerFallbackMode      string
+	PeerPort              int32
+}
+
+// DomainCorrelationConfig holds the compiled topology-domain correlation settings.
+type DomainCorrelationConfig struct {
+	TopologyLabels   []string
+	Window           time.Duration
+	MinAffectedNodes int
+	MaxDomainPercent int
+	Cooldown         time.Duration
+}
+
+// Enabled reports whether topology-domain correlation suppression is active.
+func (c DomainCorrelationConfig) Enabled() bool {
+	return len(c.TopologyLabels) > 0 && (c.MinAffectedNodes >= 2 || c.MaxDomainPercent > 0)
+}
+
+// ExpectedAllocatableConfig holds compiled minimum allocatable device guard rules.
+type ExpectedAllocatableConfig struct {
+	Resources    corev1.ResourceList
+	Action       nhv1alpha1.ConditionAction
+	HoldDuration time.Duration
+}
+
+// Enabled reports whether allocatable capacity drift detection is active.
+func (c ExpectedAllocatableConfig) Enabled() bool {
+	return len(c.Resources) > 0
+}
+
+// RemediationStepConfig holds one compiled remediation ladder step.
+type RemediationStepConfig struct {
+	Action  nhv1alpha1.RemediationStepAction
+	Timeout time.Duration
+}
+
+// RemediationConfig holds compiled decoupled tiered auto-remediation settings.
+type RemediationConfig struct {
+	Enabled                       bool
+	Steps                         []RemediationStepConfig
+	MatchReasons                  []string
+	RequireDrained                bool
+	MaxConcurrent                 int
+	MaxAttemptsPerWindow          int
+	Window                        time.Duration
+	TriggerVerifyAfterRemediation bool
 }
 
 // ResolvedPolicy holds all effective node health settings for a node, derived
 // either from a matching NodeHealthPolicy or the CLI default fallback.
 type ResolvedPolicy struct {
-	PolicyName                string
-	UnhealthyConditions       []ConditionRule
-	ConditionHoldDuration     time.Duration
-	AutoClearHealthy          bool
-	DryRun                    bool
-	DrainEnabled              bool
-	DrainTimeout              time.Duration
-	DrainSkipNamespaces       []string
-	Budget                    QuarantineBudget
-	MinDistinctTasks          int
-	AggregationWindow         time.Duration
-	RequireDistinctNamespaces bool
-	TrustedSources            []string
-	DiagnosticCooldown        time.Duration
-	FlappingWindow            time.Duration
-	MaxDiagnosticsPerWindow   int
-	StandbyTargetPerTopology  int
-	DefaultProfile            DiagnosticProfileConfig
-	Profiles                  []DiagnosticProfileConfig
+	PolicyName                  string
+	UnhealthyConditions         []ConditionRule
+	ConditionHoldDuration       time.Duration
+	AutoClearHealthy            bool
+	DryRun                      bool
+	DrainEnabled                bool
+	DrainTimeout                time.Duration
+	DrainPreGracePeriod         time.Duration
+	DrainSkipNamespaces         []string
+	Budget                      QuarantineBudget
+	DomainCorrelation           DomainCorrelationConfig
+	ExpectedAllocatable         ExpectedAllocatableConfig
+	Remediation                 RemediationConfig
+	MinDistinctTasks            int
+	AggregationWindow           time.Duration
+	RequireDistinctNamespaces   bool
+	TrustedSources              []string
+	DiagnosticCooldown          time.Duration
+	FlappingWindow              time.Duration
+	MaxDiagnosticsPerWindow     int
+	StandbyTargetPerTopology    int
+	FailoverMinWorkloadPriority *int32
+	DefaultProfile              DiagnosticProfileConfig
+	Profiles                    []DiagnosticProfileConfig
 }
 
 // SelectDiagnosticProfile returns the first profile whose MatchReasons contains
@@ -172,14 +240,15 @@ type eqIndexBucket struct {
 }
 
 type policySnapshot struct {
-	version           uint64
-	policies          []*compiledPolicy
-	byName            map[string]*compiledPolicy
-	eqBuckets         []eqIndexBucket
-	fallbackPolicies  []indexedPolicy
-	watchedLabelKeys  []string
-	watchAllLabels    bool
-	watchedConditions []corev1.NodeConditionType
+	version                uint64
+	policies               []*compiledPolicy
+	byName                 map[string]*compiledPolicy
+	eqBuckets              []eqIndexBucket
+	fallbackPolicies       []indexedPolicy
+	watchedLabelKeys       []string
+	watchAllLabels         bool
+	watchedConditions      []corev1.NodeConditionType
+	watchedAllocatableKeys []corev1.ResourceName
 }
 
 const ownerCacheShards = 64

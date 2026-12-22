@@ -126,4 +126,20 @@ spec:
           annotations:
             summary: NodeHealth straggler detector Prometheus queries are failing
             description: nodehealth-straggler failed three or more Prometheus telemetry queries in the last 15 minutes; check Prometheus connectivity, TLS, or NetworkPolicy configuration.
+        - alert: NodeHealthDomainFaultCorrelated
+          expr: increase(nodehealth_domain_correlation_blocks_total[15m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: NodeHealth detected a correlated topology-domain infrastructure fault
+            description: Multiple nodes in the same topology domain ({{`{{ $labels.domain_label }}`}}) reported {{`{{ $labels.reason }}`}} within the burst window; quarantines were suppressed to protect pool budgets and standby nodes. Inspect ToR/Leaf switches, NVLink domains, PDUs, cooling CDUs, or shared storage.
+        - alert: NodeHealthRemediationExhausted
+          expr: increase(nodehealth_remediation_actions_total{result="exhausted"}[30m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: NodeHealth automated remediation ladder exhausted and RMA required
+            description: One or more confirmed unhealthy nodes exhausted their tiered remediation steps without passing verification and are marked repair-required for hardware inspection.
 {{- end }}

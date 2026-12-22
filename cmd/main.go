@@ -260,17 +260,20 @@ func registerTrackerHandlers(
 func setupControllers(
 	mgr ctrl.Manager,
 	cfg managerConfig,
-	shard nodehealth.ShardConfig,
+	parsed parsedConfig,
 	policyStore *nodehealth.PolicyStore,
 	notifier notify.Notifier,
 	podLogReader nodehealth.PodLogReader,
 	victimTracker *nodehealth.NodeVictimTracker,
 	failoverNodeIndex *nodehealth.FailoverNodeIndex,
-) metrics.DrainStatsProvider {
+) (metrics.DrainStatsProvider, metrics.RemediationStatsProvider) {
+	shard := parsed.shard
 	stableOwnerLabels := splitList(cfg.failoverStableOwnerLabels)
 	targetResources := splitList(cfg.failoverTargetResources)
+	domainTracker := nodehealth.NewDomainCorrelationTracker()
 
 	var standbyRefill nodehealth.StandbyRefillChecker
+	var goldenPeerPool nodehealth.GoldenPeerLeaseManager
 	if cfg.enableFailover {
 		failoverRec := &nodehealth.StandbyFailoverReconciler{
 			Client:                     mgr.GetClient(),
@@ -290,6 +293,7 @@ func setupControllers(
 			MatchNodeLabels:            splitList(cfg.failoverMatchNodeLabels),
 			TopologyMatchLabels:        splitList(cfg.failoverTopologyLabels),
 			AllowCrossTopologyFallback: cfg.failoverAllowCrossTopology,
+			MinWorkloadPriority:        parsed.failoverMinWorkloadPriority,
 			AllowControlPlane:          cfg.allowControlPlane,
 			DryRun:                     cfg.dryRun,
 			MaxConcurrentReconciles:    cfg.maxConcurrentReconciles,
@@ -299,6 +303,7 @@ func setupControllers(
 			os.Exit(1)
 		}
 		standbyRefill = failoverRec
+		goldenPeerPool = failoverNodeIndex
 	}
 
 	if cfg.enableFailoverWebhook {
@@ -328,6 +333,7 @@ func setupControllers(
 		EnableAutoVerify:        cfg.enableAutoVerify,
 		Notifier:                notifier,
 		VictimTracker:           victimTracker,
+		DomainTracker:           domainTracker,
 		MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-conditions")
@@ -350,6 +356,8 @@ func setupControllers(
 		StableOwnerLabelKeys:    stableOwnerLabels,
 		VictimTracker:           victimTracker,
 		StandbyRefill:           standbyRefill,
+		DomainTracker:           domainTracker,
+		GoldenPeerPool:          goldenPeerPool,
 		DryRun:                  cfg.dryRun,
 		ReportTTL:               cfg.reportTTL,
 		Notifier:                notifier,
@@ -390,6 +398,7 @@ func setupControllers(
 		}
 	}
 
+	var drainStats metrics.DrainStatsProvider
 	if cfg.enableDrain {
 		drainRec := &nodehealth.NodeDrainReconciler{
 			Client:                  mgr.GetClient(),
@@ -400,6 +409,7 @@ func setupControllers(
 			AllowControlPlane:       cfg.allowControlPlane,
 			MaxConcurrentDrains:     cfg.maxConcurrentDrains,
 			DrainTimeout:            cfg.drainTimeout,
+			PreDrainGracePeriod:     cfg.drainPreGracePeriod,
 			SkipNamespaces:          splitList(cfg.drainSkipNamespaces),
 			DryRun:                  cfg.dryRun,
 			Notifier:                notifier,
@@ -409,9 +419,28 @@ func setupControllers(
 			setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-drain")
 			os.Exit(1)
 		}
-		return drainRec
+		drainStats = drainRec
 	}
-	return nil
+
+	var remStats metrics.RemediationStatsProvider
+	if cfg.enableRemediation {
+		remRec := &nodehealth.NodeRemediationReconciler{
+			Client:                  mgr.GetClient(),
+			Policies:                policyStore,
+			Shard:                   shard,
+			UnhealthyTaintKey:       cfg.unhealthyTaintKey,
+			AllowControlPlane:       cfg.allowControlPlane,
+			DryRun:                  cfg.dryRun,
+			Notifier:                notifier,
+			MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
+		}
+		if err := remRec.SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-remediation")
+			os.Exit(1)
+		}
+		remStats = remRec
+	}
+	return drainStats, remStats
 }
 
 type cacheSyncRunnable struct {
@@ -500,21 +529,23 @@ func main() {
 		diagRunAsUser = &uid
 	}
 	defaultPolicy := nodehealth.ResolvedPolicy{
-		UnhealthyConditions:       parsed.condRules,
-		ConditionHoldDuration:     cfg.conditionHoldDuration,
-		AutoClearHealthy:          cfg.autoClearHealthy,
-		DrainEnabled:              cfg.enableDrain,
-		DrainTimeout:              cfg.drainTimeout,
-		DrainSkipNamespaces:       splitList(cfg.drainSkipNamespaces),
-		Budget:                    budget,
-		MinDistinctTasks:          cfg.minDistinctTasks,
-		AggregationWindow:         cfg.aggregationWindow,
-		RequireDistinctNamespaces: cfg.requireDistinctNamespaces,
-		TrustedSources:            splitList(cfg.trustedReportSources),
-		DiagnosticCooldown:        cfg.diagnosticCooldown,
-		FlappingWindow:            cfg.flappingWindow,
-		MaxDiagnosticsPerWindow:   cfg.maxDiagnosticsPerWindow,
-		StandbyTargetPerTopology:  cfg.failoverStandbyTargetPerTopo,
+		UnhealthyConditions:         parsed.condRules,
+		ConditionHoldDuration:       cfg.conditionHoldDuration,
+		AutoClearHealthy:            cfg.autoClearHealthy,
+		DrainEnabled:                cfg.enableDrain,
+		DrainTimeout:                cfg.drainTimeout,
+		DrainPreGracePeriod:         cfg.drainPreGracePeriod,
+		DrainSkipNamespaces:         splitList(cfg.drainSkipNamespaces),
+		Budget:                      budget,
+		MinDistinctTasks:            cfg.minDistinctTasks,
+		AggregationWindow:           cfg.aggregationWindow,
+		RequireDistinctNamespaces:   cfg.requireDistinctNamespaces,
+		TrustedSources:              splitList(cfg.trustedReportSources),
+		DiagnosticCooldown:          cfg.diagnosticCooldown,
+		FlappingWindow:              cfg.flappingWindow,
+		MaxDiagnosticsPerWindow:     cfg.maxDiagnosticsPerWindow,
+		StandbyTargetPerTopology:    cfg.failoverStandbyTargetPerTopo,
+		FailoverMinWorkloadPriority: parsed.failoverMinWorkloadPriority,
 		DefaultProfile: nodehealth.DiagnosticProfileConfig{
 			Image:                 cfg.diagnosticImage,
 			Command:               parsed.diagCmd,
@@ -544,6 +575,7 @@ func main() {
 		AllowHostNetwork:        cfg.diagnosticHostNetwork,
 		AllowIPCLock:            cfg.diagnosticAllowIPCLock,
 		EnableDrain:             cfg.enableDrain,
+		EnableRemediation:       cfg.enableRemediation,
 		RequireRunAsNonRoot:     cfg.diagnosticRunAsNonRoot,
 		MaxCPULimit:             strings.TrimSpace(cfg.diagnosticMaxCPULimit),
 		MaxMemoryLimit:          strings.TrimSpace(cfg.diagnosticMaxMemoryLimit),
@@ -596,12 +628,15 @@ func main() {
 		return string(raw), nil
 	}
 
-	drainStats := setupControllers(
-		mgr, cfg, parsed.shard, policyStore, notifier, podLogReader, victimTracker, failoverNodeIndex,
+	drainStats, remStats := setupControllers(
+		mgr, cfg, parsed, policyStore, notifier, podLogReader, victimTracker, failoverNodeIndex,
 	)
 	var metricOpts []metrics.CollectorOption
 	if drainStats != nil {
 		metricOpts = append(metricOpts, metrics.WithDrainStats(drainStats))
+	}
+	if remStats != nil {
+		metricOpts = append(metricOpts, metrics.WithRemediationStats(remStats))
 	}
 	if webhookNotifier != nil {
 		metricOpts = append(metricOpts, metrics.WithWebhookStats(webhookNotifier))
@@ -639,6 +674,7 @@ func main() {
 		"requireDistinctNamespaces", cfg.requireDistinctNamespaces,
 		"dryRun", cfg.dryRun,
 		"enableDrain", cfg.enableDrain,
+		"enableRemediation", cfg.enableRemediation,
 		"enableAutoVerify", cfg.enableAutoVerify,
 		"enableEventBridge", cfg.enableEventBridge,
 		"enableFailover", cfg.enableFailover,
