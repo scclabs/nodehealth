@@ -2,5 +2,5 @@ apiVersion: v2
 name: nodehealth
 description: Standalone GPU/RDMA node health quarantine and active diagnostic controller
 type: application
-version: 0.5.0
-appVersion: "0.5.0"
+version: 0.6.0
+appVersion: "0.6.0"
