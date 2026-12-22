@@ -150,7 +150,8 @@ func (r *NodeReportReconciler) reconcileConfirmedImmediate(
 	eff ResolvedPolicy,
 	now time.Time,
 ) (ctrl.Result, error) {
-	if err := r.escalateNode(ctx, node, report.Spec.Reason, "L2/nodereport/"+report.Name, now); err != nil {
+	victimID := r.resolveReportVictimID(report, node, now)
+	if err := r.escalateNodeWithVictim(ctx, node, report.Spec.Reason, "L2/nodereport/"+report.Name, victimID, now); err != nil {
 		eff.Budget.ReleaseReservation(node.Name)
 		return ctrl.Result{}, err
 	}

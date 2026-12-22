@@ -133,6 +133,14 @@ type EventBridgeReconciler struct {
 	// Callers should set this to true when NodeNameIndexField is registered on the Manager.
 	UseNodeIndex bool
 
+	// VictimTracker optionally snapshots the active or recently departed primary
+	// workload failover ID onto bridged NodeReports at event ingestion time.
+	VictimTracker *NodeVictimTracker
+
+	// StableOwnerLabelKeys lists precise top-level workload labels used when
+	// deriving a fallback failover ID from SuspectedNodeFault task references.
+	StableOwnerLabelKeys []string
+
 	// Now is overridable for tests.
 	Now func() time.Time
 
@@ -173,6 +181,7 @@ func (r *EventBridgeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	report := buildNodeReportFromEvent(&ev, nodeName)
+	r.snapshotFailoverVictim(report, nodeName)
 
 	unlock := r.lockNodeBridge(nodeName)
 	defer unlock()
@@ -322,6 +331,28 @@ func (r *EventBridgeReconciler) now() time.Time {
 		return r.Now()
 	}
 	return time.Now()
+}
+
+func (r *EventBridgeReconciler) snapshotFailoverVictim(report *nhv1alpha1.NodeReport, nodeName string) {
+	if report == nil {
+		return
+	}
+	var victimID string
+	if r.VictimTracker != nil {
+		if id, ok := r.VictimTracker.VictimForNode(nodeName, r.now()); ok && id != "" {
+			victimID = id
+		}
+	}
+	if victimID == "" && report.Spec.TaskRef != "" {
+		victimID = DeriveFailoverIDFromTaskRef(report.Spec.TaskRef, r.StableOwnerLabelKeys)
+	}
+	if victimID == "" {
+		return
+	}
+	if report.Annotations == nil {
+		report.Annotations = make(map[string]string, 1)
+	}
+	report.Annotations[FailoverVictimAnnotation] = victimID
 }
 
 // EventBridgePredicate admits only newly observed Warning SuspectedNodeFault

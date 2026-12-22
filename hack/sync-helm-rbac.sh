@@ -53,6 +53,11 @@ EOF
     resources: ["events"]
     verbs: ["get", "list", "watch"]
 {{- end }}
+{{- if and .Values.controller.failover .Values.controller.failover.enabled }}
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

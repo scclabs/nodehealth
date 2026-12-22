@@ -135,6 +135,31 @@ controller:
     allowedKinds: ""
     allowedNamespaces: ""
     maxAge: "30m"
+  failover:
+    enabled: false
+    standbyTaintKey: "scclabs.dev/standby"
+    reservedTaintKey: "scclabs.dev/reserved-for"
+    reservationTTL: "10m"
+    victimRetentionWindow: "10m"
+    targetResources: "nvidia.com/gpu,amd.com/gpu,huawei.com/Ascend910"
+    stableOwnerLabels: "training.scclabs.dev/task,jobset.sigs.k8s.io/jobset-name,leaderworkerset.sigs.k8s.io/name,ray.io/cluster,training.kubeflow.org/job-name"
+    matchNodeLabels: "nvidia.com/gpu.product"
+    topologyLabels: "topology.kubernetes.io/zone"
+    allowCrossTopologyFallback: false
+    standbyTargetPerTopology: 0
+    webhook:
+      enabled: false
+      port: 9443
+      timeoutSeconds: 2
+      certDir: "/tmp/k8s-webhook-server/serving-certs"
+      certName: "tls.crt"
+      keyName: "tls.key"
+      secretName: ""
+      certManager:
+        enabled: false
+        issuerRef:
+          name: selfsigned-cluster-issuer
+          kind: ClusterIssuer
   webhook:
     url: ""
     allowHTTP: false

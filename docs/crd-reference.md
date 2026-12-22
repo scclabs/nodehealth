@@ -164,6 +164,13 @@ spec:
 | `minMetricValue` | **Deprecated（`v1beta1` 计划收口至 `metricRules`）**：单指标阈值（字符串形式的十进制数） |
 | `metricOperator` | **Deprecated（`v1beta1` 计划收口至 `metricRules`）**：单指标阈值比较方向 `gte` 或 `lte` |
 
+#### `failover`（备机补位配置）
+
+| 字段 | 说明 |
+| --- | --- |
+| `failover` | 节点池级备机补位与修好回池配置（可选） |
+| `standbyTargetPerTopology` | 节点经 `Verify` 验收通过摘除永久污点后，同机型+同拓扑域维持的目标热备节点数（含在途 `reserved` 节点，`0`~`100`，`0` 关闭自动回填） |
+
 ### `status` 字段
 
 | 字段 | 说明 |

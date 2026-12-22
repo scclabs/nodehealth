@@ -169,10 +169,11 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 		containerCmd = []string{"/bin/sh", "-c", strings.Join(cmd, "\n")}
 	}
 	timeout := resolveDiagnosticJobDeadline(report.Spec.Action, prof)
-	tolerations := make([]corev1.Toleration, 0, 2+len(r.ExtraTolerationKeys))
+	tolerations := make([]corev1.Toleration, 0, 3+len(r.ExtraTolerationKeys))
 	tolerations = append(tolerations,
 		corev1.Toleration{Key: r.suspectedKey(), Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
 		corev1.Toleration{Key: r.unhealthyKey(), Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+		corev1.Toleration{Key: r.standbyKey(), Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
 	)
 	for _, k := range r.ExtraTolerationKeys {
 		tolerations = append(tolerations, corev1.Toleration{

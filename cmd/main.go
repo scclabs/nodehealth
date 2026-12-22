@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 	"github.com/scclabs/nodehealth/internal/metrics"
@@ -96,7 +97,11 @@ func buildNotifier(cfg managerConfig) (notify.Notifier, *notify.WebhookNotifier)
 const defaultGracefulShutdownTimeout = 25 * time.Second
 
 func buildManagerOptions(cfg managerConfig, shardSel labels.Selector, shard nodehealth.ShardConfig) ctrl.Options {
-	var tlsOpts []func(*tls.Config)
+	tlsOpts := []func(*tls.Config){
+		func(c *tls.Config) {
+			c.MinVersion = tls.VersionTLS12
+		},
+	}
 	if !cfg.enableHTTP2 {
 		tlsOpts = append(tlsOpts, func(c *tls.Config) {
 			c.NextProtos = []string{"http/1.1"}
@@ -112,6 +117,20 @@ func buildManagerOptions(cfg managerConfig, shardSel labels.Selector, shard node
 	}
 	if cfg.secureMetrics {
 		metricsOpts.FilterProvider = filters.WithAuthenticationAndAuthorization
+	}
+
+	var webhookServer webhook.Server
+	if cfg.enableFailoverWebhook {
+		webhookOpts := webhook.Options{
+			Port:    cfg.failoverWebhookPort,
+			TLSOpts: tlsOpts,
+		}
+		if dir := strings.TrimSpace(cfg.failoverWebhookCertDir); dir != "" {
+			webhookOpts.CertDir = dir
+			webhookOpts.CertName = strings.TrimSpace(cfg.failoverWebhookCertName)
+			webhookOpts.KeyName = strings.TrimSpace(cfg.failoverWebhookKeyName)
+		}
+		webhookServer = webhook.NewServer(webhookOpts)
 	}
 
 	diagSelector := labels.SelectorFromSet(labels.Set{
@@ -132,16 +151,27 @@ func buildManagerOptions(cfg managerConfig, shardSel labels.Selector, shard node
 		nodeCacheCfg.Label = shardSel
 	}
 
+	podCacheCfg := cache.ByObject{
+		Namespaces: map[string]cache.Config{cfg.diagnosticNamespace: {}},
+		Label:      diagSelector,
+		Transform:  nodehealth.TransformPodForCache,
+	}
+	if cfg.enableFailover {
+		podCacheCfg = cache.ByObject{
+			Transform: nodehealth.NewFailoverPodTransform(
+				cfg.diagnosticNamespace,
+				splitList(cfg.failoverStableOwnerLabels),
+				splitList(cfg.failoverTargetResources),
+			),
+		}
+	}
+
 	byObject := map[client.Object]cache.ByObject{
 		&corev1.Node{}: nodeCacheCfg,
 		&nhv1alpha1.NodeReport{}: {
 			Transform: nodehealth.NewShardAwareReportTransform(shard),
 		},
-		&corev1.Pod{}: {
-			Namespaces: map[string]cache.Config{cfg.diagnosticNamespace: {}},
-			Label:      diagSelector,
-			Transform:  nodehealth.TransformPodForCache,
-		},
+		&corev1.Pod{}: podCacheCfg,
 		&batchv1.Job{}: {
 			Namespaces: map[string]cache.Config{cfg.diagnosticNamespace: {}},
 			Label:      diagSelector,
@@ -157,6 +187,7 @@ func buildManagerOptions(cfg managerConfig, shardSel labels.Selector, shard node
 	return ctrl.Options{
 		Scheme:                        scheme,
 		Metrics:                       metricsOpts,
+		WebhookServer:                 webhookServer,
 		HealthProbeBindAddress:        cfg.probeAddr,
 		LeaderElection:                cfg.enableLeaderElection,
 		LeaderElectionID:              leaderElectionID,
@@ -173,6 +204,8 @@ func registerTrackerHandlers(
 	mgr ctrl.Manager,
 	policyStore *nodehealth.PolicyStore,
 	reportTracker *nodehealth.ReportTracker,
+	victimTracker *nodehealth.NodeVictimTracker,
+	failoverNodeIndex *nodehealth.FailoverNodeIndex,
 ) {
 	if nodeInformer, err := mgr.GetCache().GetInformer(context.Background(), &corev1.Node{}); err != nil {
 		setupLog.Error(err, "Failed to register Node informer handler")
@@ -184,6 +217,12 @@ func registerTrackerHandlers(
 		if _, err := nodeInformer.AddEventHandler(policyStore.NodeEventHandler()); err != nil {
 			setupLog.Error(err, "Failed to attach PolicyStore to Node informer")
 			os.Exit(1)
+		}
+		if failoverNodeIndex != nil {
+			if _, err := nodeInformer.AddEventHandler(failoverNodeIndex); err != nil {
+				setupLog.Error(err, "Failed to attach FailoverNodeIndex to Node informer")
+				os.Exit(1)
+			}
 		}
 	}
 	if polInformer, err := mgr.GetCache().GetInformer(context.Background(), &nhv1alpha1.NodeHealthPolicy{}); err != nil {
@@ -200,6 +239,15 @@ func registerTrackerHandlers(
 		setupLog.Error(err, "Failed to attach ReportTracker to NodeReport informer")
 		os.Exit(1)
 	}
+	if victimTracker != nil {
+		if podInformer, err := mgr.GetCache().GetInformer(context.Background(), &corev1.Pod{}); err != nil {
+			setupLog.Error(err, "Failed to register Pod informer handler for failover victim tracker")
+			os.Exit(1)
+		} else if _, err := podInformer.AddEventHandler(victimTracker); err != nil {
+			setupLog.Error(err, "Failed to attach NodeVictimTracker to Pod informer")
+			os.Exit(1)
+		}
+	}
 }
 
 func setupControllers(
@@ -209,7 +257,58 @@ func setupControllers(
 	policyStore *nodehealth.PolicyStore,
 	notifier notify.Notifier,
 	podLogReader nodehealth.PodLogReader,
+	victimTracker *nodehealth.NodeVictimTracker,
+	failoverNodeIndex *nodehealth.FailoverNodeIndex,
 ) metrics.DrainStatsProvider {
+	stableOwnerLabels := splitList(cfg.failoverStableOwnerLabels)
+	targetResources := splitList(cfg.failoverTargetResources)
+
+	var standbyRefill nodehealth.StandbyRefillChecker
+	if cfg.enableFailover {
+		failoverRec := &nodehealth.StandbyFailoverReconciler{
+			Client:                     mgr.GetClient(),
+			Policies:                   policyStore,
+			VictimTracker:              victimTracker,
+			NodeIndex:                  failoverNodeIndex,
+			Shard:                      shard,
+			UnhealthyTaintKey:          cfg.unhealthyTaintKey,
+			SuspectedTaintKey:          cfg.suspectedTaintKey,
+			StandbyTaintKey:            cfg.standbyTaintKey,
+			ReservedTaintKey:           cfg.reservedTaintKey,
+			ReservationTTL:             cfg.failoverReservationTTL,
+			VictimRetentionWindow:      cfg.failoverVictimRetention,
+			TargetResources:            targetResources,
+			StableOwnerLabelKeys:       stableOwnerLabels,
+			MatchNodeLabels:            splitList(cfg.failoverMatchNodeLabels),
+			TopologyMatchLabels:        splitList(cfg.failoverTopologyLabels),
+			AllowCrossTopologyFallback: cfg.failoverAllowCrossTopology,
+			AllowControlPlane:          cfg.allowControlPlane,
+			DryRun:                     cfg.dryRun,
+			MaxConcurrentReconciles:    cfg.maxConcurrentReconciles,
+		}
+		if err := failoverRec.SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-failover")
+			os.Exit(1)
+		}
+		standbyRefill = failoverRec
+	}
+
+	if cfg.enableFailoverWebhook {
+		defaulter := &nodehealth.FailoverPodDefaulter{
+			ReservedTaintKey:     cfg.reservedTaintKey,
+			TargetResources:      targetResources,
+			StableOwnerLabelKeys: stableOwnerLabels,
+		}
+		mgr.GetWebhookServer().Register(
+			nodehealth.FailoverWebhookPath,
+			nodehealth.NewFailoverPodWebhook(mgr.GetScheme(), defaulter),
+		)
+		mgr.GetWebhookServer().Register(
+			nodehealth.FailoverTemplateWebhookPath,
+			nodehealth.NewFailoverTemplateWebhook(defaulter),
+		)
+	}
+
 	if err := (&nodehealth.NodeConditionReconciler{
 		Client:                  mgr.GetClient(),
 		Policies:                policyStore,
@@ -219,6 +318,7 @@ func setupControllers(
 		DryRun:                  cfg.dryRun,
 		EnableAutoVerify:        cfg.enableAutoVerify,
 		Notifier:                notifier,
+		VictimTracker:           victimTracker,
 		MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-conditions")
@@ -234,9 +334,13 @@ func setupControllers(
 		Shard:                   shard,
 		UnhealthyTaintKey:       cfg.unhealthyTaintKey,
 		SuspectedTaintKey:       cfg.suspectedTaintKey,
+		StandbyTaintKey:         cfg.standbyTaintKey,
 		AllowControlPlane:       cfg.allowControlPlane,
 		DiagnosticNamespace:     cfg.diagnosticNamespace,
 		ExtraTolerationKeys:     splitList(cfg.extraTolerationKeys),
+		StableOwnerLabelKeys:    stableOwnerLabels,
+		VictimTracker:           victimTracker,
+		StandbyRefill:           standbyRefill,
 		DryRun:                  cfg.dryRun,
 		ReportTTL:               cfg.reportTTL,
 		Notifier:                notifier,
@@ -269,6 +373,8 @@ func setupControllers(
 			MaxEventAge:             cfg.eventBridgeMaxAge,
 			MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
 			UseNodeIndex:            true,
+			VictimTracker:           victimTracker,
+			StableOwnerLabelKeys:    stableOwnerLabels,
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create controller", "controller", "nodehealth-event-bridge")
 			os.Exit(1)
@@ -398,6 +504,7 @@ func main() {
 		DiagnosticCooldown:        cfg.diagnosticCooldown,
 		FlappingWindow:            cfg.flappingWindow,
 		MaxDiagnosticsPerWindow:   cfg.maxDiagnosticsPerWindow,
+		StandbyTargetPerTopology:  cfg.failoverStandbyTargetPerTopo,
 		DefaultProfile: nodehealth.DiagnosticProfileConfig{
 			Image:                 cfg.diagnosticImage,
 			Command:               parsed.diagCmd,
@@ -438,7 +545,25 @@ func main() {
 	reportTracker := nodehealth.NewReportTracker()
 	reportTracker.SetShard(parsed.shard)
 
-	registerTrackerHandlers(mgr, policyStore, reportTracker)
+	var victimTracker *nodehealth.NodeVictimTracker
+	var failoverNodeIndex *nodehealth.FailoverNodeIndex
+	if cfg.enableFailover {
+		victimTracker = nodehealth.NewNodeVictimTracker(
+			splitList(cfg.failoverTargetResources),
+			splitList(cfg.failoverStableOwnerLabels),
+			cfg.failoverVictimRetention,
+		)
+		failoverNodeIndex = nodehealth.NewFailoverNodeIndex(
+			cfg.unhealthyTaintKey,
+			cfg.suspectedTaintKey,
+			cfg.standbyTaintKey,
+			cfg.reservedTaintKey,
+			splitList(cfg.failoverMatchNodeLabels),
+			splitList(cfg.failoverTopologyLabels),
+		)
+	}
+
+	registerTrackerHandlers(mgr, policyStore, reportTracker, victimTracker, failoverNodeIndex)
 
 	kubeCfg := rest.CopyConfig(mgr.GetConfig())
 	kubeCfg.ContentType = runtime.ContentTypeProtobuf
@@ -459,13 +584,18 @@ func main() {
 		return string(raw), nil
 	}
 
-	drainStats := setupControllers(mgr, cfg, parsed.shard, policyStore, notifier, podLogReader)
+	drainStats := setupControllers(
+		mgr, cfg, parsed.shard, policyStore, notifier, podLogReader, victimTracker, failoverNodeIndex,
+	)
 	var metricOpts []metrics.CollectorOption
 	if drainStats != nil {
 		metricOpts = append(metricOpts, metrics.WithDrainStats(drainStats))
 	}
 	if webhookNotifier != nil {
 		metricOpts = append(metricOpts, metrics.WithWebhookStats(webhookNotifier))
+	}
+	if failoverNodeIndex != nil {
+		metricOpts = append(metricOpts, metrics.WithFailoverStats(failoverNodeIndex))
 	}
 	metrics.Register(policyStore, reportTracker, metricOpts...)
 
@@ -476,6 +606,12 @@ func main() {
 	if err := registerCacheReadyProbe(mgr); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
+	}
+	if cfg.enableFailoverWebhook {
+		if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
+			setupLog.Error(err, "Failed to set up failover webhook ready check")
+			os.Exit(1)
+		}
 	}
 
 	setupLog.Info("Starting nodehealth manager",
@@ -492,7 +628,9 @@ func main() {
 		"dryRun", cfg.dryRun,
 		"enableDrain", cfg.enableDrain,
 		"enableAutoVerify", cfg.enableAutoVerify,
-		"enableEventBridge", cfg.enableEventBridge)
+		"enableEventBridge", cfg.enableEventBridge,
+		"enableFailover", cfg.enableFailover,
+		"enableFailoverWebhook", cfg.enableFailoverWebhook)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run nodehealth manager")
 		os.Exit(1)

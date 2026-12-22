@@ -146,6 +146,12 @@ func applyPolicyGeneralSpecs(pol *nhv1alpha1.NodeHealthPolicy, resolved *Resolve
 			resolved.MaxDiagnosticsPerWindow = int(*pol.Spec.Cooldown.MaxDiagnosticsPerWindow)
 		}
 	}
+	if pol.Spec.Failover != nil && pol.Spec.Failover.StandbyTargetPerTopology != nil {
+		if *pol.Spec.Failover.StandbyTargetPerTopology < 0 || *pol.Spec.Failover.StandbyTargetPerTopology > 100 {
+			return fmt.Errorf("invalid failover.standbyTargetPerTopology in policy %q: must be between 0 and 100", pol.Name)
+		}
+		resolved.StandbyTargetPerTopology = int(*pol.Spec.Failover.StandbyTargetPerTopology)
+	}
 	return nil
 }
 

@@ -315,7 +315,8 @@ func (r *NodeReportReconciler) handleDiagnosticExecutionFailed(
 	}
 	isVerify := report.Spec.Action == nhv1alpha1.ActionVerify
 	if !isVerify {
-		if err := r.escalateNode(ctx, node, report.Spec.Reason, "L3/nodereport/"+report.Name, now); err != nil {
+		victimID := r.resolveReportVictimID(report, node, now)
+		if err := r.escalateNodeWithVictim(ctx, node, report.Spec.Reason, "L3/nodereport/"+report.Name, victimID, now); err != nil {
 			return ctrl.Result{}, err
 		}
 		metrics.RecordQuarantineAction("L3", "escalate_unhealthy", report.Spec.Reason, false)

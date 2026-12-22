@@ -28,6 +28,11 @@ spec:
         - protocol: TCP
           port: {{ .Values.metrics.port }}
     {{- end }}
+    {{- if and .Values.controller.failover .Values.controller.failover.webhook .Values.controller.failover.webhook.enabled }}
+    - ports:
+        - protocol: TCP
+          port: {{ default 9443 .Values.controller.failover.webhook.port }}
+    {{- end }}
   egress:
     - to:
         - namespaceSelector:
