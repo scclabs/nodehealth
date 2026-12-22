@@ -65,9 +65,11 @@ const (
 	defaultMaxActiveEventReportsPerNode = 16
 	defaultEventBridgeSource            = "k8s-event"
 	kindNode                            = "Node"
+	recentBridgeCreateTTL               = 15 * time.Second
+	maxRecentBridgeShardEntries         = 64
 
-	trainingEvidenceSourceAnnotation = "training.scclabs.dev/evidence-source"
-	genericEvidenceSourceAnnotation  = "evidence-source"
+	genericEvidenceSourceAnnotation        = "evidence-source"
+	legacyTrainingEvidenceSourceAnnotation = "training.scclabs.dev/evidence-source"
 
 	maxNodeNameLen       = 253
 	maxReportSourceLen   = 128
@@ -82,6 +84,17 @@ const (
 	bridgeResultSkipped      = "skipped"
 	bridgeResultError        = "error"
 )
+
+type recentBridgedReport struct {
+	name      string
+	taskRef   string
+	expiresAt time.Time
+}
+
+type nodeBridgeShard struct {
+	mu     sync.Mutex
+	recent map[string][]recentBridgedReport
+}
 
 // EventBridgeReconciler watches standardized SuspectedNodeFault Kubernetes
 // Warning Events (events.k8s.io/v1) and translates eligible signals into
@@ -144,9 +157,9 @@ type EventBridgeReconciler struct {
 	// Now is overridable for tests.
 	Now func() time.Time
 
-	// nodeBridgeShards serializes per-node dedup lookup and NodeReport creation
-	// across concurrent workers with fixed O(1) memory.
-	nodeBridgeShards [256]sync.Mutex
+	// nodeBridgeShards serializes per-node dedup lookup, cache-lag accounting,
+	// and NodeReport creation across concurrent workers with bounded memory.
+	nodeBridgeShards [256]nodeBridgeShard
 }
 
 // Reconcile validates one SuspectedNodeFault Event and creates an idempotent
@@ -181,9 +194,9 @@ func (r *EventBridgeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	report := buildNodeReportFromEvent(&ev, nodeName)
-	r.snapshotFailoverVictim(report, nodeName)
+	r.snapshotFailoverVictim(report, nodeName, ev.Regarding.Kind)
 
-	unlock := r.lockNodeBridge(nodeName)
+	shard, unlock := r.lockNodeBridge(nodeName)
 	defer unlock()
 
 	existing, err := r.listReportsForNode(ctx, nodeName)
@@ -191,23 +204,10 @@ func (r *EventBridgeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	activeCount := 0
-	for i := range existing {
-		item := &existing[i]
-		if item.Name == report.Name {
-			recordBridgeMetric(bridgeResultDeduplicated, "already_exists")
-			return ctrl.Result{}, nil
-		}
-		if isNonFaultAction(item.Spec.Action) ||
-			item.Status.Phase.IsTerminal() ||
-			!item.DeletionTimestamp.IsZero() {
-			continue
-		}
-		activeCount++
-		if strings.TrimSpace(item.Spec.TaskRef) == report.Spec.TaskRef {
-			recordBridgeMetric(bridgeResultDeduplicated, "active_task_report")
-			return ctrl.Result{}, nil
-		}
+	activeCount, dedupReason := countActiveReportsWithRecent(shard, nodeName, existing, report, r.now())
+	if dedupReason != "" {
+		recordBridgeMetric(bridgeResultDeduplicated, dedupReason)
+		return ctrl.Result{}, nil
 	}
 
 	capLimit := max(r.maxActiveReportsPerNode(), effectiveMinDistinctTasks(eff)+2)
@@ -226,6 +226,7 @@ func (r *EventBridgeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		recordBridgeMetric(bridgeResultError, "create_failed")
 		return ctrl.Result{}, err
 	}
+	recordRecentBridgeCreate(shard, nodeName, report.Name, report.Spec.TaskRef, r.now())
 
 	recordBridgeMetric(bridgeResultCreated, "created")
 	log.FromContext(ctx).Info("Created NodeReport from SuspectedNodeFault Event",
@@ -261,7 +262,13 @@ func (r *EventBridgeReconciler) validateEvent(ev *eventsv1.Event) (string, bool)
 		recordBridgeMetric(bridgeResultSkipped, "disallowed_kind")
 		return "", false
 	}
-	if len(r.AllowedNamespaces) > 0 && !slices.Contains(r.AllowedNamespaces, eventOriginNamespace(ev)) {
+	evNS := strings.TrimSpace(ev.Namespace)
+	regNS := strings.TrimSpace(ev.Regarding.Namespace)
+	if regNS != "" && regNS != evNS {
+		recordBridgeMetric(bridgeResultSkipped, "namespace_mismatch")
+		return "", false
+	}
+	if len(r.AllowedNamespaces) > 0 && !slices.Contains(r.AllowedNamespaces, evNS) {
 		recordBridgeMetric(bridgeResultSkipped, "disallowed_namespace")
 		return "", false
 	}
@@ -313,10 +320,101 @@ func (r *EventBridgeReconciler) listReportsForNode(ctx context.Context, nodeName
 	return out, nil
 }
 
-func (r *EventBridgeReconciler) lockNodeBridge(nodeName string) func() {
-	mu := &r.nodeBridgeShards[fnv32a(nodeName)%uint32(len(r.nodeBridgeShards))]
-	mu.Lock()
-	return mu.Unlock
+func (r *EventBridgeReconciler) lockNodeBridge(nodeName string) (*nodeBridgeShard, func()) {
+	shard := &r.nodeBridgeShards[fnv32a(nodeName)%uint32(len(r.nodeBridgeShards))]
+	shard.mu.Lock()
+	return shard, shard.mu.Unlock
+}
+
+// countActiveReportsWithRecent merges informer-cached NodeReports with recently created
+// in-flight reports not yet reflected in the watch cache, preventing burst Event floods
+// from overshooting MaxActiveReportsPerNode or bypassing per-task deduplication.
+func countActiveReportsWithRecent(
+	shard *nodeBridgeShard,
+	nodeName string,
+	existing []nhv1alpha1.NodeReport,
+	incoming *nhv1alpha1.NodeReport,
+	now time.Time,
+) (int, string) {
+	seenNames := make(map[string]struct{}, len(existing))
+	activeCount := 0
+	for i := range existing {
+		item := &existing[i]
+		seenNames[item.Name] = struct{}{}
+		if item.Name == incoming.Name {
+			return 0, "already_exists"
+		}
+		if isNonFaultAction(item.Spec.Action) ||
+			item.Status.Phase.IsTerminal() ||
+			!item.DeletionTimestamp.IsZero() {
+			continue
+		}
+		activeCount++
+		if strings.TrimSpace(item.Spec.TaskRef) == incoming.Spec.TaskRef {
+			return 0, "active_task_report"
+		}
+	}
+	if shard == nil || len(shard.recent) == 0 {
+		return activeCount, ""
+	}
+	pending := shard.recent[nodeName]
+	if len(pending) == 0 {
+		return activeCount, ""
+	}
+	kept := pending[:0]
+	for _, rec := range pending {
+		if !now.Before(rec.expiresAt) {
+			continue
+		}
+		if _, inCache := seenNames[rec.name]; inCache {
+			continue
+		}
+		kept = append(kept, rec)
+		if rec.name == incoming.Name {
+			shard.recent[nodeName] = kept
+			return 0, "already_exists"
+		}
+		activeCount++
+		if rec.taskRef != "" && rec.taskRef == incoming.Spec.TaskRef {
+			shard.recent[nodeName] = kept
+			return 0, "active_task_report"
+		}
+	}
+	if len(kept) == 0 {
+		delete(shard.recent, nodeName)
+	} else {
+		shard.recent[nodeName] = kept
+	}
+	return activeCount, ""
+}
+
+func recordRecentBridgeCreate(shard *nodeBridgeShard, nodeName, reportName, taskRef string, now time.Time) {
+	if shard == nil || nodeName == "" || reportName == "" {
+		return
+	}
+	if shard.recent == nil {
+		shard.recent = make(map[string][]recentBridgedReport, 4)
+	}
+	if len(shard.recent) >= maxRecentBridgeShardEntries {
+		for n, list := range shard.recent {
+			alive := list[:0]
+			for _, rec := range list {
+				if now.Before(rec.expiresAt) {
+					alive = append(alive, rec)
+				}
+			}
+			if len(alive) == 0 {
+				delete(shard.recent, n)
+			} else {
+				shard.recent[n] = alive
+			}
+		}
+	}
+	shard.recent[nodeName] = append(shard.recent[nodeName], recentBridgedReport{
+		name:      reportName,
+		taskRef:   strings.TrimSpace(taskRef),
+		expiresAt: now.Add(recentBridgeCreateTTL),
+	})
 }
 
 func (r *EventBridgeReconciler) maxActiveReportsPerNode() int {
@@ -333,7 +431,7 @@ func (r *EventBridgeReconciler) now() time.Time {
 	return time.Now()
 }
 
-func (r *EventBridgeReconciler) snapshotFailoverVictim(report *nhv1alpha1.NodeReport, nodeName string) {
+func (r *EventBridgeReconciler) snapshotFailoverVictim(report *nhv1alpha1.NodeReport, nodeName, regardingKind string) {
 	if report == nil {
 		return
 	}
@@ -344,7 +442,7 @@ func (r *EventBridgeReconciler) snapshotFailoverVictim(report *nhv1alpha1.NodeRe
 		}
 	}
 	if victimID == "" && report.Spec.TaskRef != "" {
-		victimID = DeriveFailoverIDFromTaskRef(report.Spec.TaskRef, r.StableOwnerLabelKeys)
+		victimID = DeriveFailoverIDFromTaskRefWithKind(report.Spec.TaskRef, regardingKind, r.StableOwnerLabelKeys)
 	}
 	if victimID == "" {
 		return
@@ -505,11 +603,16 @@ func extractEventEvidenceSource(ev *eventsv1.Event) string {
 	if ev == nil || len(ev.Annotations) == 0 {
 		return ""
 	}
-	raw := ev.Annotations[trainingEvidenceSourceAnnotation]
-	if strings.TrimSpace(raw) == "" {
-		raw = ev.Annotations[genericEvidenceSourceAnnotation]
+	for _, key := range []string{
+		EvidenceSourceAnnotation,
+		genericEvidenceSourceAnnotation,
+		legacyTrainingEvidenceSourceAnnotation,
+	} {
+		if raw := strings.TrimSpace(ev.Annotations[key]); raw != "" {
+			return sanitizeSingleLine(raw, maxEvidenceSourceLen)
+		}
 	}
-	return sanitizeSingleLine(raw, maxEvidenceSourceLen)
+	return ""
 }
 
 func extractEventTaskRef(ev *eventsv1.Event) string {
@@ -522,6 +625,10 @@ func extractEventTaskRef(ev *eventsv1.Event) string {
 		return ""
 	}
 	ns := strings.TrimSpace(ev.Regarding.Namespace)
+	if ns != "" {
+		// Always bind to the RBAC-enforced Event namespace (validated equal above).
+		ns = strings.TrimSpace(ev.Namespace)
+	}
 	var ref string
 	switch {
 	case ns != "":
@@ -542,16 +649,6 @@ func eventReportingController(ev *eventsv1.Event) string {
 		return c
 	}
 	return strings.TrimSpace(ev.DeprecatedSource.Component)
-}
-
-func eventOriginNamespace(ev *eventsv1.Event) string {
-	if ev == nil {
-		return ""
-	}
-	if ns := strings.TrimSpace(ev.Regarding.Namespace); ns != "" {
-		return ns
-	}
-	return strings.TrimSpace(ev.Namespace)
 }
 
 func eventObservedTime(ev *eventsv1.Event) time.Time {

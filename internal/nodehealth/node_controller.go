@@ -348,9 +348,28 @@ func (r *NodeConditionReconciler) clearAutoVerifyAnnotation(ctx context.Context,
 	if !IsAutoVerifyNode(node) {
 		return nil
 	}
-	orig := node.DeepCopy()
-	delete(node.Annotations, AutoVerifyAnnotation)
-	return patchNodeOptimistic(ctx, r.Client, orig, node)
+	const maxClearAttempts = 5
+	cur := node
+	for attempt := range maxClearAttempts {
+		orig := cur.DeepCopy()
+		delete(cur.Annotations, AutoVerifyAnnotation)
+		err := patchNodeOptimistic(ctx, r.Client, orig, cur)
+		if err == nil {
+			return nil
+		}
+		if !apierrors.IsConflict(err) || attempt+1 >= maxClearAttempts {
+			return err
+		}
+		var fresh corev1.Node
+		if getErr := r.Get(ctx, types.NamespacedName{Name: node.Name}, &fresh); getErr != nil {
+			return client.IgnoreNotFound(getErr)
+		}
+		if !IsAutoVerifyNode(&fresh) {
+			return nil
+		}
+		cur = &fresh
+	}
+	return nil
 }
 
 func (r *NodeConditionReconciler) now() time.Time {

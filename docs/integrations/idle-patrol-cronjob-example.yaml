@@ -133,9 +133,10 @@ spec:
                     # Skip exempt nodes.
                     [ "${EXEMPT}" = "true" ] && continue
 
-                    # Skip nodes holding quarantine taints.
+                    # Skip nodes holding quarantine or active failover-reservation taints
+                    # (scclabs.dev/standby nodes remain eligible for periodic keep-alive patrols).
                     case ",${TAINTS}," in
-                      *",scclabs.dev/node-unhealthy,"*|*",scclabs.dev/node-suspected,"*)
+                      *",scclabs.dev/node-unhealthy,"*|*",scclabs.dev/node-suspected,"*|*",scclabs.dev/reserved-for,"*)
                         continue
                         ;;
                     esac

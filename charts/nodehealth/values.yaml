@@ -63,6 +63,7 @@ networkPolicy:
     - 6443
   apiServerCIDRs: []
   metricsIngressFrom: []
+  webhookIngressFrom: []
   webhookPorts:
     - 443
   webhookCIDRs: []

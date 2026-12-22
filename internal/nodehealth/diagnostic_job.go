@@ -109,6 +109,9 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 	unlock()
 	if err != nil {
 		if isDeterministicJobCreateRejection(err) {
+			if !eff.Budget.IsQuarantined(node) {
+				eff.Budget.ReleaseReservation(node.Name)
+			}
 			return r.finishDiagnosticInconclusive(ctx, report, beforeStatus, node, eff, prof.Name, nil, diagnosticNotExecutedResult{
 				Matched:         true,
 				ConditionReason: ReasonDiagnosticJobCreateRejected,
@@ -170,7 +173,7 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 			msg = fmt.Sprintf("Patrol diagnostic job %s/%s failed; node permanently quarantined", job.Namespace, job.Name)
 		}
 		return r.handleDiagnosticExecutionFailed(
-			ctx, report, beforeStatus, node, eff, prof.Name, job, "DiagnosticFailed", "job_failed", msg, failedMetric, failedMetrics, now)
+			ctx, report, beforeStatus, node, eff, prof.Name, job, "DiagnosticFailed", "job_failed", msg, failedMetric, failedMetrics, false, now)
 	}
 
 	return r.applyDiagnosticVerdict(ctx, report, beforeStatus, node, job, eff, prof, now)
@@ -227,9 +230,6 @@ func (r *NodeReportReconciler) reconcileActiveDiagnosticJob(
 		elapsed := now.Sub(report.Status.DiagnosticStartedAt.Time)
 		if elapsed >= execTimeout {
 			failedMetric, failedMetrics := r.collectDiagnosticMetricsBestEffort(ctx, job.Namespace, job.Name, pods)
-			if err := r.deleteDiagnosticJob(ctx, node.Name, job); err != nil {
-				return ctrl.Result{}, err
-			}
 			if len(failedMetrics) > 0 {
 				report.Status.Metric = failedMetric //nolint:staticcheck // Backward-compatible v1alpha1 mirror of Metrics[last].
 				report.Status.Metrics = failedMetrics
@@ -241,7 +241,7 @@ func (r *NodeReportReconciler) reconcileActiveDiagnosticJob(
 					job.Namespace, job.Name, execTimeout)
 			}
 			return r.handleDiagnosticExecutionFailed(
-				ctx, report, beforeStatus, node, eff, prof.Name, job, ReasonDiagnosticExecutionTimeout, "execution_timeout", msg, failedMetric, failedMetrics, now)
+				ctx, report, beforeStatus, node, eff, prof.Name, job, ReasonDiagnosticExecutionTimeout, "execution_timeout", msg, failedMetric, failedMetrics, true, now)
 		}
 		requeue = min(requeue, execTimeout-elapsed)
 		report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
@@ -319,19 +319,45 @@ func (r *NodeReportReconciler) handleDiagnosticExecutionFailed(
 	condReason, metricReason, msg string,
 	failedMetric *nhv1alpha1.DiagnosticMetric,
 	failedMetrics []nhv1alpha1.DiagnosticMetric,
+	deleteHungJob bool,
 	now time.Time,
 ) (ctrl.Result, error) {
 	if report.Spec.Action == nhv1alpha1.ActionPatrol {
+		if deleteHungJob && job != nil {
+			if err := r.deleteDiagnosticJob(ctx, node.Name, job); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		return r.escalatePatrolFailure(
 			ctx, report, beforeStatus, node, eff, profileName, condReason, metricReason, msg, failedMetric, failedMetrics, job, now)
 	}
 	isVerify := report.Spec.Action == nhv1alpha1.ActionVerify
 	if !isVerify {
+		var freshNode corev1.Node
+		if err := r.Get(ctx, types.NamespacedName{Name: node.Name}, &freshNode); err == nil {
+			node = &freshNode
+		} else if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+		ok, scope, budgetReason, err := eff.Budget.canQuarantineWithScope(node, QuarantineTierUnhealthy)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if !ok {
+			return r.blockL3EscalationByBudget(
+				ctx, report, beforeStatus, node, eff, scope, budgetReason, failedMetric, failedMetrics, now)
+		}
 		victimID := r.resolveReportVictimID(report, node, now)
 		if err := r.escalateNodeWithVictim(ctx, node, report.Spec.Reason, "L3/nodereport/"+report.Name, victimID, now); err != nil {
+			eff.Budget.ReleaseReservation(node.Name)
 			return ctrl.Result{}, err
 		}
 		metrics.RecordQuarantineAction("L3", "escalate_unhealthy", report.Spec.Reason, false)
+	}
+	if deleteHungJob && job != nil {
+		if err := r.deleteDiagnosticJob(ctx, node.Name, job); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	dur, hasDur := jobDurationSeconds(job, now)
 	metrics.RecordDiagnosticOutcome(eff.PolicyName, profileName, "confirmed_unhealthy", metricReason, dur, hasDur)
@@ -350,6 +376,40 @@ func (r *NodeReportReconciler) handleDiagnosticExecutionFailed(
 	return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, condReason, msg, now, !isVerify)
 }
 
+func (r *NodeReportReconciler) blockL3EscalationByBudget(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	scope, budgetReason string,
+	metric *nhv1alpha1.DiagnosticMetric,
+	allMetrics []nhv1alpha1.DiagnosticMetric,
+	now time.Time,
+) (ctrl.Result, error) {
+	metrics.RecordBudgetBlock("L3", scope)
+	report.Status.Phase = nhv1alpha1.ReportPhaseBlockedByBudget
+	report.Status.Message = budgetReason
+	r.setReadyCondition(report, metav1.ConditionFalse, "BlockedByBudget", budgetReason)
+	r.event(report, corev1.EventTypeWarning, "QuarantineBlockedByBudget", budgetReason)
+	r.notify(notify.EventPayload{
+		Event:     notify.EventQuarantineBlockedByBudget,
+		Timestamp: now.UTC(),
+		Policy:    eff.PolicyName,
+		Node:      node.Name,
+		Layer:     "L3",
+		Reason:    report.Spec.Reason,
+		Report:    report.Name,
+		Metric:    metric,
+		Metrics:   allMetrics,
+		Message:   budgetReason,
+	})
+	if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: budgetRetryRequeue}, nil
+}
+
 // finishDiagnosticInconclusive handles any diagnostic Job that could not execute
 // (queue timeout, image pull failure, container startup error, etc.). It keeps
 // suspected nodes suspected without escalating to unhealthy, records a manual
@@ -366,14 +426,6 @@ func (r *NodeReportReconciler) finishDiagnosticInconclusive(
 	deleteJob bool,
 	now time.Time,
 ) (ctrl.Result, error) {
-	if deleteJob && job != nil {
-		if err := r.deleteDiagnosticJob(ctx, node.Name, job); err != nil {
-			return ctrl.Result{}, err
-		}
-	} else if job != nil {
-		r.clearActiveNodeJob(node.Name, job.Namespace+"/"+job.Name)
-	}
-
 	var freshNode corev1.Node
 	if err := r.Get(ctx, types.NamespacedName{Name: node.Name}, &freshNode); err == nil {
 		node = &freshNode
@@ -381,6 +433,9 @@ func (r *NodeReportReconciler) finishDiagnosticInconclusive(
 		return ctrl.Result{}, err
 	}
 
+	// Persist manual-intervention hold BEFORE deleting the diagnostic Job so a
+	// transient Conflict on the Node patch never leaves the report without a Job
+	// and causes a duplicate failing Job to be spawned on retry.
 	isNonFault := isNonFaultAction(report.Spec.Action)
 	if !isNonFault && !HasTaint(node, r.unhealthyKey()) {
 		orig := node.DeepCopy()
@@ -389,6 +444,14 @@ func (r *NodeReportReconciler) finishDiagnosticInconclusive(
 				return ctrl.Result{}, err
 			}
 		}
+	}
+
+	if deleteJob && job != nil {
+		if err := r.deleteDiagnosticJob(ctx, node.Name, job); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else if job != nil {
+		r.clearActiveNodeJob(node.Name, job.Namespace+"/"+job.Name)
 	}
 
 	dur, hasDur := jobDurationSeconds(job, now)

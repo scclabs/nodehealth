@@ -314,6 +314,9 @@ func (r *NodeReportReconciler) reconcileFaultReport(
 		if report.Status.Phase == nhv1alpha1.ReportPhaseDiagnosing {
 			condReason = reason
 			settleSiblings = true
+			if delErr := r.deleteOwnedDiagnosticJob(ctx, report); delErr != nil {
+				return ctrl.Result{}, delErr
+			}
 		}
 		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseInconclusive,
 			condReason, msg, now, settleSiblings)
@@ -340,8 +343,15 @@ func (r *NodeReportReconciler) reconcileFaultReport(
 
 	// Step 3: Enforce blast-radius circuit breaker (including optional suspected
 	// sub-cap for Suspected reports) and dry-run before adding any new quarantine taint.
+	// If this report is already bound to a finished diagnostic Job (e.g. retrying
+	// after a budget block or status conflict), evaluate under the high-priority
+	// unhealthy tier so L3 escalation is not starved by the suspected sub-cap.
+	finishedBoundJob, err := r.hasBoundFinishedDiagnosticJob(ctx, report, node.Name)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	tier := QuarantineTierSuspected
-	if severity == nhv1alpha1.SeverityConfirmed {
+	if severity == nhv1alpha1.SeverityConfirmed || finishedBoundJob {
 		tier = QuarantineTierUnhealthy
 	}
 	done, res, err := r.checkBudgetAndDryRun(ctx, report, beforeStatus, node, eff, tier, now)
@@ -358,10 +368,6 @@ func (r *NodeReportReconciler) reconcileFaultReport(
 	// cleans up the temporary suspected taint. Skip re-applying the suspected taint
 	// when this report is already bound to a finished diagnostic Job (e.g. sibling
 	// concurrency or retry after the node was already cleared).
-	finishedBoundJob, err := r.hasBoundFinishedDiagnosticJob(ctx, report, node.Name)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
 	if !finishedBoundJob {
 		if err := r.prepareSuspectedQuarantine(ctx, report, node, eff, now); err != nil {
 			return ctrl.Result{}, err
@@ -480,31 +486,34 @@ func (r *NodeReportReconciler) cleanupActiveReportOnDeletion(ctx context.Context
 			return err
 		}
 	}
-	r.deleteOwnedDiagnosticJob(ctx, report)
-	return nil
+	return r.deleteOwnedDiagnosticJob(ctx, report)
 }
 
-func (r *NodeReportReconciler) deleteOwnedDiagnosticJob(ctx context.Context, report *nhv1alpha1.NodeReport) {
+func (r *NodeReportReconciler) deleteOwnedDiagnosticJob(ctx context.Context, report *nhv1alpha1.NodeReport) error {
 	if report.Status.DiagnosticJob == "" {
-		return
+		return nil
 	}
 	ns, name, ok := strings.Cut(report.Status.DiagnosticJob, "/")
 	if !ok || ns != r.diagnosticNamespace() || name == "" {
-		return
+		return nil
 	}
 	var job batchv1.Job
 	if err := r.getJobDirectFallback(ctx, types.NamespacedName{Namespace: ns, Name: name}, &job); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.clearActiveNodeJob(report.Spec.NodeName, report.Status.DiagnosticJob)
+			return nil
 		}
-		return
+		return err
 	}
 	if job.Labels[ManagedByLabel] != ManagedByValue || !jobTargetsNode(&job, report.Spec.NodeName) {
-		return
+		return nil
 	}
 	prop := metav1.DeletePropagationBackground
-	_ = r.Delete(ctx, &job, &client.DeleteOptions{PropagationPolicy: &prop})
+	if err := r.Delete(ctx, &job, &client.DeleteOptions{PropagationPolicy: &prop}); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
 	r.clearActiveNodeJob(report.Spec.NodeName, report.Status.DiagnosticJob)
+	return nil
 }
 
 func (r *NodeReportReconciler) removeFinalizer(ctx context.Context, report *nhv1alpha1.NodeReport) error {

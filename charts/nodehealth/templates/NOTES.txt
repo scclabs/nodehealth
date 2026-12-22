@@ -12,3 +12,12 @@ metrics.serviceMonitor.tlsConfig (caFile and serverName) to enforce full TLS cer
 
 NOTE: Safe Drain is enabled (strictly scoped to confirmed unhealthy nodes carrying {{ .Values.controller.unhealthyTaintKey }}).
 {{- end }}
+{{- if and .Values.controller.failover .Values.controller.failover.enabled }}
+
+NOTE: Standby Failover is enabled (standby taint: {{ .Values.controller.failover.standbyTaintKey }}, reserved taint: {{ .Values.controller.failover.reservedTaintKey }}).
+{{- end }}
+{{- if and .Values.controller.failover .Values.controller.failover.webhook .Values.controller.failover.webhook.enabled (not (and .Values.controller.failover.webhook.certManager .Values.controller.failover.webhook.certManager.enabled)) (not .Values.controller.failover.webhook.secretName) }}
+
+WARNING: controller.failover.webhook.enabled=true without certManager.enabled or secretName uses a Helm-managed
+self-signed certificate. For production clusters, enable cert-manager or provide an externally managed TLS secret.
+{{- end }}

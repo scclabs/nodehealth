@@ -58,6 +58,7 @@ func (s *PolicyStore) compilePolicyLocked(pol *nhv1alpha1.NodeHealthPolicy, exis
 	}
 
 	var tracker *PoolTracker
+	var prevNodes []string
 	var needsReindex bool
 	if existing != nil && existing.selectorKey == selectorKey {
 		tracker = existing.tracker
@@ -65,6 +66,9 @@ func (s *PolicyStore) compilePolicyLocked(pol *nhv1alpha1.NodeHealthPolicy, exis
 		tracker.SetSuspectedBudgetParams(budget.effectiveMaxSuspectedPercent(), budget.MaxSuspectedMin)
 		needsReindex = existing.priority != pol.Spec.Priority
 	} else {
+		if existing != nil && existing.tracker != nil {
+			prevNodes = existing.tracker.NodeNames()
+		}
 		tracker = NewPoolTracker(selector, budget.UnhealthyTaintKey, budget.SuspectedTaintKey)
 		tracker.SetBudgetParams(budget.MaxUnhealthyPercent, budget.MinAllowed)
 		tracker.SetSuspectedBudgetParams(budget.effectiveMaxSuspectedPercent(), budget.MaxSuspectedMin)
@@ -80,6 +84,7 @@ func (s *PolicyStore) compilePolicyLocked(pol *nhv1alpha1.NodeHealthPolicy, exis
 		selectorKey: selectorKey,
 		selector:    selector,
 		tracker:     tracker,
+		prevNodes:   prevNodes,
 		resolved:    resolved,
 	}, needsReindex, nil
 }
@@ -216,6 +221,10 @@ func resolvePolicyBudget(pol *nhv1alpha1.NodeHealthPolicy, base QuarantineBudget
 					"invalid budget.maxSuspectedPercent=%d in policy %q: must be between 0 and 100", v, pol.Name)
 			}
 			budget.MaxSuspectedPercent = &v
+			if pol.Spec.Budget.MaxSuspectedMin == nil {
+				// Reset inherited global floor when policy overrides maxSuspectedPercent explicitly.
+				budget.MaxSuspectedMin = 0
+			}
 		}
 		if pol.Spec.Budget.MaxSuspectedMin != nil {
 			v := int(*pol.Spec.Budget.MaxSuspectedMin)
@@ -230,13 +239,12 @@ func resolvePolicyBudget(pol *nhv1alpha1.NodeHealthPolicy, base QuarantineBudget
 			}
 			budget.MaxSuspectedMin = v
 		}
-		if pol.Spec.Budget.MaxSuspectedPercent != nil && pol.Spec.Budget.MaxUnhealthyPercent != nil {
+		if pol.Spec.Budget.MaxSuspectedPercent != nil && budget.MaxUnhealthyPercent > 0 {
 			susPct := int(*pol.Spec.Budget.MaxSuspectedPercent)
-			totPct := int(*pol.Spec.Budget.MaxUnhealthyPercent)
-			if totPct > 0 && susPct > totPct && susPct != 100 {
+			if susPct > budget.MaxUnhealthyPercent && susPct != 100 {
 				return QuarantineBudget{}, fmt.Errorf(
-					"invalid budget.maxSuspectedPercent=%d in policy %q: must be <= budget.maxUnhealthyPercent (%d) or 100",
-					susPct, pol.Name, totPct)
+					"invalid budget.maxSuspectedPercent=%d in policy %q: must be <= effective maxUnhealthyPercent (%d) or 100",
+					susPct, pol.Name, budget.MaxUnhealthyPercent)
 			}
 		}
 	}
@@ -378,6 +386,8 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 			}
 			pullSecrets = append(pullSecrets, trimmed)
 		}
+	} else if len(fallback.ImagePullSecrets) > 0 {
+		pullSecrets = slices.Clone(fallback.ImagePullSecrets)
 	}
 
 	return DiagnosticProfileConfig{

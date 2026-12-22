@@ -28,7 +28,7 @@ fi
 
 TEST_FILE="${TARGET_DIR}/nodehealth-fio-$$.dat"
 cleanup() {
-  rm -f "${TEST_FILE}" /tmp/fio_seqwrite.json /tmp/fio_randread.json 2>/dev/null || true
+  rm -f "${TEST_FILE}" /tmp/fio_seqwrite.json /tmp/fio_seqwrite.err /tmp/fio_randread.json /tmp/fio_randread.err 2>/dev/null || true
 }
 trap cleanup EXIT
 

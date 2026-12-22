@@ -38,7 +38,8 @@ spec:
   unhealthyConditions:
     - GPUXidError=True
     - RDMALinkDown=True
-    - GPUHealthy=False
+    - GPUHealthy=False      # NVIDIA GPU Operator / DCGM Health Monitor
+    - DCGMHealthError=True  # NPD custom plugin (docs/integrations/npd-rules-example.yaml)
     - RDMADegraded=True
     - StorageMountUnhealthy=True
   conditionHoldDuration: 30s

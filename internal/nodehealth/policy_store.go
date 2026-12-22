@@ -199,6 +199,7 @@ func (s *PolicyStore) SetSecurityConfig(cfg PolicySecurityConfig) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cfg.AllowedImagePrefixes = slices.Clone(cfg.AllowedImagePrefixes)
+	cfg.AllowedHostPathPrefixes = slices.Clone(cfg.AllowedHostPathPrefixes)
 	s.security = cfg
 }
 
@@ -753,24 +754,24 @@ func (s *PolicyStore) HasPolicy(name string) bool {
 	return ok
 }
 
-// OwnedNodeNames returns the names of nodes currently assigned to policyName,
-// combining its PoolTracker membership with the sharded owner cache.
+// OwnedNodeNames returns the names of nodes currently assigned to policyName
+// in O(|pool|) using its PoolTracker (plus pre-reindex membership captured when
+// a policy selector changes) without scanning all 64 owner cache shards.
 func (s *PolicyStore) OwnedNodeNames(policyName string) []string {
-	seen := make(map[string]struct{})
-	if cp, ok := s.loadSnap().byName[policyName]; ok {
-		for _, name := range cp.tracker.NodeNames() {
-			seen[name] = struct{}{}
-		}
+	cp, ok := s.loadSnap().byName[policyName]
+	if !ok {
+		return nil
 	}
-	for i := range s.ownerShards {
-		sh := &s.ownerShards[i]
-		sh.mu.RLock()
-		for name, entry := range sh.m {
-			if entry.policyName == policyName {
-				seen[name] = struct{}{}
-			}
-		}
-		sh.mu.RUnlock()
+	cur := cp.tracker.NodeNames()
+	if len(cp.prevNodes) == 0 {
+		return cur
+	}
+	seen := make(map[string]struct{}, len(cur)+len(cp.prevNodes))
+	for _, name := range cur {
+		seen[name] = struct{}{}
+	}
+	for _, name := range cp.prevNodes {
+		seen[name] = struct{}{}
 	}
 	names := make([]string, 0, len(seen))
 	for name := range seen {
@@ -807,9 +808,9 @@ func (s *PolicyStore) AllTrackedNodeNames() []string {
 	return names
 }
 
-// NodeStoreMatchingNames returns names of Nodes in the attached informer store
-// whose labels match sel. It performs no API calls and returns false when no
-// Node store is attached.
+// NodeStoreMatchingNames returns names of shard-owned Nodes in the attached
+// informer store whose labels match sel. It performs no API calls and returns
+// false when no Node store is attached.
 func (s *PolicyStore) NodeStoreMatchingNames(sel labels.Selector) ([]string, bool) {
 	storePtr := s.nodeStore.Load()
 	if storePtr == nil || *storePtr == nil {
@@ -819,10 +820,10 @@ func (s *PolicyStore) NodeStoreMatchingNames(sel labels.Selector) ([]string, boo
 		sel = labels.Everything()
 	}
 	objs := (*storePtr).List()
-	names := make([]string, 0, len(objs))
+	names := make([]string, 0, min(len(objs), 64))
 	for _, obj := range objs {
 		node, ok := obj.(*corev1.Node)
-		if !ok || node == nil {
+		if !ok || node == nil || !s.OwnsNode(node.Name) {
 			continue
 		}
 		if sel.Matches(labels.Set(node.Labels)) {

@@ -17,9 +17,9 @@ limitations under the License.
 package nodehealth
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"strings"
 
@@ -121,119 +121,119 @@ func NewFailoverTemplateWebhook(d *FailoverPodDefaulter) *admission.Webhook {
 	return &admission.Webhook{Handler: &FailoverTemplateHandler{Defaulter: d}}
 }
 
-// Handle implements admission.Handler in fail-open mode so malformed objects are never rejected.
+type templateMetaEnvelope struct {
+	Name      string            `json:"name"`
+	Namespace string            `json:"namespace"`
+	Labels    map[string]string `json:"labels"`
+}
+
+type jobTemplateEnvelope struct {
+	Metadata templateMetaEnvelope `json:"metadata"`
+	Spec     struct {
+		Template corev1.PodTemplateSpec `json:"template"`
+	} `json:"spec"`
+}
+
+type jobSetTemplateEnvelope struct {
+	Metadata templateMetaEnvelope `json:"metadata"`
+	Spec     struct {
+		ReplicatedJobs []struct {
+			Template struct {
+				Spec struct {
+					Template corev1.PodTemplateSpec `json:"template"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"replicatedJobs"`
+	} `json:"spec"`
+}
+
+type rawJSONPatchOp struct {
+	Op    string `json:"op"`
+	Path  string `json:"path"`
+	Value any    `json:"value"`
+}
+
+// Handle implements admission.Handler in fail-open mode, constructing compact
+// RFC 6902 JSON patches directly without full-object re-serialization or diffing.
 func (h *FailoverTemplateHandler) Handle(_ context.Context, req admission.Request) admission.Response {
 	if h == nil || h.Defaulter == nil || len(req.Object.Raw) == 0 {
 		return admission.Allowed("skip empty failover template request")
 	}
 
-	var rawObj map[string]any
-	dec := json.NewDecoder(bytes.NewReader(req.Object.Raw))
-	dec.UseNumber()
-	if err := dec.Decode(&rawObj); err != nil {
-		return admission.Allowed("skip unparseable failover template object")
-	}
-
-	ns := strings.TrimSpace(req.Namespace)
-	objName := ""
-	if metaMap, ok := rawObj["metadata"].(map[string]any); ok {
-		if ns == "" {
-			ns, _ = metaMap["namespace"].(string)
-			ns = strings.TrimSpace(ns)
-		}
-		objName, _ = metaMap["name"].(string)
-		objName = strings.TrimSpace(objName)
-	}
-
-	var mutated bool
+	var ops []rawJSONPatchOp
 	switch {
 	case req.Kind.Group == batchv1.GroupName && req.Kind.Kind == jobKind:
-		mutated = h.mutateJob(rawObj, ns)
+		var job jobTemplateEnvelope
+		if err := json.Unmarshal(req.Object.Raw, &job); err != nil {
+			return admission.Allowed("skip unparseable failover Job object")
+		}
+		if isTemplateOptedOut(job.Metadata.Labels) {
+			return admission.Allowed("failover opted out on Job metadata")
+		}
+		ns := effectiveTemplateNamespace(req.Namespace, job.Metadata.Namespace)
+		if op, ok := h.buildTemplatePatchOp(&job.Spec.Template, ns, nil, "/spec/template/spec/tolerations"); ok {
+			ops = append(ops, op)
+		}
 	case req.Kind.Group == jobSetAPIGroup && req.Kind.Kind == jobSetKind:
-		mutated = h.mutateJobSet(rawObj, ns, objName)
+		var js jobSetTemplateEnvelope
+		if err := json.Unmarshal(req.Object.Raw, &js); err != nil {
+			return admission.Allowed("skip unparseable failover JobSet object")
+		}
+		if isTemplateOptedOut(js.Metadata.Labels) {
+			return admission.Allowed("failover opted out on JobSet metadata")
+		}
+		ns := effectiveTemplateNamespace(req.Namespace, js.Metadata.Namespace)
+		var extraLabels map[string]string
+		if name := strings.TrimSpace(js.Metadata.Name); name != "" {
+			extraLabels = map[string]string{DefaultJobSetNameLabelKey: name}
+		}
+		for i := range js.Spec.ReplicatedJobs {
+			path := fmt.Sprintf("/spec/replicatedJobs/%d/template/spec/template/spec/tolerations", i)
+			if op, ok := h.buildTemplatePatchOp(&js.Spec.ReplicatedJobs[i].Template.Spec.Template, ns, extraLabels, path); ok {
+				ops = append(ops, op)
+			}
+		}
 	default:
 		return admission.Allowed("skip unsupported kind")
 	}
 
-	if !mutated {
+	if len(ops) == 0 {
 		return admission.Allowed("no failover toleration needed")
 	}
-	mutatedBytes, err := json.Marshal(rawObj)
+	patchBytes, err := json.Marshal(ops)
 	if err != nil {
 		return admission.Allowed("skip unmarshalable failover template patch")
 	}
-	return admission.PatchResponseFromRaw(req.Object.Raw, mutatedBytes)
+	resp := admission.Allowed("")
+	if err := json.Unmarshal(patchBytes, &resp.Patches); err != nil {
+		return admission.Allowed("skip invalid failover template patch")
+	}
+	return resp
 }
 
-func (h *FailoverTemplateHandler) mutateJob(rawObj map[string]any, ns string) bool {
-	specMap, ok := rawObj["spec"].(map[string]any)
-	if !ok {
+func isTemplateOptedOut(lbls map[string]string) bool {
+	if len(lbls) == 0 {
 		return false
 	}
-	tmplMap, ok := specMap["template"].(map[string]any)
-	if !ok {
-		return false
-	}
-	return h.mutatePodTemplateMap(tmplMap, ns, nil)
+	return strings.EqualFold(strings.TrimSpace(lbls[FailoverEligibleLabel]), "false") ||
+		lbls[ManagedByLabel] == ManagedByValue
 }
 
-func (h *FailoverTemplateHandler) mutateJobSet(rawObj map[string]any, ns, jobSetName string) bool {
-	specMap, ok := rawObj["spec"].(map[string]any)
-	if !ok {
-		return false
+func effectiveTemplateNamespace(reqNS, metaNS string) string {
+	if ns := strings.TrimSpace(reqNS); ns != "" {
+		return ns
 	}
-	rjs, ok := specMap["replicatedJobs"].([]any)
-	if !ok {
-		return false
-	}
-	var extraLabels map[string]string
-	if jobSetName != "" {
-		extraLabels = map[string]string{DefaultJobSetNameLabelKey: jobSetName}
-	}
-	mutated := false
-	for _, entry := range rjs {
-		rjMap, ok := entry.(map[string]any)
-		if !ok {
-			continue
-		}
-		jobTmpl, ok := rjMap["template"].(map[string]any)
-		if !ok {
-			continue
-		}
-		jobSpec, ok := jobTmpl["spec"].(map[string]any)
-		if !ok {
-			continue
-		}
-		podTmpl, ok := jobSpec["template"].(map[string]any)
-		if !ok {
-			continue
-		}
-		if h.mutatePodTemplateMap(podTmpl, ns, extraLabels) {
-			mutated = true
-		}
-	}
-	return mutated
+	return strings.TrimSpace(metaNS)
 }
 
-func (h *FailoverTemplateHandler) mutatePodTemplateMap(
-	tmplMap map[string]any,
+func (h *FailoverTemplateHandler) buildTemplatePatchOp(
+	tmpl *corev1.PodTemplateSpec,
 	ns string,
 	extraLabels map[string]string,
-) bool {
-	podSpecMap, ok := tmplMap["spec"].(map[string]any)
-	if !ok {
-		return false
-	}
-	tmplBytes, err := json.Marshal(tmplMap)
-	if err != nil {
-		return false
-	}
-	var tmpl corev1.PodTemplateSpec
-	if err := json.Unmarshal(tmplBytes, &tmpl); err != nil {
-		return false
-	}
-	if tmpl.Labels[ManagedByLabel] == ManagedByValue {
-		return false
+	tolerationsPath string,
+) (rawJSONPatchOp, bool) {
+	if tmpl == nil || tmpl.Labels[ManagedByLabel] == ManagedByValue {
+		return rawJSONPatchOp{}, false
 	}
 
 	targetResources := h.Defaulter.TargetResources
@@ -241,9 +241,12 @@ func (h *FailoverTemplateHandler) mutatePodTemplateMap(
 		targetResources = DefaultFailoverTargetResources()
 	}
 
-	mergedLabels := make(map[string]string, len(tmpl.Labels)+len(extraLabels))
-	maps.Copy(mergedLabels, extraLabels)
-	maps.Copy(mergedLabels, tmpl.Labels)
+	mergedLabels := tmpl.Labels
+	if len(extraLabels) > 0 {
+		mergedLabels = make(map[string]string, len(tmpl.Labels)+len(extraLabels))
+		maps.Copy(mergedLabels, extraLabels)
+		maps.Copy(mergedLabels, tmpl.Labels)
+	}
 
 	synthPod := &corev1.Pod{
 		Namespace: ns,
@@ -251,31 +254,37 @@ func (h *FailoverTemplateHandler) mutatePodTemplateMap(
 		Spec:      tmpl.Spec,
 	}
 	if PodTargetResourceUnits(synthPod, targetResources) <= 0 {
-		return false
+		return rawJSONPatchOp{}, false
 	}
 
 	reservedKey := ResolveTaintKey(h.Defaulter.ReservedTaintKey, DefaultReservedTaintKey)
 	for i := range tmpl.Spec.Tolerations {
 		if tmpl.Spec.Tolerations[i].Key == reservedKey {
-			return false
+			return rawJSONPatchOp{}, false
 		}
 	}
 
 	id := DeriveFailoverID(synthPod, h.Defaulter.StableOwnerLabelKeys)
 	if id == "" {
-		return false
+		return rawJSONPatchOp{}, false
 	}
 
-	tolEntry := map[string]any{
-		"key":      reservedKey,
-		"operator": string(corev1.TolerationOpEqual),
-		"value":    id,
-		"effect":   string(corev1.TaintEffectNoSchedule),
+	tol := corev1.Toleration{
+		Key:      reservedKey,
+		Operator: corev1.TolerationOpEqual,
+		Value:    id,
+		Effect:   corev1.TaintEffectNoSchedule,
 	}
-	if existing, ok := podSpecMap["tolerations"].([]any); ok {
-		podSpecMap["tolerations"] = append(existing, tolEntry)
-	} else {
-		podSpecMap["tolerations"] = []any{tolEntry}
+	if len(tmpl.Spec.Tolerations) > 0 {
+		return rawJSONPatchOp{
+			Op:    "add",
+			Path:  tolerationsPath + "/-",
+			Value: tol,
+		}, true
 	}
-	return true
+	return rawJSONPatchOp{
+		Op:    "add",
+		Path:  tolerationsPath,
+		Value: []corev1.Toleration{tol},
+	}, true
 }

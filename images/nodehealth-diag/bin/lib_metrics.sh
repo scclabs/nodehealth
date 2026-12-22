@@ -57,3 +57,60 @@ find_tool() {
   done
   return 1
 }
+
+# Inspect active RDMA ports directly via sysfs (reliable across IB and RoCEv2, no root required).
+# Prints "<active_count> <min_rate_gbps> <comma_separated_hcas>".
+read_rdma_port_health() {
+  local sysfs_ib="${1:-${RDMA_SYSFS_ROOT:-/sys/class/infiniband}}"
+  local active=0 min_rate=999999 dev port state phys rate_num
+  local -a active_hcas=()
+  if [[ -d "${sysfs_ib}" ]]; then
+    for port in "${sysfs_ib}"/*/ports/*; do
+      [[ -d "${port}" ]] || continue
+      dev=$(basename "$(dirname "$(dirname "${port}")")")
+      state=$(cat "${port}/state" 2>/dev/null || true)
+      phys=$(cat "${port}/phys_state" 2>/dev/null || true)
+      rate_num=$(awk '{print $1}' "${port}/rate" 2>/dev/null || echo 0)
+      if [[ "${state}" == *"ACTIVE"* && "${phys}" == *"LinkUp"* ]]; then
+        active=$((active + 1))
+        active_hcas+=("${dev}")
+        if awk -v r="${rate_num}" -v m="${min_rate}" 'BEGIN{exit !(r > 0 && r < m)}'; then
+          min_rate="${rate_num}"
+        fi
+      fi
+    done
+  fi
+  (( active == 0 )) && min_rate=0
+  local joined=""
+  if (( ${#active_hcas[@]} > 0 )); then
+    joined=$(IFS=,; echo "${active_hcas[*]}")
+  fi
+  printf '%s %s %s\n' "${active}" "${min_rate}" "${joined}"
+}
+
+# Auto-detect an IPv4 RoCEv2 GID index for a given HCA when RDMA_GID_INDEX is unset.
+detect_rdma_gid_index() {
+  local hca="$1"
+  local sysfs_ib="${2:-${RDMA_SYSFS_ROOT:-/sys/class/infiniband}}"
+  if [[ -n "${RDMA_GID_INDEX:-}" ]]; then
+    printf '%s\n' "${RDMA_GID_INDEX}"
+    return 0
+  fi
+  local ll
+  ll=$(cat "${sysfs_ib}/${hca}/ports/1/link_layer" 2>/dev/null || true)
+  if [[ "${ll}" != "Ethernet" ]]; then
+    return 0
+  fi
+  local gfile idx gtype gval
+  for gfile in "${sysfs_ib}/${hca}/ports/1/gid_attrs/types/"*; do
+    [[ -r "${gfile}" ]] || continue
+    idx=$(basename "${gfile}")
+    gtype=$(cat "${gfile}" 2>/dev/null || true)
+    gval=$(cat "${sysfs_ib}/${hca}/ports/1/gids/${idx}" 2>/dev/null || true)
+    # Match RoCE v2 IPv4-mapped GID (0000:0000:0000:0000:0000:ffff:xxxx:xxxx)
+    if [[ "${gtype}" == *"RoCE v2"* && "${gval}" == 0000:0000:0000:0000:0000:ffff:* ]]; then
+      printf '%s\n' "${idx}"
+      return 0
+    fi
+  done
+}

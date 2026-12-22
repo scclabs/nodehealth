@@ -518,22 +518,13 @@ func shouldSkipPodForDrain(pod *corev1.Pod, skipNamespaces []string) bool {
 	if pod.Labels[ManagedByLabel] == ManagedByValue {
 		return true
 	}
-	if isDaemonSetPod(pod) || isMirrorPod(pod) {
+	if HasDaemonSetOwner(pod) || isMirrorPod(pod) {
 		return true
 	}
 	if slices.Contains(skipNamespaces, pod.Namespace) {
 		return true
 	}
 	return pod.Annotations[NoDrainPodAnnotation] == annotationValueTrue
-}
-
-func isDaemonSetPod(pod *corev1.Pod) bool {
-	for _, ref := range pod.OwnerReferences {
-		if ref.Kind == "DaemonSet" {
-			return true
-		}
-	}
-	return false
 }
 
 func isMirrorPod(pod *corev1.Pod) bool {
@@ -600,6 +591,9 @@ func (r *NodeDrainReconciler) EventPredicate() predicate.Funcs {
 			}
 			if oldNode.Annotations[DrainStateAnnotation] != newState {
 				return true
+			}
+			if r.Policies != nil && r.Policies.RelevantLabelsEqual(oldNode.Labels, newNode.Labels) {
+				return false
 			}
 			return !r.isEligibleNode(oldNode) && r.isEligibleNode(newNode)
 		},

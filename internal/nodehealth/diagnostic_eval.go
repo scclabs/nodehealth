@@ -95,6 +95,9 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 				EnsureTaint(node, r.standbyKey(), TaintValueTrue)
 			}
 			if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+				if refillStandby && r.StandbyRefill != nil {
+					r.StandbyRefill.ReleaseStandbyRefill(node.Name)
+				}
 				return ctrl.Result{}, err
 			}
 			if refillStandby {
@@ -182,8 +185,17 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "AlreadyUnhealthy", msg, now, true)
 	}
 
+	ok, scope, budgetReason, err := eff.Budget.canQuarantineWithScope(node, QuarantineTierUnhealthy)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !ok {
+		return r.blockL3EscalationByBudget(
+			ctx, report, beforeStatus, node, eff, scope, budgetReason, metric, allMetrics, now)
+	}
 	victimID := r.resolveReportVictimID(report, node, now)
 	if err := r.escalateNodeWithVictim(ctx, node, report.Spec.Reason, "L3/nodereport/"+report.Name, victimID, now); err != nil {
+		eff.Budget.ReleaseReservation(node.Name)
 		return ctrl.Result{}, err
 	}
 	metrics.RecordQuarantineAction("L3", "escalate_unhealthy", report.Spec.Reason, false)
@@ -226,6 +238,7 @@ func (r *NodeReportReconciler) applyPatrolDiagnosticVerdict(
 			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "AlreadyUnhealthy", msg, now, false)
 		}
 		if HasTaint(node, r.suspectedKey()) {
+			recordOutcome("patrol_passed", "already_quarantined")
 			msg := fmt.Sprintf("Patrol diagnostic passed, but node %s holds suspected taint %s; leaving taints unchanged", node.Name, r.suspectedKey())
 			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "AlreadyQuarantined", msg, now, false)
 		}

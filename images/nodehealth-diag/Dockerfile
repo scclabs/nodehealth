@@ -76,8 +76,10 @@ RUN git clone --depth 1 --branch "${PERFTEST_REF}" https://github.com/linux-rdma
        ./configure --prefix=/out CUDA_H_PATH=/usr/local/cuda/include/cuda.h \
     && make -j"$(nproc)" && make install
 
-# 5. STREAM OpenMP (100M elements, exceeds LLC)
+# 5. STREAM OpenMP (100M elements, exceeds LLC) with SHA-256 integrity verification
+ARG STREAM_C_SHA256=a52bae5e175bea3f7832112af9c085adab47117f7d2ce219165379849231692b
 RUN curl -fsSL https://www.cs.virginia.edu/stream/FTP/Code/stream.c -o stream.c \
+    && echo "${STREAM_C_SHA256}  stream.c" | sha256sum -c - \
     && gcc -O3 -fopenmp -mcmodel=large -DSTREAM_ARRAY_SIZE=100000000 -DNTIMES=10 stream.c -o /out/bin/stream_omp
 
 # ---------- Stage 2: Minimal runtime image ----------

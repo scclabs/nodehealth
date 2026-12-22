@@ -84,6 +84,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `networkPolicy.apiServerPorts` | `[443, 6443]` | 允许控制器访问 Kubernetes API Server 的出站 TCP 端口 |
 | `networkPolicy.apiServerCIDRs` | `[]` | 可选 Kubernetes API Server 出站 CIDR 白名单 |
 | `networkPolicy.metricsIngressFrom` | `[]` | 可选指标端口入站来源选择器（如 Prometheus / vmagent 命名空间） |
+| `networkPolicy.webhookIngressFrom` | `[]` | 可选内置 Failover 准入 Webhook 端口（`9443`）入站来源选择器（留空不限制来源，生产建议收敛至 API Server / 控制面网段） |
 | `networkPolicy.webhookPorts` | `[443]` | 允许控制器访问 Webhook 的出站 TCP 端口 |
 | `networkPolicy.webhookCIDRs` | `[]` | 允许访问的外部 Webhook CIDR 列表（为空时按端口放行集群内 Webhook） |
 | `networkPolicy.diagnosticPodIsolation.enabled` | `true` | 开启 `networkPolicy.enabled` 时是否为诊断 Job Pod 创建独立默认拒绝入站/出站的 `NetworkPolicy` |
@@ -194,7 +195,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.webhook.secretKey` | `"secret"` | Secret 中保存签名密钥的键名 |
 | `controller.webhook.authHeaderSecretName` | `""` | 可选 `Authorization` 请求头 Secret 名称（只读挂载，支持热轮换） |
 | `controller.webhook.authHeaderSecretKey` | `"authorization"` | Secret 中保存 `Authorization` 值的键名 |
-| `controller.webhook.events` | `""` | 订阅事件列表（默认含隔离/熔断/诊断失败/诊断未执行转人工/驱逐/驱逐超时/恢复/震荡事件） |
+| `controller.webhook.events` | `""` | 订阅事件列表（默认含隔离/熔断/诊断失败/诊断未执行转人工/驱逐/驱逐超时/恢复/震荡/备机耗尽事件） |
 | `controller.webhook.timeout` | `"5s"` | 单次 Webhook 请求超时 |
 
 ## 相关文档

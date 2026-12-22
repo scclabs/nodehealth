@@ -13,34 +13,6 @@ done
 
 SYSFS_IB="${RDMA_SYSFS_ROOT:-/sys/class/infiniband}"
 
-# Inspect active RDMA ports directly via sysfs (reliable across IB and RoCEv2, no root required).
-read_port_health() {
-  local active=0 min_rate=999999 dev port state phys rate_num
-  local -a active_hcas=()
-  if [[ -d "${SYSFS_IB}" ]]; then
-    for port in "${SYSFS_IB}"/*/ports/*; do
-      [[ -d "${port}" ]] || continue
-      dev=$(basename "$(dirname "$(dirname "${port}")")")
-      state=$(cat "${port}/state" 2>/dev/null || true)
-      phys=$(cat "${port}/phys_state" 2>/dev/null || true)
-      rate_num=$(awk '{print $1}' "${port}/rate" 2>/dev/null || echo 0)
-      if [[ "${state}" == *"ACTIVE"* && "${phys}" == *"LinkUp"* ]]; then
-        active=$((active + 1))
-        active_hcas+=("${dev}")
-        if awk -v r="${rate_num}" -v m="${min_rate}" 'BEGIN{exit !(r > 0 && r < m)}'; then
-          min_rate="${rate_num}"
-        fi
-      fi
-    done
-  fi
-  (( active == 0 )) && min_rate=0
-  local joined=""
-  if (( ${#active_hcas[@]} > 0 )); then
-    joined=$(IFS=,; echo "${active_hcas[*]}")
-  fi
-  printf '%s %s %s\n' "${active}" "${min_rate}" "${joined}"
-}
-
 sum_rdma_errors() {
   local total=0 f val
   for f in "${SYSFS_IB}"/*/ports/*/counters/symbol_error \
@@ -58,33 +30,7 @@ sum_rdma_errors() {
   printf '%s\n' "${total}"
 }
 
-# Auto-detect an IPv4 RoCEv2 GID index for a given HCA when RDMA_GID_INDEX is unset.
-detect_gid_index() {
-  local hca="$1"
-  if [[ -n "${RDMA_GID_INDEX:-}" ]]; then
-    printf '%s\n' "${RDMA_GID_INDEX}"
-    return 0
-  fi
-  local ll
-  ll=$(cat "${SYSFS_IB}/${hca}/ports/1/link_layer" 2>/dev/null || true)
-  if [[ "${ll}" != "Ethernet" ]]; then
-    return 0
-  fi
-  local gfile idx gtype gval
-  for gfile in "${SYSFS_IB}/${hca}/ports/1/gid_attrs/types/"*; do
-    [[ -r "${gfile}" ]] || continue
-    idx=$(basename "${gfile}")
-    gtype=$(cat "${gfile}" 2>/dev/null || true)
-    gval=$(cat "${SYSFS_IB}/${hca}/ports/1/gids/${idx}" 2>/dev/null || true)
-    # Match RoCE v2 IPv4-mapped GID (0000:0000:0000:0000:0000:ffff:xxxx:xxxx)
-    if [[ "${gtype}" == *"RoCE v2"* && "${gval}" == 0000:0000:0000:0000:0000:ffff:* ]]; then
-      printf '%s\n' "${idx}"
-      return 0
-    fi
-  done
-}
-
-read -r ACTIVE_PORTS MIN_RATE DETECTED_HCAS < <(read_port_health)
+read -r ACTIVE_PORTS MIN_RATE DETECTED_HCAS < <(read_rdma_port_health "${SYSFS_IB}")
 emit_metric "rdma_active_ports"  "${ACTIVE_PORTS}" "count"
 emit_metric "rdma_min_rate_gbps" "${MIN_RATE}"     "Gbps"
 
@@ -119,9 +65,9 @@ NGPU="${DIAG_GPU_COUNT:-0}"
 run_bw_lat_once() {
   local srv_hca="$1" srv_gpu="$2" cli_hca="$3" cli_gpu="$4" port="$5" peer_host="$6" use_cuda="$7"
   local gid_cli gid_srv
-  gid_cli=$(detect_gid_index "${cli_hca}")
+  gid_cli=$(detect_rdma_gid_index "${cli_hca}" "${SYSFS_IB}")
   gid_srv=""
-  [[ -n "${srv_hca}" ]] && gid_srv=$(detect_gid_index "${srv_hca}")
+  [[ -n "${srv_hca}" ]] && gid_srv=$(detect_rdma_gid_index "${srv_hca}" "${SYSFS_IB}")
 
   local -a srv_extra=() cli_extra=()
   [[ -n "${gid_srv}" ]] && srv_extra+=(-x "${gid_srv}")

@@ -532,6 +532,9 @@ func validateFailoverAndTaintFlags(cfg managerConfig) error {
 		if tf.val == "" {
 			return fmt.Errorf("invalid flag %s: must not be empty", tf.name)
 		}
+		if errs := validation.IsQualifiedName(tf.val); len(errs) > 0 {
+			return fmt.Errorf("invalid flag %s=%q: %s", tf.name, tf.val, strings.Join(errs, "; "))
+		}
 		if prevFlag, dup := seenTaints[tf.val]; dup {
 			return fmt.Errorf("invalid flags: %s and %s must be distinct (got %q)", prevFlag, tf.name, tf.val)
 		}
@@ -541,9 +544,14 @@ func validateFailoverAndTaintFlags(cfg managerConfig) error {
 		return fmt.Errorf("invalid flag failover-standby-target-per-topology=%d: must be between 0 and 100",
 			cfg.failoverStandbyTargetPerTopo)
 	}
-	if cfg.enableFailoverWebhook && (cfg.failoverWebhookPort <= 0 || cfg.failoverWebhookPort > 65535) {
-		return fmt.Errorf("invalid flag failover-webhook-port=%d: must be between 1 and 65535",
-			cfg.failoverWebhookPort)
+	if cfg.enableFailoverWebhook {
+		if cfg.failoverWebhookPort <= 0 || cfg.failoverWebhookPort > 65535 {
+			return fmt.Errorf("invalid flag failover-webhook-port=%d: must be between 1 and 65535",
+				cfg.failoverWebhookPort)
+		}
+		if strings.TrimSpace(cfg.failoverWebhookCertDir) == "" {
+			return fmt.Errorf("invalid flag failover-webhook-cert-dir: must not be empty when enable-failover-webhook=true")
+		}
 	}
 	return nil
 }
@@ -594,6 +602,22 @@ func validateDiagnosticFlags(cfg managerConfig) error {
 			return err
 		}
 	}
+	for _, pair := range []struct {
+		defaultFlag string
+		defaultVal  string
+		ceilingFlag string
+		ceilingVal  string
+	}{
+		{"diagnostic-cpu-limit", cfg.diagnosticCPULimit, "diagnostic-max-cpu-limit", cfg.diagnosticMaxCPULimit},
+		{"diagnostic-memory-limit", cfg.diagnosticMemoryLimit, "diagnostic-max-memory-limit", cfg.diagnosticMaxMemoryLimit},
+		{"diagnostic-shm-size", cfg.diagnosticShmSize, "diagnostic-max-shm-size", cfg.diagnosticMaxShmSize},
+	} {
+		if err := validateQuantityWithinCeiling(
+			pair.defaultFlag, pair.defaultVal, pair.ceilingFlag, pair.ceilingVal,
+		); err != nil {
+			return err
+		}
+	}
 	if cfg.diagnosticRunAsUser < 0 {
 		return fmt.Errorf("invalid flag diagnostic-run-as-user=%d: must be >= 0", cfg.diagnosticRunAsUser)
 	}
@@ -617,6 +641,26 @@ func validateOptionalQuantity(flagName, raw string) error {
 	}
 	if q.Sign() < 0 {
 		return fmt.Errorf("invalid flag %s=%q: must be non-negative", flagName, raw)
+	}
+	return nil
+}
+
+func validateQuantityWithinCeiling(defaultFlag, defaultRaw, ceilingFlag, ceilingRaw string) error {
+	defStr := strings.TrimSpace(defaultRaw)
+	ceilStr := strings.TrimSpace(ceilingRaw)
+	if defStr == "" || defStr == "0" || ceilStr == "" || ceilStr == "0" {
+		return nil
+	}
+	defQty, err := resource.ParseQuantity(defStr)
+	if err != nil || defQty.Sign() <= 0 {
+		return nil
+	}
+	ceilQty, err := resource.ParseQuantity(ceilStr)
+	if err != nil || ceilQty.Sign() <= 0 {
+		return nil
+	}
+	if defQty.Cmp(ceilQty) > 0 {
+		return fmt.Errorf("invalid flags: %s=%s exceeds %s=%s", defaultFlag, defStr, ceilingFlag, ceilStr)
 	}
 	return nil
 }

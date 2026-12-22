@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Reference NPD custom-plugin script for GPUHealthy=False (L1 deterministic watch).
+# Reference NPD custom-plugin script for DCGMHealthError=True (L1 deterministic watch).
 # Compatible with docs/integrations/npd-rules-example.yaml:
 #   /opt/nodehealth-plugins/check_dcgm_health.sh --fail-on-nvlink --fail-on-ecc-remap --fail-on-pcie-degraded
 #
 # Exit codes follow node-problem-detector custom-plugin-monitor conventions:
-#   0 = OK (healthy)
-#   1 = NonOK (triggers permanent NodeCondition)
+#   0 = OK (healthy -> NPD sets DCGMHealthError=False)
+#   1 = NonOK (unhealthy -> NPD sets DCGMHealthError=True)
 set -uo pipefail
 
 FAIL_NVLINK=false
