@@ -67,6 +67,10 @@ const (
 	// ReportUIDAnnotation records the owning NodeReport UID on diagnostic Jobs.
 	ReportUIDAnnotation = "nodehealth.scclabs.dev/report-uid"
 
+	// ReportActionAnnotation records the owning NodeReport action (Report/Verify/Patrol)
+	// on diagnostic Jobs so fault reports never attach to completed Patrol/Verify Jobs.
+	ReportActionAnnotation = "nodehealth.scclabs.dev/report-action"
+
 	diagnosticContainerName = "diagnostic"
 	defaultDiagNamespace    = "nodehealth-system"
 	defaultDiagTimeoutSec   = int64(300)

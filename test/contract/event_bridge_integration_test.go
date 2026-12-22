@@ -20,6 +20,7 @@ package contract
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -330,14 +331,13 @@ func TestLayer1PatrolAndDistinctNamespaceBridgeEndToEnd(t *testing.T) {
 		t.Fatal("envCfg not initialized")
 	}
 
-	const (
-		diagNS   = "nodehealth-layer1-diag"
-		tenantA  = "nodehealth-tenant-a"
-		tenantB  = "nodehealth-tenant-b"
-		suite    = "layer1-e2e"
-		nodeName = "layer1-gpu-node-1"
-		patrolPC = "nodehealth-patrol-low"
-	)
+	suffix := fmt.Sprintf("-%d", time.Now().UnixNano()%1_000_000)
+	diagNS := "nodehealth-layer1-diag"
+	tenantA := "nodehealth-tenant-a" + suffix
+	tenantB := "nodehealth-tenant-b" + suffix
+	suite := "layer1-e2e" + suffix
+	nodeName := "layer1-gpu-node" + suffix
+	const patrolPC = "nodehealth-patrol-low"
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -470,7 +470,7 @@ func TestLayer1PatrolAndDistinctNamespaceBridgeEndToEnd(t *testing.T) {
 	// 1) ActionPatrol passes without tainting node, renders PriorityClassName,
 	//    writes last-patrolled-at, and leaves diag-history untouched.
 	patrolRep := &nhv1alpha1.NodeReport{
-		Name: "layer1-patrol-1",
+		Name: "layer1-patrol" + suffix,
 		Spec: nhv1alpha1.NodeReportSpec{
 			NodeName: nodeName,
 			Action:   nhv1alpha1.ActionPatrol,

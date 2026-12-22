@@ -441,12 +441,17 @@ func (r *NodeReportReconciler) findOrAttachDiagnosticJob(
 			return j, false, nil
 		}
 	}
-	// If a sibling report already ran and finished a diagnostic Job for this node
+	// If a sibling fault report already ran and finished a diagnostic Job for this node
 	// on or after this report's creation time, attach to that Job so an unbound
 	// Pending sibling racing with settlement never launches a duplicate Job.
+	// Never attach a fault report to a finished Patrol or Verify Job (which may have
+	// run a lighter profile or share the same 1s CreationTimestamp).
 	if !isNonFaultAction(report.Spec.Action) && !report.CreationTimestamp.IsZero() {
 		for i := range jobs.Items {
 			j := &jobs.Items[i]
+			if isNonFaultAction(nhv1alpha1.NodeReportAction(j.Annotations[ReportActionAnnotation])) {
+				continue
+			}
 			if j.DeletionTimestamp.IsZero() && jobTargetsNode(j, nodeName) &&
 				!j.CreationTimestamp.IsZero() && !j.CreationTimestamp.Time.Before(report.CreationTimestamp.Time) {
 				return j, false, nil

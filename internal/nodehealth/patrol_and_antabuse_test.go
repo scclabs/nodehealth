@@ -45,6 +45,7 @@ const (
 	testPatrolReason        = "IdlePatrol"
 	testPatrolProfile       = "idle-patrol"
 	testPatrolPriorityClass = "nodehealth-patrol-low"
+	testPreflightHWReason   = "PreflightHardwareFault"
 )
 
 func readDiagCounter(t *testing.T, verdict string) float64 {
@@ -960,7 +961,7 @@ func TestRequireDistinctNamespacesAggregation(t *testing.T) {
 				NodeName: testNode1,
 				Severity: nhv1alpha1.SeveritySuspected,
 				TaskRef:  "team-a/train-1",
-				Reason:   "PreflightHardwareFault",
+				Reason:   testPreflightHWReason,
 			},
 		}
 		rep2 := &nhv1alpha1.NodeReport{
@@ -973,7 +974,7 @@ func TestRequireDistinctNamespacesAggregation(t *testing.T) {
 				NodeName: testNode1,
 				Severity: nhv1alpha1.SeveritySuspected,
 				TaskRef:  "team-a/train-2",
-				Reason:   "PreflightHardwareFault",
+				Reason:   testPreflightHWReason,
 			},
 		}
 		c := fake.NewClientBuilder().
@@ -1135,4 +1136,100 @@ func TestPolicyCompilePriorityClassPendingTimeoutAndDistinctNamespaces(t *testin
 	// Touch Prometheus collector check for patrol metrics labels so no panic occurs.
 	reg := prometheus.NewRegistry()
 	_ = reg
+}
+
+func TestFaultReportDoesNotAttachToCompletedPatrolJobSameSecond(t *testing.T) {
+	s := testScheme(t)
+	now := time.Date(2026, 12, 22, 7, 42, 55, 0, time.UTC)
+	node := makeNode(testGPUNode1)
+	patrolJob := &batchv1.Job{
+		Name:              "diag-patrol-1",
+		Namespace:         defaultDiagNamespace,
+		CreationTimestamp: metav1.NewTime(now),
+		Labels: map[string]string{
+			ManagedByLabel: ManagedByValue,
+			NodeLabel:      SafeLabelValue(testGPUNode1),
+			ReportLabel:    "patrol-1",
+		},
+		Annotations: map[string]string{
+			NodeNameAnnotation:     testGPUNode1,
+			ReportActionAnnotation: string(nhv1alpha1.ActionPatrol),
+		},
+		Status: batchv1.JobStatus{
+			Succeeded: 1,
+			Conditions: []batchv1.JobCondition{
+				{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+	rep1 := &nhv1alpha1.NodeReport{
+		Name:              "fault-rep-1",
+		UID:               "uid-fault-1",
+		CreationTimestamp: metav1.NewTime(now),
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: testGPUNode1,
+			Action:   nhv1alpha1.ActionReport,
+			Severity: nhv1alpha1.SeveritySuspected,
+			TaskRef:  "team-a/job-1",
+			Reason:   testPreflightHWReason,
+		},
+	}
+	rep2 := &nhv1alpha1.NodeReport{
+		Name:              "fault-rep-2",
+		UID:               "uid-fault-2",
+		CreationTimestamp: metav1.NewTime(now),
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: testGPUNode1,
+			Action:   nhv1alpha1.ActionReport,
+			Severity: nhv1alpha1.SeveritySuspected,
+			TaskRef:  "team-b/job-2",
+			Reason:   testPreflightHWReason,
+		},
+	}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(node, patrolJob, rep1, rep2).
+		WithStatusSubresource(rep1, rep2).
+		Build()
+
+	defaults := ResolvedPolicy{
+		Budget:                    QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		MinDistinctTasks:          2,
+		AggregationWindow:         30 * time.Minute,
+		RequireDistinctNamespaces: true,
+		DefaultProfile: DiagnosticProfileConfig{
+			Image:        testDiagImage,
+			TmpSizeLimit: DefaultTmpSizeLimit,
+		},
+	}
+	r := &NodeReportReconciler{
+		Client:   cl,
+		Scheme:   s,
+		Policies: newTestPolicyStore(defaults, node),
+		Now:      func() time.Time { return now },
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: rep2.Name}); err != nil {
+		t.Fatalf("reconcile fault report: %v", err)
+	}
+
+	var gotNode corev1.Node
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: testGPUNode1}, &gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if !HasTaint(&gotNode, DefaultSuspectedTaintKey) {
+		t.Fatalf("expected suspected taint to remain applied rather than clearing via completed Patrol Job; taints=%+v", gotNode.Spec.Taints)
+	}
+
+	var gotRep nhv1alpha1.NodeReport
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: rep2.Name}, &gotRep); err != nil {
+		t.Fatal(err)
+	}
+	if gotRep.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing {
+		t.Fatalf("expected phase Diagnosing, got %s (%s)", gotRep.Status.Phase, gotRep.Status.Message)
+	}
+	if gotRep.Status.DiagnosticJob == defaultDiagNamespace+"/"+patrolJob.Name {
+		t.Fatalf("fault report must not attach to completed Patrol Job %s", gotRep.Status.DiagnosticJob)
+	}
 }
