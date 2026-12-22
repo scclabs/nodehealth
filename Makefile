@@ -89,6 +89,13 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 		--set controller.failover.enabled=true \
 		--set controller.failover.webhook.enabled=true \
 		--set controller.failover.webhook.certManager.enabled=false >/dev/null
+	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
+		--set controller.trustedReportSources="nodehealth-l1-condition\,nodehealth-straggler" \
+		--set stragglerDetector.enabled=true \
+		--set stragglerDetector.prometheusURL="http://vmsingle.mon.svc:8428" \
+		--set networkPolicy.enabled=true \
+		--set metrics.serviceMonitor.enabled=true \
+		--set metrics.prometheusRule.enabled=true >/dev/null
 
 .PHONY: helm-package
 helm-package: helm-lint ## Package the nodehealth chart into dist/.
@@ -128,6 +135,10 @@ build: manifests generate fmt vet ## Build nodehealth manager binary.
 .PHONY: build-cli
 build-cli: fmt vet ## Build kubectl-nodehealth CLI plugin binary.
 	go build -trimpath -ldflags="$(LDFLAGS)" -o bin/kubectl-nodehealth ./cmd/kubectl-nodehealth
+
+.PHONY: build-straggler
+build-straggler: fmt vet ## Build nodehealth-straggler detector binary.
+	go build -trimpath -ldflags="$(LDFLAGS)" -o bin/nodehealth-straggler ./cmd/nodehealth-straggler
 
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager.

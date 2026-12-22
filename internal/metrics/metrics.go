@@ -49,12 +49,15 @@ const (
 
 var builtinAllowedReasons = map[string]struct{}{
 	"GPUXidError":                  {},
+	"GPUThrottled":                 {},
 	"RDMALinkDown":                 {},
 	"RDMADegraded":                 {},
 	"GPUHealthy":                   {},
 	"StorageMountUnhealthy":        {},
+	"StorageSlowIO":                {},
 	"NCCLTimeout":                  {},
 	"SlowNode":                     {},
+	"RuntimeStraggler":             {},
 	"HardwareFault":                {},
 	"GPUMemoryError":               {},
 	"OnboardingVerify":             {},
@@ -147,6 +150,15 @@ func RecordQuarantineAction(layer, action, reason string, dryRun bool) {
 	).Inc()
 }
 
+// RecordL1ConditionAction increments L1ConditionActionsTotal with a cardinality-protected condition label.
+func RecordL1ConditionAction(condition, action, result string) {
+	L1ConditionActionsTotal.WithLabelValues(
+		NormalizeReason(condition),
+		action,
+		result,
+	).Inc()
+}
+
 // RecordBudgetBlock increments both the aggregate BudgetBlocksTotal counter and
 // the layer/scope-partitioned BudgetBlocksByLayerTotal counter.
 func RecordBudgetBlock(layer, scope string) {
@@ -222,6 +234,12 @@ var (
 		Name: "nodehealth_quarantine_actions_total",
 		Help: "Total number of node quarantine actions by layer, action, reason, and dry-run mode.",
 	}, []string{"layer", "action", labelReason, "dry_run"})
+
+	// L1ConditionActionsTotal counts L1 condition evaluations resulting in an unhealthy or suspected action.
+	L1ConditionActionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nodehealth_l1_condition_actions_total",
+		Help: "Total number of L1 condition actions partitioned by condition, action, and result.",
+	}, []string{"condition", "action", labelResult})
 
 	// DiagnosticDurationSeconds observes diagnostic job duration in seconds partitioned by verdict.
 	DiagnosticDurationSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -390,6 +408,7 @@ func RegisteredMetricNames() []string {
 		"nodehealth_failover_allocations_total",
 		"nodehealth_failover_claim_seconds",
 		"nodehealth_failover_reservations_total",
+		"nodehealth_l1_condition_actions_total",
 		"nodehealth_node_flapping_total",
 		"nodehealth_policies_invalid",
 		"nodehealth_pool_budget_limit",
@@ -403,6 +422,9 @@ func RegisteredMetricNames() []string {
 		"nodehealth_reports_gc_total",
 		"nodehealth_reserved_nodes",
 		"nodehealth_standby_nodes",
+		"nodehealth_straggler_detections_total",
+		"nodehealth_straggler_evaluations_total",
+		"nodehealth_straggler_peer_groups_active",
 		"nodehealth_webhook_circuit_open",
 		"nodehealth_webhook_dropped_total",
 		"nodehealth_webhook_events_total",
@@ -449,6 +471,7 @@ func Register(nodeStats NodeStatsProvider, reportStats ReportStatsProvider, opts
 			DiagnosticProfileResultsTotal,
 			DiagnosticInconclusiveTotal,
 			QuarantineActionsTotal,
+			L1ConditionActionsTotal,
 			DiagnosticDurationSeconds,
 			DiagnosticProfileDurationSeconds,
 			ReportsGCTotal,

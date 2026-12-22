@@ -16,11 +16,16 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
     go build -trimpath \
     -ldflags="-s -w -X github.com/scclabs/nodehealth/internal/version.Version=${VERSION} -X github.com/scclabs/nodehealth/internal/version.Commit=${COMMIT} -X github.com/scclabs/nodehealth/internal/version.BuildDate=${BUILD_DATE}" \
-    -o nodehealth ./cmd
+    -o nodehealth ./cmd && \
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+    go build -trimpath \
+    -ldflags="-s -w -X github.com/scclabs/nodehealth/internal/version.Version=${VERSION} -X github.com/scclabs/nodehealth/internal/version.Commit=${COMMIT} -X github.com/scclabs/nodehealth/internal/version.BuildDate=${BUILD_DATE}" \
+    -o nodehealth-straggler ./cmd/nodehealth-straggler
 
 FROM gcr.io/distroless/static:nonroot
 WORKDIR /
 COPY --from=builder /workspace/nodehealth .
+COPY --from=builder /workspace/nodehealth-straggler .
 USER 65532:65532
 
 LABEL org.opencontainers.image.source="https://github.com/scclabs/nodehealth"

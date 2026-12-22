@@ -110,4 +110,20 @@ spec:
           annotations:
             summary: NodeHealth has no matching standby node for failover replacement
             description: One or more confirmed unhealthy nodes could not reserve a matching standby replacement node in the last 15 minutes.
+        - alert: NodeHealthSlowNodeSpike
+          expr: increase(nodehealth_l1_condition_actions_total{action="suspected",result="report_created"}[15m]) + increase(nodehealth_straggler_detections_total{result="reported"}[15m]) >= 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Multiple slow or degraded nodes detected in the last 15 minutes
+            description: Three or more slow/degraded nodes were escalated to Suspected quarantine via L1 slow-node conditions or peer-group straggler detection in the last 15 minutes.
+        - alert: NodeHealthStragglerPromQueryFailing
+          expr: increase(nodehealth_straggler_evaluations_total{result="prom_error"}[15m]) >= 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: NodeHealth straggler detector Prometheus queries are failing
+            description: nodehealth-straggler failed three or more Prometheus telemetry queries in the last 15 minutes; check Prometheus connectivity, TLS, or NetworkPolicy configuration.
 {{- end }}

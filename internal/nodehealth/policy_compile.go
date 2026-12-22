@@ -90,12 +90,12 @@ func (s *PolicyStore) compilePolicyLocked(pol *nhv1alpha1.NodeHealthPolicy, exis
 }
 
 func applyPolicyGeneralSpecs(pol *nhv1alpha1.NodeHealthPolicy, resolved *ResolvedPolicy, sec PolicySecurityConfig) error {
-	if len(pol.Spec.UnhealthyConditions) > 0 {
-		rules, err := ParseConditionRules(pol.Spec.UnhealthyConditions)
+	if len(pol.Spec.UnhealthyConditions) > 0 || len(pol.Spec.ConditionRules) > 0 {
+		merged, err := compileMergedPolicyConditions(pol.Name, pol.Spec.UnhealthyConditions, pol.Spec.ConditionRules)
 		if err != nil {
-			return fmt.Errorf("invalid unhealthyConditions in policy %q: %w", pol.Name, err)
+			return err
 		}
-		resolved.UnhealthyConditions = rules
+		resolved.UnhealthyConditions = merged
 	}
 	if pol.Spec.ConditionHoldDuration != nil {
 		if pol.Spec.ConditionHoldDuration.Duration < 0 {
@@ -130,6 +130,13 @@ func applyPolicyGeneralSpecs(pol *nhv1alpha1.NodeHealthPolicy, resolved *Resolve
 		if pol.Spec.Aggregation.RequireDistinctNamespaces != nil {
 			resolved.RequireDistinctNamespaces = *pol.Spec.Aggregation.RequireDistinctNamespaces
 		}
+		if len(pol.Spec.Aggregation.TrustedSources) > 0 {
+			sources, err := compileTrustedSources(pol.Name, pol.Spec.Aggregation.TrustedSources)
+			if err != nil {
+				return err
+			}
+			resolved.TrustedSources = sources
+		}
 	}
 	if pol.Spec.Cooldown != nil {
 		if pol.Spec.Cooldown.DiagnosticCooldown != nil {
@@ -158,6 +165,61 @@ func applyPolicyGeneralSpecs(pol *nhv1alpha1.NodeHealthPolicy, resolved *Resolve
 		resolved.StandbyTargetPerTopology = int(*pol.Spec.Failover.StandbyTargetPerTopology)
 	}
 	return nil
+}
+
+func compileMergedPolicyConditions(
+	policyName string,
+	unhealthyConditions []string,
+	conditionRules []nhv1alpha1.ConditionPolicyRule,
+) ([]ConditionRule, error) {
+	legacyRules, err := ParseConditionRules(unhealthyConditions)
+	if err != nil {
+		return nil, fmt.Errorf("invalid unhealthyConditions in policy %q: %w", policyName, err)
+	}
+	structuredRules, err := CompileConditionPolicyRules(conditionRules)
+	if err != nil {
+		return nil, fmt.Errorf("invalid conditionRules in policy %q: %w", policyName, err)
+	}
+	merged := make([]ConditionRule, 0, len(legacyRules)+len(structuredRules))
+	seen := make(map[corev1.NodeConditionType]struct{}, len(legacyRules)+len(structuredRules))
+	for _, r := range legacyRules {
+		if _, dup := seen[r.Type]; dup {
+			continue
+		}
+		seen[r.Type] = struct{}{}
+		merged = append(merged, r)
+	}
+	for _, r := range structuredRules {
+		if _, conflict := seen[r.Type]; conflict {
+			return nil, fmt.Errorf(
+				"condition type %q is specified in both unhealthyConditions and conditionRules of policy %q",
+				r.Type, policyName)
+		}
+		seen[r.Type] = struct{}{}
+		merged = append(merged, r)
+	}
+	return merged, nil
+}
+
+func compileTrustedSources(policyName string, raw []string) ([]string, error) {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, entry := range raw {
+		s := strings.TrimSpace(entry)
+		if s == "" {
+			return nil, fmt.Errorf("invalid aggregation.trustedSources in policy %q: empty source", policyName)
+		}
+		if len(s) > maxReportSourceLen {
+			return nil, fmt.Errorf("invalid aggregation.trustedSources entry %q in policy %q: exceeds max length %d",
+				s, policyName, maxReportSourceLen)
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out, nil
 }
 
 func applyPolicyDrainSpec(policyName string, drain *nhv1alpha1.DrainSpec, resolved *ResolvedPolicy, sec PolicySecurityConfig) error {

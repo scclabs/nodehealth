@@ -47,8 +47,8 @@ jobs:
       - name: Run diagnostic and NPD plugin script tests
         run: make test-scripts
 
-      - name: Verify kubectl-nodehealth CLI builds
-        run: make build-cli
+      - name: Verify kubectl-nodehealth CLI and straggler detector build
+        run: make build-cli build-straggler
 
       - name: Run vulnerability check (govulncheck)
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

@@ -35,14 +35,45 @@ spec:
   nodeSelector:
     matchLabels:
       nvidia.com/gpu.product: NVIDIA-H100-80GB
-  unhealthyConditions:
-    - GPUXidError=True
-    - RDMALinkDown=True
-    - GPUHealthy=False      # NVIDIA GPU Operator / DCGM Health Monitor
-    - DCGMHealthError=True  # NPD custom plugin (docs/integrations/npd-rules-example.yaml)
-    - RDMADegraded=True
-    - StorageMountUnhealthy=True
-  conditionHoldDuration: 30s
+  # Tiered L1 condition rules: hard faults immediately quarantine as unhealthy
+  # (triggering StandbyFailover), while soft runtime degradation conditions
+  # apply longer hold debouncing and non-disruptive suspected verification.
+  conditionRules:
+    - type: GPUXidError
+      unhealthyStatus: "True"
+      action: QuarantineUnhealthy
+      holdDuration: 0s
+    - type: RDMALinkDown
+      unhealthyStatus: "True"
+      action: QuarantineUnhealthy
+      holdDuration: 30s
+    - type: GPUHealthy        # NVIDIA GPU Operator / DCGM Health Monitor
+      unhealthyStatus: "False"
+      action: QuarantineUnhealthy
+      holdDuration: 30s
+    - type: DCGMHealthError   # NPD custom plugin (docs/integrations/npd-rules-example.yaml)
+      unhealthyStatus: "True"
+      action: QuarantineUnhealthy
+      holdDuration: 30s
+    - type: StorageMountUnhealthy
+      unhealthyStatus: "True"
+      action: QuarantineUnhealthy
+      holdDuration: 2m
+    - type: GPUThrottled
+      unhealthyStatus: "True"
+      action: QuarantineSuspected
+      holdDuration: 3m
+      reportReason: GPUThrottled
+    - type: RDMADegraded
+      unhealthyStatus: "True"
+      action: QuarantineSuspected
+      holdDuration: 3m
+      reportReason: RDMADegraded
+    - type: StorageSlowIO
+      unhealthyStatus: "True"
+      action: QuarantineSuspected
+      holdDuration: 3m
+      reportReason: StorageSlowIO
   budget:
     maxUnhealthyPercent: 10
     minAllowed: 1
@@ -54,6 +85,9 @@ spec:
     minDistinctTasks: 2
     window: 30m
     requireDistinctNamespaces: true
+    trustedSources:
+      - nodehealth-l1-condition
+      - nodehealth-straggler
   cooldown:
     diagnosticCooldown: 30m
     flappingWindow: 24h
@@ -202,7 +236,85 @@ spec:
             operator: gte
             threshold: "160"
 
-      # 4. Full onboarding / post-repair acceptance suite (12-20 min, incl. STREAM).
+      # 4. Comprehensive runtime slow-node verification (4-6 min: GPU throttling/skew,
+      #    HBM/PCIe/P2P bandwidth, NCCL, RDMA bandwidth/P99/error deltas, host STREAM).
+      - name: slow-node-verify
+        matchReasons:
+          - SlowNode
+          - RuntimeStraggler
+          - StartupTimeout
+          - GPUThrottled
+          - RDMADegraded
+          - StorageSlowIO
+        image: registry.example.com/scclabs/nodehealth-diag:v1.0.0
+        command: ["/opt/diag/bin/diag-runner.sh"]
+        args: ["--suite", "slow-node-verify"]
+        gpuCount: 8
+        cpuLimit: "16"
+        memoryLimit: "32Gi"
+        extraResources:
+          rdma/hca: "8"
+        allowIPCLock: true
+        hostNetwork: true
+        shmSize: "8Gi"
+        tmpSizeLimit: "1Gi"
+        env:
+          DCGM_MODE: "strict"
+          RDMA_TEST_MODE: "loopback"
+          RDMA_USE_CUDA: "strict"
+          RDMA_LAT_STAT: "p99"
+        timeoutSeconds: 480
+        metricRules:
+          - name: dcgm_diag_pass
+            operator: eq
+            threshold: "1"
+          - name: hbm_min_bw_gbps
+            operator: gte
+            threshold: "2600"
+          - name: pcie_h2d_min_bw_gbps
+            operator: gte
+            threshold: "45"
+          - name: p2p_min_bw_gbps
+            operator: gte
+            threshold: "340"
+          - name: gemm_min_tflops
+            operator: gte
+            threshold: "650"
+          - name: gemm_skew_pct
+            operator: lte
+            threshold: "8"
+          - name: gemm_sdc_errors
+            operator: eq
+            threshold: "0"
+          - name: gpu_max_temp_c
+            operator: lte
+            threshold: "83"
+          - name: gpu_thermal_throttle_count
+            operator: eq
+            threshold: "0"
+          - name: nccl_allreduce_busbw_gbps
+            operator: gte
+            threshold: "330"
+          - name: rdma_active_ports
+            operator: gte
+            threshold: "8"
+          - name: rdma_min_rate_gbps
+            operator: gte
+            threshold: "400"
+          - name: rdma_min_bw_gbps
+            operator: gte
+            threshold: "340"
+          - name: rdma_max_lat_p99_us
+            operator: lte
+            threshold: "8.0"
+          - name: rdma_err_delta
+            operator: lte
+            threshold: "0"
+          - name: host_mem_bw_gbps
+            operator: gte
+            threshold: "160"
+
+      # 5. Full onboarding / post-repair acceptance suite (12-20 min, incl. STREAM).
       - name: onboarding-full-verify
         matchReasons:
           - OnboardingVerify

@@ -18,8 +18,11 @@ package nodehealth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,6 +66,9 @@ type NodeConditionReconciler struct {
 
 	// UnhealthyTaintKey defaults to DefaultUnhealthyTaintKey.
 	UnhealthyTaintKey string
+
+	// SuspectedTaintKey defaults to DefaultSuspectedTaintKey.
+	SuspectedTaintKey string
 
 	// AllowControlPlane allows tainting control-plane/master nodes when true.
 	// Defaults to false to protect cluster control-plane availability.
@@ -125,8 +131,23 @@ func (r *NodeConditionReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	dryRun := r.DryRun || eff.DryRun
 
 	if len(eff.UnhealthyConditions) > 0 {
-		if rule, cond, unhealthy := MatchesUnhealthyConditionWithDetail(&node, eff.UnhealthyConditions); unhealthy {
-			return r.reconcileUnhealthy(ctx, &node, eff, rule, cond, taintKey, dryRun)
+		eval := EvaluateConditionRules(&node, eff.UnhealthyConditions, eff.ConditionHoldDuration, r.now())
+		if eval.ReadyUnhealthy != nil {
+			return r.reconcileUnhealthy(ctx, &node, eff, eval.ReadyUnhealthy.Rule, eval.ReadyUnhealthy.Cond, taintKey, dryRun)
+		}
+		if eval.ReadySuspected != nil {
+			if err := r.reconcileSuspectedCondition(ctx, &node, eff, eval.ReadySuspected.Rule, eval.ReadySuspected.Cond, dryRun); err != nil {
+				return ctrl.Result{}, err
+			}
+			if eval.UnhealthyWait > 0 {
+				return ctrl.Result{RequeueAfter: eval.UnhealthyWait}, nil
+			}
+			return ctrl.Result{}, nil
+		}
+		if waitDur := minPositiveDuration(eval.UnhealthyWait, eval.SuspectedWait); waitDur > 0 {
+			logger.Info("Delaying Node condition action until hold duration elapses",
+				"node", node.Name, "remaining", waitDur)
+			return ctrl.Result{RequeueAfter: waitDur}, nil
 		}
 	}
 
@@ -174,10 +195,11 @@ func (r *NodeConditionReconciler) reconcileUnhealthy(
 	}
 
 	now := r.now()
-	if eff.ConditionHoldDuration > 0 && !cond.LastTransitionTime.IsZero() {
+	hold := rule.EffectiveHoldDuration(eff.ConditionHoldDuration)
+	if hold > 0 && !cond.LastTransitionTime.IsZero() {
 		elapsed := now.Sub(cond.LastTransitionTime.Time)
-		if elapsed < eff.ConditionHoldDuration {
-			remaining := eff.ConditionHoldDuration - elapsed
+		if elapsed < hold {
+			remaining := hold - elapsed
 			logger.Info("Delaying Node quarantine until condition hold duration elapses",
 				"node", node.Name, "condition", rule.Type, "remaining", remaining)
 			return ctrl.Result{RequeueAfter: remaining}, nil
@@ -190,6 +212,7 @@ func (r *NodeConditionReconciler) reconcileUnhealthy(
 	}
 	if !ok {
 		metrics.RecordBudgetBlock("L1", scope)
+		metrics.RecordL1ConditionAction(string(rule.Type), "unhealthy", "budget_blocked")
 		logger.Info("Skipping Node quarantine due to budget", "node", node.Name, "scope", scope, "reason", reason)
 		r.event(node, corev1.EventTypeWarning, "QuarantineBlockedByBudget", reason)
 		r.notify(notify.EventPayload{
@@ -206,6 +229,7 @@ func (r *NodeConditionReconciler) reconcileUnhealthy(
 	if dryRun {
 		eff.Budget.ReleaseReservation(node.Name)
 		metrics.RecordQuarantineAction("L1", "taint_unhealthy", string(rule.Type), true)
+		metrics.RecordL1ConditionAction(string(rule.Type), "unhealthy", "dry_run")
 		logger.Info("Dry-run: would quarantine Node on unhealthy condition",
 			"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
 		r.event(node, corev1.EventTypeWarning, "DryRunNodeQuarantine",
@@ -232,6 +256,7 @@ func (r *NodeConditionReconciler) reconcileUnhealthy(
 			return ctrl.Result{}, err
 		}
 		metrics.RecordQuarantineAction("L1", "taint_unhealthy", string(rule.Type), false)
+		metrics.RecordL1ConditionAction(string(rule.Type), "unhealthy", "applied")
 		msg := fmt.Sprintf("applied taint %s because condition %s=%s", taintKey, rule.Type, rule.UnhealthyStatus)
 		logger.Info("Quarantined Node on unhealthy condition",
 			"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
@@ -285,6 +310,146 @@ func (r *NodeConditionReconciler) reconcileAutoClear(
 			Message: msg,
 		})
 	}
+	return nil
+}
+
+func sanitizeDNS1123Slug(s string, maxLen int) string {
+	var b strings.Builder
+	b.Grow(min(len(s), maxLen))
+	for i := range len(s) {
+		if b.Len() >= maxLen {
+			break
+		}
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// L1ConditionReportName returns a deterministic <=63 char DNS-1123 NodeReport
+// name for a QuarantineSuspected L1 condition rule firing on nodeName at transitionUnix.
+func L1ConditionReportName(nodeName, condType string, transitionUnix int64) string {
+	nodeSlug := sanitizeDNS1123Slug(nodeName, 24)
+	if nodeSlug == "" {
+		nodeSlug = "host"
+	}
+	condSlug := sanitizeDNS1123Slug(condType, 16)
+	if condSlug == "" {
+		condSlug = "cond"
+	}
+	key := "l1-cond/" + nodeName + "/" + condType + "/" + strconv.FormatInt(transitionUnix, 10)
+	sum := sha256.Sum256([]byte(key))
+	return "l1-" + nodeSlug + "-" + condSlug + "-" + hex.EncodeToString(sum[:])[:10]
+}
+
+func (r *NodeConditionReconciler) reconcileSuspectedCondition(
+	ctx context.Context,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	rule ConditionRule,
+	cond corev1.NodeCondition,
+	dryRun bool,
+) error {
+	logger := log.FromContext(ctx)
+	if IsExemptNode(node) {
+		if _, already := r.exemptNotified.LoadOrStore(node.Name, struct{}{}); !already {
+			logger.Info("Skipping suspected Node condition report due to exemption annotation",
+				"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus)
+			r.event(node, corev1.EventTypeNormal, "NodeQuarantineExempted",
+				fmt.Sprintf("skipped suspected condition %s=%s because annotation %s=true is set",
+					rule.Type, rule.UnhealthyStatus, ExemptAnnotation))
+		}
+		return nil
+	}
+	r.exemptNotified.Delete(node.Name)
+
+	if HasTaint(node, r.unhealthyKey()) || HasTaint(node, r.suspectedKey()) || NeedsManualIntervention(node) {
+		return nil
+	}
+
+	now := r.now()
+	if eff.DiagnosticCooldown > 0 {
+		if lastCleared, ok := LastClearedAt(node); ok && now.Sub(lastCleared) < eff.DiagnosticCooldown {
+			metrics.RecordL1ConditionAction(string(rule.Type), "suspected", "cooldown")
+			return nil
+		}
+	}
+	if eff.MaxDiagnosticsPerWindow > 0 && eff.FlappingWindow > 0 {
+		if RecentDiagnosticCount(node, now, eff.FlappingWindow) >= eff.MaxDiagnosticsPerWindow {
+			metrics.RecordL1ConditionAction(string(rule.Type), "suspected", "flapping")
+			return nil
+		}
+	}
+
+	reason := rule.EffectiveReportReason()
+	if dryRun {
+		metrics.RecordL1ConditionAction(string(rule.Type), "suspected", "dry_run")
+		logger.Info("Dry-run: would create suspected NodeReport on degraded condition",
+			"node", node.Name, "condition", rule.Type, "status", rule.UnhealthyStatus, "reason", reason)
+		r.event(node, corev1.EventTypeWarning, "DryRunNodeSuspectedCondition",
+			fmt.Sprintf("dry-run: would create suspected NodeReport (reason=%s) because condition %s=%s",
+				reason, rule.Type, rule.UnhealthyStatus))
+		return nil
+	}
+
+	var transitionUnix int64
+	if !cond.LastTransitionTime.IsZero() {
+		transitionUnix = cond.LastTransitionTime.Unix()
+	}
+	reportName := L1ConditionReportName(node.Name, string(rule.Type), transitionUnix)
+	var existing nhv1alpha1.NodeReport
+	if err := r.Get(ctx, types.NamespacedName{Name: reportName}, &existing); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	evidence := fmt.Sprintf("L1 degraded condition %s=%s", rule.Type, rule.UnhealthyStatus)
+	if !cond.LastTransitionTime.IsZero() {
+		evidence = fmt.Sprintf("%s persisted %s", evidence, now.Sub(cond.LastTransitionTime.Time).Truncate(time.Second))
+	}
+	if msg := sanitizeSingleLine(cond.Message, 512); msg != "" {
+		evidence = evidence + ": " + msg
+	}
+
+	var annotations map[string]string
+	if r.VictimTracker != nil {
+		if victimID, ok := r.VictimTracker.VictimForNode(node.Name, now); ok && victimID != "" {
+			annotations = map[string]string{FailoverVictimAnnotation: victimID}
+		}
+	}
+	rep := &nhv1alpha1.NodeReport{
+		Name:        reportName,
+		Annotations: annotations,
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: node.Name,
+			Severity: nhv1alpha1.SeveritySuspected,
+			Action:   nhv1alpha1.ActionReport,
+			Source:   L1ConditionReportSource,
+			Reason:   reason,
+			Evidence: evidence,
+		},
+	}
+	if err := r.Create(ctx, rep); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return nil
+		}
+		return err
+	}
+
+	metrics.RecordL1ConditionAction(string(rule.Type), "suspected", "report_created")
+	msg := fmt.Sprintf("created suspected NodeReport %s (reason=%s) because condition %s=%s",
+		reportName, reason, rule.Type, rule.UnhealthyStatus)
+	logger.Info("Created suspected NodeReport for degraded Node condition",
+		"node", node.Name, "report", reportName, "condition", rule.Type, "reason", reason)
+	r.event(node, corev1.EventTypeWarning, "NodeSuspectedConditionReported", msg)
 	return nil
 }
 
@@ -393,6 +558,10 @@ func (r *NodeConditionReconciler) unhealthyKey() string {
 	return ResolveTaintKey(r.UnhealthyTaintKey, DefaultUnhealthyTaintKey)
 }
 
+func (r *NodeConditionReconciler) suspectedKey() string {
+	return ResolveTaintKey(r.SuspectedTaintKey, DefaultSuspectedTaintKey)
+}
+
 func (r *NodeConditionReconciler) event(node *corev1.Node, eventType, reason, msg string) {
 	if r.Recorder == nil {
 		return
@@ -416,6 +585,7 @@ func (r *NodeConditionReconciler) matchesPoolAndScope(node *corev1.Node) bool {
 // nodes to avoid reconcile storms at 100k+ scale.
 func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 	taintKey := r.unhealthyKey()
+	suspectedKey := r.suspectedKey()
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			node, ok := e.Object.(*corev1.Node)
@@ -442,6 +612,7 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 			labelsEqual := r.Policies.RelevantLabelsEqual(oldNode.Labels, newNode.Labels)
 			if condsEqual &&
 				HasTaint(oldNode, taintKey) == HasTaint(newNode, taintKey) &&
+				HasTaint(oldNode, suspectedKey) == HasTaint(newNode, suspectedKey) &&
 				IsExemptNode(oldNode) == IsExemptNode(newNode) &&
 				IsAutoVerifyNode(oldNode) == IsAutoVerifyNode(newNode) &&
 				labelsEqual {
@@ -462,7 +633,8 @@ func (r *NodeConditionReconciler) EventPredicate() predicate.Funcs {
 			if r.EnableAutoVerify && IsAutoVerifyNode(oldNode) != IsAutoVerifyNode(newNode) {
 				return true
 			}
-			return HasTaint(oldNode, taintKey) != HasTaint(newNode, taintKey)
+			return HasTaint(oldNode, taintKey) != HasTaint(newNode, taintKey) ||
+				HasTaint(oldNode, suspectedKey) != HasTaint(newNode, suspectedKey)
 		},
 		DeleteFunc: func(e event.DeleteEvent) bool {
 			if node, ok := e.Object.(*corev1.Node); ok {

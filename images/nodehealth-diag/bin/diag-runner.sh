@@ -50,6 +50,17 @@ case "${SUITE}" in
     run_step "rdma-perftest" 150 "${SCRIPT_DIR}/check_rdma_perftest.sh" --mode "${RDMA_TEST_MODE:-loopback}"
     run_step "nccl-rdma"     90  "${SCRIPT_DIR}/check_nccl.sh" --mode rdma-loopback
     ;;
+  slow-node-verify)
+    run_step "dcgm-r2"       75  "${SCRIPT_DIR}/check_dcgm.sh" --level 2
+    run_step "nvbandwidth"   75  "${SCRIPT_DIR}/check_nvbandwidth.sh" --mode full
+    run_step "gemm-sdc"      60  "${SCRIPT_DIR}/check_gemm.sh" --duration "${GEMM_DURATION:-30}" --dtype "${GEMM_DTYPE:-bf16}" "${GEMM_EXTRA_ARGS[@]}"
+    run_step "nccl-ar"       45  "${SCRIPT_DIR}/check_nccl.sh" --mode allreduce
+    run_step "rdma-perftest" 120 "${SCRIPT_DIR}/check_rdma_perftest.sh" --mode "${RDMA_TEST_MODE:-loopback}"
+    run_step "host-stream"   45  "${SCRIPT_DIR}/check_host_stream.sh"
+    if [[ -n "${DIAG_STORAGE_PATH:-}" && -d "${DIAG_STORAGE_PATH}" && -w "${DIAG_STORAGE_PATH}" ]]; then
+      run_step "storage-fio" 60  "${SCRIPT_DIR}/check_storage_fio.sh" --dir "${DIAG_STORAGE_PATH}"
+    fi
+    ;;
   onboarding-full-verify)
     run_step "dcgm-r3"       300 "${SCRIPT_DIR}/check_dcgm.sh" --level 3
     run_step "nvbandwidth"   75  "${SCRIPT_DIR}/check_nvbandwidth.sh" --mode full

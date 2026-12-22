@@ -90,6 +90,9 @@ spec:
             - --min-distinct-tasks={{ .Values.controller.minDistinctTasks }}
             - --aggregation-window={{ .Values.controller.aggregationWindow }}
             - --require-distinct-namespaces={{ default false .Values.controller.requireDistinctNamespaces }}
+            {{- if .Values.controller.trustedReportSources }}
+            - --trusted-report-sources={{ .Values.controller.trustedReportSources }}
+            {{- end }}
             - --diagnostic-namespace={{ .Release.Namespace }}
             {{- if .Values.controller.diagnosticImage }}
             - {{ printf "--diagnostic-image=%s" .Values.controller.diagnosticImage | quote }}

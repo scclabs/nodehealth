@@ -418,6 +418,22 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 			Aggregation: &nhv1alpha1.AggregationSpec{
 				MinDistinctTasks:          new(int32(2)),
 				RequireDistinctNamespaces: new(true),
+				TrustedSources:            []string{"nodehealth-l1-condition", "nodehealth-straggler"},
+			},
+			ConditionRules: []nhv1alpha1.ConditionPolicyRule{
+				{
+					Type:            "GPUXidError",
+					UnhealthyStatus: "True",
+					Action:          nhv1alpha1.ConditionActionUnhealthy,
+					HoldDuration:    &metav1.Duration{Duration: 15 * time.Second},
+				},
+				{
+					Type:            "GPUThrottled",
+					UnhealthyStatus: "True",
+					Action:          nhv1alpha1.ConditionActionSuspected,
+					HoldDuration:    &metav1.Duration{Duration: 3 * time.Minute},
+					ReportReason:    "GPUThrottled",
+				},
 			},
 			Diagnostics: &nhv1alpha1.DiagnosticsSpec{
 				DefaultProfile: "nccl-args",
@@ -573,6 +589,27 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 					"profiles": []any{
 						map[string]any{fieldName: "real-prof", "image": "bench:v1"},
 					},
+				},
+			},
+		},
+		{
+			name: "invalid conditionRule action",
+			spec: map[string]any{
+				"conditionRules": []any{
+					map[string]any{
+						"type":            "GPUThrottled",
+						"unhealthyStatus": "True",
+						"action":          "EvictImmediately",
+					},
+				},
+			},
+		},
+		{
+			name: "duplicate conditionRule types",
+			spec: map[string]any{
+				"conditionRules": []any{
+					map[string]any{"type": "GPUThrottled", "action": "QuarantineSuspected"},
+					map[string]any{"type": "GPUThrottled", "action": "QuarantineUnhealthy"},
 				},
 			},
 		},
