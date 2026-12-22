@@ -2259,3 +2259,331 @@ func TestMapDiagnosticJobSkipsUnboundPendingSiblings(t *testing.T) {
 		t.Fatalf("expected only bound report %q to be enqueued, got %+v", testRep2, reqs)
 	}
 }
+
+func TestSuspectedDiagnosticPassEmitsNodeRecoveredWebhook(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+
+	t.Run("emits NodeSuspected then NodeRecovered on suspected diagnostic pass", func(t *testing.T) {
+		s := testScheme(t)
+		n1 := makeNode(testNode1)
+		n1.Labels = map[string]string{testPoolKey: testPoolH100}
+		n2 := makeNode(testNode2)
+		n2.Labels = map[string]string{testPoolKey: testPoolH100}
+		rep1 := &nhv1alpha1.NodeReport{
+			Name:              testRep1,
+			UID:               types.UID("uid-o2-rep-1"),
+			CreationTimestamp: metav1.NewTime(fixedNow),
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: testNode1,
+				Severity: nhv1alpha1.SeveritySuspected,
+				TaskRef:  featTaskA,
+				Reason:   testNCCLReason,
+			},
+		}
+		rep2 := &nhv1alpha1.NodeReport{
+			Name:              testRep2,
+			UID:               types.UID("uid-o2-rep-2"),
+			CreationTimestamp: metav1.NewTime(fixedNow),
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: testNode1,
+				Severity: nhv1alpha1.SeveritySuspected,
+				TaskRef:  featTaskB,
+				Reason:   testNCCLReason,
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(s).
+			WithIndex(&nhv1alpha1.NodeReport{}, NodeNameIndexField, ExtractNodeReportNodeName).
+			WithObjects(n1, n2, rep1, rep2).
+			WithStatusSubresource(rep1, rep2).Build()
+
+		store := NewStaticPolicyStore(ResolvedPolicy{
+			MinDistinctTasks:  2,
+			AggregationWindow: 30 * time.Minute,
+			Budget:            QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+			DefaultProfile: DiagnosticProfileConfig{
+				Image:          testDiagImage,
+				MinMetricValue: 150,
+			},
+		})
+		if err := store.UpsertPolicy(&nhv1alpha1.NodeHealthPolicy{
+			Name:       testPoolH100Name,
+			Generation: 1,
+			Spec: nhv1alpha1.NodeHealthPolicySpec{
+				NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{testPoolKey: testPoolH100}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		store.UpdateNode(n1)
+		store.UpdateNode(n2)
+
+		rec := &recordingNotifier{}
+		r := &NodeReportReconciler{
+			Client:              c,
+			Scheme:              s,
+			UseNodeIndex:        true,
+			DiagnosticNamespace: featTestNS,
+			Policies:            store,
+			LogReader: func(_ context.Context, _, _, _ string) (string, error) {
+				return "# Avg bus bandwidth    : 185.50", nil
+			},
+			Notifier: rec,
+			Now:      func() time.Time { return fixedNow },
+		}
+
+		// Reconcile rep1 -> applies suspected taint, emits NodeSuspected, creates Job.
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
+			t.Fatal(err)
+		}
+		// Reconcile rep2 -> attaches to same Job without duplicating NodeSuspected.
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep2}); err != nil {
+			t.Fatal(err)
+		}
+
+		var jobs batchv1.JobList
+		if err := c.List(context.Background(), &jobs, client.InNamespace(featTestNS)); err != nil {
+			t.Fatal(err)
+		}
+		if len(jobs.Items) != 1 {
+			t.Fatalf("expected 1 diagnostic Job, got %d", len(jobs.Items))
+		}
+		diagPod := &corev1.Pod{
+			Name:      "diag-o2-pod-1",
+			Namespace: featTestNS,
+			Labels:    map[string]string{ManagedByLabel: ManagedByValue, testJobNameLabel: jobs.Items[0].Name},
+			Status:    corev1.PodStatus{Phase: corev1.PodSucceeded},
+		}
+		if err := c.Create(context.Background(), diagPod); err != nil {
+			t.Fatal(err)
+		}
+		jobs.Items[0].Status.Succeeded = 1
+		if err := c.Status().Update(context.Background(), &jobs.Items[0]); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep2}); err != nil {
+			t.Fatal(err)
+		}
+
+		evts := rec.snapshot()
+		if len(evts) != 2 {
+			t.Fatalf("expected 2 webhook events (NodeSuspected + NodeRecovered), got %d: %+v", len(evts), evts)
+		}
+		if evts[0].Event != notify.EventNodeSuspected || evts[0].Layer != "L2" || evts[0].Node != testNode1 {
+			t.Fatalf("unexpected first event: %+v", evts[0])
+		}
+		got := evts[1]
+		if got.Event != notify.EventNodeRecovered ||
+			got.Layer != "L3" ||
+			got.Policy != testPoolH100Name ||
+			got.Node != testNode1 ||
+			got.Reason != testNCCLReason ||
+			got.Report != testRep2 ||
+			!got.Timestamp.Equal(fixedNow.UTC()) {
+			t.Fatalf("unexpected NodeRecovered payload: %+v", got)
+		}
+		if got.Metric == nil || got.Metric.Name != testAvgBusBandwidth || got.Metric.Value != "185.5" {
+			t.Fatalf("expected metric avg-bus-bandwidth=185.5, got %+v", got.Metric)
+		}
+		if !strings.Contains(got.Message, "suspected taint cleared") {
+			t.Fatalf("expected message to mention suspected taint cleared, got %q", got.Message)
+		}
+	})
+
+	t.Run("confirmed report passing diagnostic emits NodeRecovered", func(t *testing.T) {
+		s := testScheme(t)
+		n1 := makeNode(testNode1)
+		EnsureTaint(n1, DefaultSuspectedTaintKey, TaintValueTrue)
+		jobName := DiagnosticJobName(testRep1)
+		passedJob := featCompletedJob(jobName, testNode1, true)
+		rep := &nhv1alpha1.NodeReport{
+			Name: testRep1,
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: testNode1,
+				Severity: nhv1alpha1.SeverityConfirmed,
+				Reason:   testSlowReason,
+			},
+			Status: nhv1alpha1.NodeReportStatus{
+				Phase:         nhv1alpha1.ReportPhaseDiagnosing,
+				DiagnosticJob: featTestNS + "/" + jobName,
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(s).
+			WithObjects(n1, passedJob, rep).
+			WithStatusSubresource(rep).Build()
+
+		rec := &recordingNotifier{}
+		r := &NodeReportReconciler{
+			Client:              c,
+			Scheme:              s,
+			DiagnosticNamespace: featTestNS,
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				PolicyName:     testPoolH100Name,
+				Budget:         QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+				DefaultProfile: DiagnosticProfileConfig{Image: testDiagImage},
+			}, n1),
+			Notifier: rec,
+			Now:      func() time.Time { return fixedNow },
+		}
+
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
+			t.Fatal(err)
+		}
+		evts := rec.snapshot()
+		if len(evts) != 1 || evts[0].Event != notify.EventNodeRecovered || evts[0].Layer != "L3" {
+			t.Fatalf("expected 1 L3 NodeRecovered event, got %+v", evts)
+		}
+	})
+}
+
+func TestSuspectedDiagnosticPassWebhookDedupeAndNegatives(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+
+	t.Run("sibling reconcile and retry without suspected taint do not duplicate NodeRecovered", func(t *testing.T) {
+		s := testScheme(t)
+		n1 := makeNode(testNode1)
+		EnsureTaint(n1, DefaultSuspectedTaintKey, TaintValueTrue)
+		jobName := DiagnosticJobName(testRep1)
+		passedJob := featCompletedJob(jobName, testNode1, true)
+		rep1 := &nhv1alpha1.NodeReport{
+			Name: testRep1,
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: testNode1,
+				Severity: nhv1alpha1.SeveritySuspected,
+				TaskRef:  featTaskA,
+				Reason:   testNCCLReason,
+			},
+			Status: nhv1alpha1.NodeReportStatus{
+				Phase:         nhv1alpha1.ReportPhaseDiagnosing,
+				DiagnosticJob: featTestNS + "/" + jobName,
+			},
+		}
+		rep2 := &nhv1alpha1.NodeReport{
+			Name: testRep2,
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: testNode1,
+				Severity: nhv1alpha1.SeveritySuspected,
+				TaskRef:  featTaskB,
+				Reason:   testNCCLReason,
+			},
+			Status: nhv1alpha1.NodeReportStatus{
+				Phase:         nhv1alpha1.ReportPhaseDiagnosing,
+				DiagnosticJob: featTestNS + "/" + jobName,
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(s).
+			WithObjects(n1, passedJob, rep1, rep2).
+			WithStatusSubresource(rep1, rep2).Build()
+
+		rec := &recordingNotifier{}
+		r := &NodeReportReconciler{
+			Client:              c,
+			Scheme:              s,
+			DiagnosticNamespace: featTestNS,
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				PolicyName:     testPoolH100Name,
+				Budget:         QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+				DefaultProfile: DiagnosticProfileConfig{Image: testDiagImage},
+			}, n1),
+			Notifier: rec,
+			Now:      func() time.Time { return fixedNow },
+		}
+
+		// Simulate sibling/retry verdict when rep1 clears the taint first, then another
+		// diagnosing report executes applyDiagnosticVerdict after taint is already gone.
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
+			t.Fatal(err)
+		}
+		// Force rep3 directly into Diagnosing referencing the same passed Job on the
+		// already-cleared node (mirrors concurrent sibling worker or post-patch retry).
+		rep3 := &nhv1alpha1.NodeReport{
+			Name: testRep3,
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: testNode1,
+				Severity: nhv1alpha1.SeveritySuspected,
+				TaskRef:  "ns/task-c",
+				Reason:   testNCCLReason,
+			},
+			Status: nhv1alpha1.NodeReportStatus{
+				Phase:         nhv1alpha1.ReportPhaseDiagnosing,
+				DiagnosticJob: featTestNS + "/" + jobName,
+			},
+		}
+		if err := c.Create(context.Background(), rep3); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep3}); err != nil {
+			t.Fatal(err)
+		}
+
+		evts := rec.snapshot()
+		if len(evts) != 1 || evts[0].Event != notify.EventNodeRecovered || evts[0].Report != testRep1 {
+			t.Fatalf("expected strictly 1 NodeRecovered event from %s, got %+v", testRep1, evts)
+		}
+	})
+
+	t.Run("does not emit NodeRecovered when node holds permanent unhealthy taint or on patrol pass", func(t *testing.T) {
+		s := testScheme(t)
+		unhealthyNode := makeNode(testNode1)
+		EnsureTaint(unhealthyNode, DefaultUnhealthyTaintKey, TaintValueTrue)
+		EnsureTaint(unhealthyNode, DefaultSuspectedTaintKey, TaintValueTrue)
+		job1Name := DiagnosticJobName(testRep1)
+		passedJob1 := featCompletedJob(job1Name, testNode1, true)
+		repUnhealthy := &nhv1alpha1.NodeReport{
+			Name: testRep1,
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: testNode1,
+				Severity: nhv1alpha1.SeveritySuspected,
+				Reason:   testNCCLReason,
+			},
+			Status: nhv1alpha1.NodeReportStatus{
+				Phase:         nhv1alpha1.ReportPhaseDiagnosing,
+				DiagnosticJob: featTestNS + "/" + job1Name,
+			},
+		}
+
+		patrolNode := makeNode(testNode2)
+		job2Name := DiagnosticJobName(testRep2)
+		passedJob2 := featCompletedJob(job2Name, testNode2, true)
+		repPatrol := &nhv1alpha1.NodeReport{
+			Name: testRep2,
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: testNode2,
+				Action:   nhv1alpha1.ActionPatrol,
+				Reason:   "IdlePatrol",
+			},
+			Status: nhv1alpha1.NodeReportStatus{
+				Phase:         nhv1alpha1.ReportPhaseDiagnosing,
+				DiagnosticJob: featTestNS + "/" + job2Name,
+			},
+		}
+
+		c := fake.NewClientBuilder().WithScheme(s).
+			WithObjects(unhealthyNode, patrolNode, passedJob1, passedJob2, repUnhealthy, repPatrol).
+			WithStatusSubresource(repUnhealthy, repPatrol).Build()
+
+		rec := &recordingNotifier{}
+		r := &NodeReportReconciler{
+			Client:              c,
+			Scheme:              s,
+			DiagnosticNamespace: featTestNS,
+			Policies: newTestPolicyStore(ResolvedPolicy{
+				Budget:         QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+				DefaultProfile: DiagnosticProfileConfig{Image: testDiagImage},
+			}, unhealthyNode, patrolNode),
+			Notifier: rec,
+			Now:      func() time.Time { return fixedNow },
+		}
+
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: testRep2}); err != nil {
+			t.Fatal(err)
+		}
+
+		if evts := rec.snapshot(); len(evts) != 0 {
+			t.Fatalf("expected no webhook events for AlreadyUnhealthy or Patrol pass, got %+v", evts)
+		}
+	})
+}

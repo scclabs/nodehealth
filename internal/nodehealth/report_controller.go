@@ -312,13 +312,47 @@ func (r *NodeReportReconciler) reconcileFaultReport(
 	}
 
 	// Step 5: Attach finalizer before tainting so deleting the report mid-diagnosis
-	// cleans up the temporary suspected taint.
-	if err := r.prepareSuspectedQuarantine(ctx, report, node, eff, now); err != nil {
+	// cleans up the temporary suspected taint. Skip re-applying the suspected taint
+	// when this report is already bound to a finished diagnostic Job (e.g. sibling
+	// concurrency or retry after the node was already cleared).
+	finishedBoundJob, err := r.hasBoundFinishedDiagnosticJob(ctx, report, node.Name)
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if !finishedBoundJob {
+		if err := r.prepareSuspectedQuarantine(ctx, report, node, eff, now); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	// Step 6: Deduplicated per-node diagnostic Job and verdict.
 	return r.reconcileDiagnosticJob(ctx, report, beforeStatus, node, eff, prof, now)
+}
+
+func (r *NodeReportReconciler) hasBoundFinishedDiagnosticJob(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	nodeName string,
+) (bool, error) {
+	if report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing || report.Status.DiagnosticJob == "" {
+		return false, nil
+	}
+	ns, name, ok := strings.Cut(report.Status.DiagnosticJob, "/")
+	if !ok || ns != r.diagnosticNamespace() || name == "" {
+		return false, nil
+	}
+	var bound batchv1.Job
+	if err := r.getJobDirectFallback(ctx, types.NamespacedName{Namespace: ns, Name: name}, &bound); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if bound.Labels[ManagedByLabel] != ManagedByValue || !jobTargetsNode(&bound, nodeName) {
+		return false, nil
+	}
+	succeeded, failed := jobOutcome(&bound)
+	return succeeded || failed, nil
 }
 
 func (r *NodeReportReconciler) prepareSuspectedQuarantine(

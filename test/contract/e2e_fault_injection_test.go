@@ -319,50 +319,7 @@ func TestE2E_DiagnosticFailureEscalationVerifyAndZeroBudgetFreeze(t *testing.T) 
 	}
 
 	// Start real HTTP webhook receiver with HMAC-SHA256 verification.
-	const hmacSecret = "e2e-hmac-secret-key"
-	secretFile := filepath.Join(t.TempDir(), "secret")
-	if err := os.WriteFile(secretFile, []byte(hmacSecret+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var (
-		whMu     sync.Mutex
-		whEvents []notify.EventPayload
-	)
-	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		mac := hmac.New(sha256.New, []byte(hmacSecret))
-		_, _ = mac.Write(body)
-		wantSig := notify.SignaturePrefix + hex.EncodeToString(mac.Sum(nil))
-		if r.Header.Get(notify.SignatureHeader) != wantSig {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		var ev notify.EventPayload
-		if err := json.Unmarshal(body, &ev); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		whMu.Lock()
-		whEvents = append(whEvents, ev)
-		whMu.Unlock()
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer whSrv.Close()
-
-	whNotifier, err := notify.NewWebhookNotifier(notify.WebhookConfig{
-		URL:             whSrv.URL,
-		AllowHTTP:       true,
-		AllowPrivateIPs: true,
-		SecretFile:      secretFile,
-		ClusterName:     "e2e-envtest",
-	})
-	if err != nil {
-		t.Fatalf("new webhook notifier: %v", err)
-	}
+	whNotifier, getEvents := startHMACWebhookNotifier(t, "e2e-hmac-secret-key", "e2e-envtest")
 
 	h := startE2EManager(t, diagNS, suite, logFn, whNotifier, whNotifier, 0, 2*time.Minute)
 	defer h.stop(t)
@@ -456,9 +413,7 @@ func TestE2E_DiagnosticFailureEscalationVerifyAndZeroBudgetFreeze(t *testing.T) 
 		t.Fatal(err)
 	}
 	waitUntil(t, 10*time.Second, "webhook QuarantineBlockedByBudget emitted for 0% freeze node", func() bool {
-		whMu.Lock()
-		defer whMu.Unlock()
-		for _, ev := range whEvents {
+		for _, ev := range getEvents() {
 			if ev.Event == notify.EventQuarantineBlockedByBudget && ev.Node == "e2e-freeze-node-1" {
 				return true
 			}
@@ -560,9 +515,7 @@ func TestE2E_DiagnosticFailureEscalationVerifyAndZeroBudgetFreeze(t *testing.T) 
 		if nodehealth.HasTaint(&n, nodehealth.DefaultUnhealthyTaintKey) {
 			return false
 		}
-		whMu.Lock()
-		defer whMu.Unlock()
-		for _, ev := range whEvents {
+		for _, ev := range getEvents() {
 			if ev.Event == notify.EventNodeRecovered && ev.Node == "e2e-diag-node-1" {
 				return true
 			}
@@ -906,4 +859,219 @@ func TestE2E_SafeDrainRealPodsPDBBlockDryRunAndRestartRecovery(t *testing.T) {
 		errJob := k8sClient.Get(c, types.NamespacedName{Namespace: diagNS, Name: gcJobName}, &j)
 		return apierrors.IsNotFound(errJob) || !j.DeletionTimestamp.IsZero()
 	})
+}
+
+func startHMACWebhookNotifier(
+	t *testing.T,
+	hmacSecret, clusterName string,
+) (*notify.WebhookNotifier, func() []notify.EventPayload) {
+	t.Helper()
+	secretFile := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secretFile, []byte(hmacSecret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var (
+		mu     sync.Mutex
+		events []notify.EventPayload
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mac := hmac.New(sha256.New, []byte(hmacSecret))
+		_, _ = mac.Write(body)
+		wantSig := notify.SignaturePrefix + hex.EncodeToString(mac.Sum(nil))
+		if r.Header.Get(notify.SignatureHeader) != wantSig {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var ev notify.EventPayload
+		if err := json.Unmarshal(body, &ev); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	notifier, err := notify.NewWebhookNotifier(notify.WebhookConfig{
+		URL:             srv.URL,
+		AllowHTTP:       true,
+		AllowPrivateIPs: true,
+		SecretFile:      secretFile,
+		ClusterName:     clusterName,
+	})
+	if err != nil {
+		t.Fatalf("new webhook notifier: %v", err)
+	}
+	return notifier, func() []notify.EventPayload {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]notify.EventPayload, len(events))
+		copy(out, events)
+		return out
+	}
+}
+
+func TestE2E_SuspectedDiagnosticPassEmitsSingleNodeRecoveredWebhook(t *testing.T) {
+	if envCfg == nil {
+		t.Fatal("envCfg not initialized")
+	}
+	const (
+		diagNS     = "nodehealth-e2e-suspected-pass"
+		suite      = "suspected-pass-webhook"
+		nodeName   = "e2e-suspected-pass-node-1"
+		policyName = "e2e-suspected-pass-policy"
+		hmacSecret = "e2e-suspected-pass-hmac-secret"
+	)
+
+	logFn := func(_ context.Context, _, _, _ string) (string, error) {
+		return "{\"metric\":{\"name\":\"ecc-uncorrected\",\"value\":0}}\n# Avg bus bandwidth : 260.0\n", nil
+	}
+
+	// Use DefaultEvents() (no Events override) to verify NodeRecovered is delivered out-of-the-box.
+	whNotifier, getEvents := startHMACWebhookNotifier(t, hmacSecret, "e2e-envtest")
+
+	h := startE2EManager(t, diagNS, suite, logFn, whNotifier, whNotifier, 0, 2*time.Minute)
+	defer h.stop(t)
+
+	c := ctx(t)
+	pol := &nhv1alpha1.NodeHealthPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: policyName},
+		Spec: nhv1alpha1.NodeHealthPolicySpec{
+			Priority:     900,
+			NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"e2e-suite": suite}},
+			Budget: &nhv1alpha1.BudgetSpec{
+				MaxUnhealthyPercent: new(int32(100)),
+				MinAllowed:          new(int32(2)),
+			},
+			Aggregation: &nhv1alpha1.AggregationSpec{
+				MinDistinctTasks: new(int32(2)),
+			},
+			Diagnostics: &nhv1alpha1.DiagnosticsSpec{
+				DefaultProfile: "bench",
+				Profiles: []nhv1alpha1.DiagnosticProfile{{
+					Name:  "bench",
+					Image: "ghcr.io/scclabs/diag:v1",
+					MetricRules: []nhv1alpha1.MetricRule{
+						{Name: "avg-bus-bandwidth", Operator: "gte", Threshold: "200", Required: new(true)},
+						{Name: "ecc-uncorrected", Operator: "eq", Threshold: "0", Required: new(true)},
+					},
+				}},
+			},
+		},
+	}
+	if err := k8sClient.Create(c, pol); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), pol) })
+
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   nodeName,
+			Labels: map[string]string{"e2e-suite": suite, nodehealth.HostnameLabel: nodeName},
+		},
+	}
+	if err := k8sClient.Create(c, node); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, 10*time.Second, "policy active for suspected pass node", func() bool {
+		var cur nhv1alpha1.NodeHealthPolicy
+		if err := k8sClient.Get(c, types.NamespacedName{Name: policyName}, &cur); err != nil {
+			return false
+		}
+		cond := meta.FindStatusCondition(cur.Status.Conditions, "Ready")
+		return cond != nil && cond.Status == metav1.ConditionTrue && cur.Status.PoolNodes >= 1
+	})
+
+	for i, task := range []string{"ml/sus-1", "ml/sus-2"} {
+		rep := &nhv1alpha1.NodeReport{
+			ObjectMeta: metav1.ObjectMeta{Name: "e2e-sus-pass-rep-" + string(rune('a'+i))},
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: nodeName,
+				Severity: nhv1alpha1.SeveritySuspected,
+				TaskRef:  task,
+				Reason:   "NCCLTimeout",
+			},
+		}
+		if err := k8sClient.Create(c, rep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var diagJob batchv1.Job
+	waitUntil(t, 10*time.Second, "suspected taint applied and single diagnostic Job created", func() bool {
+		var n corev1.Node
+		if err := k8sClient.Get(c, types.NamespacedName{Name: nodeName}, &n); err != nil {
+			return false
+		}
+		if !nodehealth.HasTaint(&n, nodehealth.DefaultSuspectedTaintKey) {
+			return false
+		}
+		var jobs batchv1.JobList
+		if err := k8sClient.List(c, &jobs, client.InNamespace(diagNS),
+			client.MatchingLabels{nodehealth.NodeLabel: nodeName}); err != nil {
+			return false
+		}
+		if len(jobs.Items) == 1 {
+			diagJob = jobs.Items[0]
+			return true
+		}
+		return false
+	})
+
+	completeJobWithPod(t, c, diagNS, &diagJob, true)
+
+	waitUntil(t, 10*time.Second, "suspected taint cleared, siblings settled, and NodeRecovered delivered", func() bool {
+		var n corev1.Node
+		if err := k8sClient.Get(c, types.NamespacedName{Name: nodeName}, &n); err != nil {
+			return false
+		}
+		if nodehealth.HasTaint(&n, nodehealth.DefaultSuspectedTaintKey) ||
+			nodehealth.HasTaint(&n, nodehealth.DefaultUnhealthyTaintKey) {
+			return false
+		}
+		var ra, rb nhv1alpha1.NodeReport
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-sus-pass-rep-a"}, &ra); err != nil {
+			return false
+		}
+		if err := k8sClient.Get(c, types.NamespacedName{Name: "e2e-sus-pass-rep-b"}, &rb); err != nil {
+			return false
+		}
+		if ra.Status.Phase != nhv1alpha1.ReportPhaseCleared || rb.Status.Phase != nhv1alpha1.ReportPhaseCleared ||
+			controllerutil.ContainsFinalizer(&ra, nodehealth.ReportFinalizer) ||
+			controllerutil.ContainsFinalizer(&rb, nodehealth.ReportFinalizer) {
+			return false
+		}
+		for _, ev := range getEvents() {
+			if ev.Event == notify.EventNodeRecovered && ev.Node == nodeName {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Allow any in-flight sibling reconcile or webhook flush to settle, then assert strictly 1 recovery event.
+	time.Sleep(300 * time.Millisecond)
+	var recovered []notify.EventPayload
+	for _, ev := range getEvents() {
+		if ev.Event == notify.EventNodeRecovered && ev.Node == nodeName {
+			recovered = append(recovered, ev)
+		}
+	}
+	if len(recovered) != 1 {
+		t.Fatalf("expected strictly 1 NodeRecovered webhook for %s, got %d: %+v", nodeName, len(recovered), recovered)
+	}
+	got := recovered[0]
+	if got.Layer != "L3" || got.Policy != policyName || got.Reason != "NCCLTimeout" ||
+		got.Cluster != "e2e-envtest" || got.Metric == nil ||
+		!strings.Contains(got.Message, "suspected taint cleared") {
+		t.Fatalf("unexpected NodeRecovered webhook payload: %+v", got)
+	}
 }
