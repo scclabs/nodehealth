@@ -71,50 +71,53 @@ type CompiledMetricRule struct {
 // DiagnosticProfileConfig holds the compiled configuration for one diagnostic
 // benchmark profile.
 type DiagnosticProfileConfig struct {
-	Name                string
-	MatchReasons        []string
-	Image               string
-	Command             []string
-	Args                []string
-	GPUCount            int32
-	AcceleratorResource string
-	RuntimeClassName    string
-	CPULimit            string
-	MemoryLimit         string
-	TmpSizeLimit        string
-	ShmSize             string
-	Env                 map[string]string
-	ExtraResources      corev1.ResourceList
-	AllowIPCLock        bool
-	HostNetwork         bool
-	RunAsNonRoot        bool
-	RunAsUser           *int64
-	ImagePullSecrets    []string
-	TimeoutSeconds      int64
-	MetricRules         []CompiledMetricRule
-	MinMetricValue      float64
-	MetricOperator      string
+	Name                  string
+	MatchReasons          []string
+	Image                 string
+	Command               []string
+	Args                  []string
+	GPUCount              int32
+	AcceleratorResource   string
+	RuntimeClassName      string
+	CPULimit              string
+	MemoryLimit           string
+	TmpSizeLimit          string
+	ShmSize               string
+	Env                   map[string]string
+	ExtraResources        corev1.ResourceList
+	AllowIPCLock          bool
+	HostNetwork           bool
+	RunAsNonRoot          bool
+	RunAsUser             *int64
+	ImagePullSecrets      []string
+	PriorityClassName     string
+	PendingTimeoutSeconds int64
+	TimeoutSeconds        int64
+	MetricRules           []CompiledMetricRule
+	MinMetricValue        float64
+	MetricOperator        string
 }
 
 // ResolvedPolicy holds all effective node health settings for a node, derived
 // either from a matching NodeHealthPolicy or the CLI default fallback.
 type ResolvedPolicy struct {
-	PolicyName              string
-	UnhealthyConditions     []ConditionRule
-	ConditionHoldDuration   time.Duration
-	AutoClearHealthy        bool
-	DryRun                  bool
-	DrainEnabled            bool
-	DrainTimeout            time.Duration
-	DrainSkipNamespaces     []string
-	Budget                  QuarantineBudget
-	MinDistinctTasks        int
-	AggregationWindow       time.Duration
-	DiagnosticCooldown      time.Duration
-	FlappingWindow          time.Duration
-	MaxDiagnosticsPerWindow int
-	DefaultProfile          DiagnosticProfileConfig
-	Profiles                []DiagnosticProfileConfig
+	PolicyName                string
+	UnhealthyConditions       []ConditionRule
+	ConditionHoldDuration     time.Duration
+	AutoClearHealthy          bool
+	DryRun                    bool
+	DrainEnabled              bool
+	DrainTimeout              time.Duration
+	DrainSkipNamespaces       []string
+	Budget                    QuarantineBudget
+	MinDistinctTasks          int
+	AggregationWindow         time.Duration
+	RequireDistinctNamespaces bool
+	DiagnosticCooldown        time.Duration
+	FlappingWindow            time.Duration
+	MaxDiagnosticsPerWindow   int
+	DefaultProfile            DiagnosticProfileConfig
+	Profiles                  []DiagnosticProfileConfig
 }
 
 // SelectDiagnosticProfile returns the first profile whose MatchReasons contains

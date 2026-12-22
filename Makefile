@@ -60,6 +60,7 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 		--set controller.diagnosticRunAsNonRoot=true \
 		--set controller.diagnosticRunAsUser=1000 \
 		--set controller.enableAutoVerify=true \
+		--set controller.requireDistinctNamespaces=true \
 		--set controller.shardSelector="topology.kubernetes.io/zone=az-a" \
 		--set controller.shardID=0 \
 		--set controller.shardCount=2 \

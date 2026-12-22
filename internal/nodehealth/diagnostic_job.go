@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 	"github.com/scclabs/nodehealth/internal/metrics"
@@ -130,25 +131,43 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 		if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: diagPollRequeue}, nil
+		requeue := diagPollRequeue
+		if report.Spec.Action == nhv1alpha1.ActionPatrol && prof.PendingTimeoutSeconds > 0 {
+			requeue = min(requeue, time.Duration(prof.PendingTimeoutSeconds)*time.Second)
+		}
+		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
 
 	jobRef := job.Namespace + "/" + job.Name
 	report.Status.DiagnosticJob = jobRef
 	succeeded, failed := jobOutcome(job)
 	if !succeeded && !failed {
+		requeue := diagPollRequeue
+		if report.Spec.Action == nhv1alpha1.ActionPatrol && prof.PendingTimeoutSeconds > 0 {
+			yielded, rem, yieldErr := r.reconcilePatrolPendingTimeout(ctx, report, beforeStatus, node, job, prof.PendingTimeoutSeconds, now)
+			if yielded || yieldErr != nil {
+				return ctrl.Result{}, yieldErr
+			}
+			if rem > 0 {
+				requeue = min(requeue, rem)
+			}
+		}
 		report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
 		report.Status.Message = fmt.Sprintf("Waiting for diagnostic job %s/%s", job.Namespace, job.Name)
 		r.setReadyCondition(report, metav1.ConditionFalse, "Diagnosing", report.Status.Message)
 		if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: diagPollRequeue}, nil
+		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
 
 	r.clearActiveNodeJob(node.Name, jobRef)
 
 	if failed {
+		if report.Spec.Action == nhv1alpha1.ActionPatrol {
+			msg := fmt.Sprintf("Patrol diagnostic job %s/%s failed; node permanently quarantined", job.Namespace, job.Name)
+			return r.escalatePatrolFailure(ctx, report, beforeStatus, node, eff, "DiagnosticFailed", msg, nil, job, now)
+		}
 		isVerify := report.Spec.Action == nhv1alpha1.ActionVerify
 		if !isVerify {
 			if err := r.escalateNode(ctx, node, report.Spec.Reason, "L3/nodereport/"+report.Name, now); err != nil {
@@ -175,6 +194,61 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 	}
 
 	return r.applyDiagnosticVerdict(ctx, report, beforeStatus, node, job, eff, prof, now)
+}
+
+// reconcilePatrolPendingTimeout yields a Patrol diagnostic Job when it has
+// remained Pending beyond pendingTimeoutSeconds so formal workloads are never
+// obstructed. Returns yielded=true if the report was finished as Cleared(NodeBusy),
+// otherwise returns the remaining time until the pending deadline.
+func (r *NodeReportReconciler) reconcilePatrolPendingTimeout(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	node *corev1.Node,
+	job *batchv1.Job,
+	pendingTimeoutSeconds int64,
+	now time.Time,
+) (bool, time.Duration, error) {
+	if job.CreationTimestamp.IsZero() {
+		return false, time.Duration(pendingTimeoutSeconds) * time.Second, nil
+	}
+	pendingTimeout := time.Duration(pendingTimeoutSeconds) * time.Second
+	elapsed := now.Sub(job.CreationTimestamp.Time)
+	if elapsed < pendingTimeout {
+		return false, pendingTimeout - elapsed, nil
+	}
+	pending, err := r.isDiagnosticJobPending(ctx, job)
+	if err != nil {
+		return false, 0, err
+	}
+	if !pending {
+		return false, 0, nil
+	}
+	jobRef := job.Namespace + "/" + job.Name
+	prop := metav1.DeletePropagationBackground
+	if err := r.Delete(ctx, job, &client.DeleteOptions{PropagationPolicy: &prop}); err != nil && !apierrors.IsNotFound(err) {
+		return false, 0, err
+	}
+	r.clearActiveNodeJob(node.Name, jobRef)
+	metrics.DiagnosticsTotal.WithLabelValues("patrol_busy").Inc()
+	log.FromContext(ctx).Info("Patrol diagnostic Job yielded because Node is busy",
+		"node", node.Name, "report", report.Name, "job", jobRef, "pendingTimeoutSeconds", pendingTimeoutSeconds)
+	msg := fmt.Sprintf("Patrol diagnostic job %s remained pending for %s; node is busy, yielding", jobRef, pendingTimeout)
+	return true, 0, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "NodeBusy", msg, now, false)
+}
+
+func (r *NodeReportReconciler) isDiagnosticJobPending(ctx context.Context, job *batchv1.Job) (bool, error) {
+	pods, err := r.listDiagnosticPodsForJob(ctx, job.Namespace, job.Name)
+	if err != nil {
+		return false, err
+	}
+	for i := range pods {
+		switch pods[i].Status.Phase {
+		case corev1.PodRunning, corev1.PodSucceeded, corev1.PodFailed:
+			return false, nil
+		}
+	}
+	return job.Status.Active == 0 || len(pods) > 0 || (job.Status.Succeeded == 0 && job.Status.Failed == 0), nil
 }
 
 // getJobDirectFallback tries the informer cache first and falls back to the
@@ -367,12 +441,17 @@ func (r *NodeReportReconciler) findOrAttachDiagnosticJob(
 			return j, false, nil
 		}
 	}
-	// If a sibling report already ran and finished a diagnostic Job for this node
+	// If a sibling fault report already ran and finished a diagnostic Job for this node
 	// on or after this report's creation time, attach to that Job so an unbound
 	// Pending sibling racing with settlement never launches a duplicate Job.
-	if report.Spec.Action != nhv1alpha1.ActionVerify && !report.CreationTimestamp.IsZero() {
+	// Never attach a fault report to a finished Patrol or Verify Job (which may have
+	// run a lighter profile or share the same 1s CreationTimestamp).
+	if !isNonFaultAction(report.Spec.Action) && !report.CreationTimestamp.IsZero() {
 		for i := range jobs.Items {
 			j := &jobs.Items[i]
+			if isNonFaultAction(nhv1alpha1.NodeReportAction(j.Annotations[ReportActionAnnotation])) {
+				continue
+			}
 			if j.DeletionTimestamp.IsZero() && jobTargetsNode(j, nodeName) &&
 				!j.CreationTimestamp.IsZero() && !j.CreationTimestamp.Time.Before(report.CreationTimestamp.Time) {
 				return j, false, nil

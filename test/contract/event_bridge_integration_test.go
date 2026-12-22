@@ -20,6 +20,7 @@ package contract
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -323,4 +324,298 @@ func TestEventBridgeSuspectedNodeFaultEndToEnd(t *testing.T) {
 	if len(reps) != 2 {
 		t.Fatalf("expected exactly 2 bridged NodeReports (ev1Dup deduplicated, unrelatedEv ignored), got %d", len(reps))
 	}
+}
+
+func TestLayer1PatrolAndDistinctNamespaceBridgeEndToEnd(t *testing.T) {
+	if envCfg == nil {
+		t.Fatal("envCfg not initialized")
+	}
+
+	suffix := fmt.Sprintf("-%d", time.Now().UnixNano()%1_000_000)
+	diagNS := "nodehealth-layer1-diag"
+	tenantA := "nodehealth-tenant-a" + suffix
+	tenantB := "nodehealth-tenant-b" + suffix
+	suite := "layer1-e2e" + suffix
+	nodeName := "layer1-gpu-node" + suffix
+	const patrolPC = "nodehealth-patrol-low"
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	for _, ns := range []string{diagNS, tenantA, tenantB} {
+		if err := k8sClient.Create(runCtx, &corev1.Namespace{Name: ns}); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatalf("create namespace %s: %v", ns, err)
+		}
+	}
+
+	s := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(s))
+	utilruntime.Must(batchv1.AddToScheme(s))
+	utilruntime.Must(nhv1alpha1.AddToScheme(s))
+
+	diagSel := labels.SelectorFromSet(labels.Set{nodehealth.ManagedByLabel: nodehealth.ManagedByValue})
+	mgr, err := ctrl.NewManager(envCfg, ctrl.Options{
+		Scheme:                 s,
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller: ctrlconfig.Controller{
+			SkipNameValidation: new(true),
+		},
+		Cache: cache.Options{
+			DefaultTransform: nodehealth.TransformStripHeavyMetadata,
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Node{}: {Transform: nodehealth.TransformNodeForCache},
+				&corev1.Pod{}:  {Namespaces: map[string]cache.Config{diagNS: {}}, Label: diagSel, Transform: nodehealth.TransformPodForCache},
+				&batchv1.Job{}: {Namespaces: map[string]cache.Config{diagNS: {}}, Label: diagSel},
+				&eventsv1.Event{}: {
+					Field:     fields.OneTermEqualSelector("reason", nodehealth.SuspectedNodeFaultEventReason),
+					Transform: nodehealth.TransformEventForCache,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+
+	poolSel := labels.SelectorFromSet(labels.Set{"layer1-suite": suite})
+	poolTracker := nodehealth.NewPoolTracker(poolSel, nodehealth.DefaultUnhealthyTaintKey, nodehealth.DefaultSuspectedTaintKey)
+	poolTracker.SetBudgetParams(50, 1)
+	policyStore := nodehealth.NewPolicyStore(nodehealth.ResolvedPolicy{
+		Budget: nodehealth.QuarantineBudget{
+			MaxUnhealthyPercent: 50,
+			MinAllowed:          1,
+			PoolSelector:        poolSel,
+			Tracker:             poolTracker,
+		},
+		MinDistinctTasks:          2,
+		AggregationWindow:         30 * time.Minute,
+		RequireDistinctNamespaces: true,
+		DefaultProfile: nodehealth.DiagnosticProfileConfig{
+			Image:             "busybox:1.36",
+			PriorityClassName: patrolPC,
+			TmpSizeLimit:      nodehealth.DefaultTmpSizeLimit,
+		},
+	}, poolTracker)
+
+	nodeInf, err := mgr.GetCache().GetInformer(runCtx, &corev1.Node{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nodeInf.AddEventHandler(policyStore.NodeEventHandler()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := (&nodehealth.NodeReportReconciler{
+		Client:              mgr.GetClient(),
+		APIReader:           mgr.GetAPIReader(),
+		Scheme:              mgr.GetScheme(),
+		Policies:            policyStore,
+		DiagnosticNamespace: diagNS,
+	}).SetupWithManager(mgr); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&nodehealth.EventBridgeReconciler{
+		Client:             mgr.GetClient(),
+		Policies:           policyStore,
+		AllowedControllers: []string{"training"},
+		AllowedKinds:       []string{"TrainTask"},
+		AllowedNamespaces:  []string{tenantA, tenantB},
+		MaxEventAge:        nodehealth.DefaultEventBridgeMaxAge,
+		UseNodeIndex:       true,
+	}).SetupWithManager(mgr); err != nil {
+		t.Fatal(err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- mgr.Start(runCtx) }()
+	if !mgr.GetCache().WaitForCacheSync(runCtx) {
+		t.Fatal("manager cache failed to sync")
+	}
+	defer func() {
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Errorf("manager exited with error: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("manager did not stop in time")
+		}
+	}()
+
+	c := ctx(t)
+	node := &corev1.Node{
+		Name: nodeName,
+		Labels: map[string]string{
+			"layer1-suite":           suite,
+			nodehealth.HostnameLabel: nodeName,
+		},
+	}
+	if err := k8sClient.Create(c, node); err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = k8sClient.Delete(context.Background(), node)
+		var reps nhv1alpha1.NodeReportList
+		if err := k8sClient.List(context.Background(), &reps); err == nil {
+			for i := range reps.Items {
+				if reps.Items[i].Spec.NodeName == nodeName {
+					_ = k8sClient.Delete(context.Background(), &reps.Items[i])
+				}
+			}
+		}
+	})
+
+	// 1) ActionPatrol passes without tainting node, renders PriorityClassName,
+	//    writes last-patrolled-at, and leaves diag-history untouched.
+	patrolRep := &nhv1alpha1.NodeReport{
+		Name: "layer1-patrol" + suffix,
+		Spec: nhv1alpha1.NodeReportSpec{
+			NodeName: nodeName,
+			Action:   nhv1alpha1.ActionPatrol,
+			Reason:   "IdlePatrol",
+		},
+	}
+	if err := k8sClient.Create(c, patrolRep); err != nil {
+		t.Fatalf("create patrol report: %v", err)
+	}
+
+	var patrolJob batchv1.Job
+	waitUntil(t, 10*time.Second, "patrol diagnostic Job created without tainting node", func() bool {
+		var curNode corev1.Node
+		if err := k8sClient.Get(c, types.NamespacedName{Name: nodeName}, &curNode); err != nil {
+			return false
+		}
+		if nodehealth.HasTaint(&curNode, nodehealth.DefaultSuspectedTaintKey) {
+			t.Errorf("Patrol must not apply suspected taint")
+			return false
+		}
+		var jobs batchv1.JobList
+		if err := k8sClient.List(c, &jobs, client.InNamespace(diagNS)); err != nil {
+			return false
+		}
+		for i := range jobs.Items {
+			if jobs.Items[i].Annotations[nodehealth.NodeNameAnnotation] == nodeName {
+				patrolJob = jobs.Items[i]
+				return true
+			}
+		}
+		return false
+	})
+	if patrolJob.Spec.Template.Spec.PriorityClassName != patrolPC {
+		t.Fatalf("Patrol Job PriorityClassName = %q, want %q", patrolJob.Spec.Template.Spec.PriorityClassName, patrolPC)
+	}
+
+	patrolJob.Status.Succeeded = 1
+	nowTime := metav1.Now()
+	patrolJob.Status.StartTime = &nowTime
+	patrolJob.Status.CompletionTime = &nowTime
+	patrolJob.Status.Conditions = []batchv1.JobCondition{
+		{Type: batchv1.JobSuccessCriteriaMet, Status: corev1.ConditionTrue},
+		{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
+	}
+	if err := k8sClient.Status().Update(c, &patrolJob); err != nil {
+		t.Fatalf("update patrol job status: %v", err)
+	}
+
+	waitUntil(t, 10*time.Second, "patrol Cleared with last-patrolled-at and no diag-history", func() bool {
+		var rep nhv1alpha1.NodeReport
+		if err := k8sClient.Get(c, types.NamespacedName{Name: patrolRep.Name}, &rep); err != nil {
+			return false
+		}
+		if rep.Status.Phase != nhv1alpha1.ReportPhaseCleared {
+			return false
+		}
+		var curNode corev1.Node
+		if err := k8sClient.Get(c, types.NamespacedName{Name: nodeName}, &curNode); err != nil {
+			return false
+		}
+		_, hasPatrol := nodehealth.LastPatrolledAt(&curNode)
+		return hasPatrol && curNode.Annotations[nodehealth.DiagHistoryAnnotation] == ""
+	})
+
+	// 2) Event Bridge provenance forwarding + RequireDistinctNamespaces anti-abuse.
+	now := time.Now().UTC()
+	makeTenantEv := func(ns, evName, taskName string) *eventsv1.Event {
+		return &eventsv1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns,
+				Name:      evName,
+				Annotations: map[string]string{
+					"training.scclabs.dev/evidence-source": "tenant-pod",
+				},
+			},
+			EventTime:           metav1.NewMicroTime(now),
+			Type:                corev1.EventTypeWarning,
+			Reason:              nodehealth.SuspectedNodeFaultEventReason,
+			Action:              nodehealth.SuspectedNodeFaultEventReason,
+			ReportingController: "training",
+			ReportingInstance:   "training-ctrl-0",
+			Regarding: corev1.ObjectReference{
+				APIVersion: "training.scclabs.dev/v1alpha1",
+				Kind:       "TrainTask",
+				Namespace:  ns,
+				Name:       taskName,
+			},
+			Related: &corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Node",
+				Name:       nodeName,
+			},
+			Note: "node=" + nodeName + " source=training reason=PreflightHardwareFault: gpu missing",
+		}
+	}
+
+	// Two tasks in tenantA must both carry evidence-source=tenant-pod and stay Pending (distinctTasks=1).
+	for _, tc := range []struct{ ev, task string }{
+		{"tenant-a-ev-1", "job-1"},
+		{"tenant-a-ev-2", "job-2"},
+	} {
+		if err := k8sClient.Create(c, makeTenantEv(tenantA, tc.ev, tc.task)); err != nil {
+			t.Fatalf("create %s: %v", tc.ev, err)
+		}
+	}
+
+	waitUntil(t, 10*time.Second, "2 bridged reports in tenantA with evidence-source=tenant-pod and distinctTasks=1", func() bool {
+		var list nhv1alpha1.NodeReportList
+		if err := k8sClient.List(c, &list); err != nil {
+			return false
+		}
+		count := 0
+		for _, item := range list.Items {
+			if item.Spec.NodeName != nodeName || item.Spec.Action != nhv1alpha1.ActionReport {
+				continue
+			}
+			if item.Annotations[nodehealth.EvidenceSourceAnnotation] != "tenant-pod" {
+				return false
+			}
+			if item.Status.Phase != nhv1alpha1.ReportPhasePending || item.Status.DistinctTasks != 1 {
+				return false
+			}
+			count++
+		}
+		return count == 2
+	})
+
+	// Verify node still holds NO suspected taint from single-namespace reports.
+	var midNode corev1.Node
+	if err := k8sClient.Get(c, types.NamespacedName{Name: nodeName}, &midNode); err != nil {
+		t.Fatal(err)
+	}
+	if nodehealth.HasTaint(&midNode, nodehealth.DefaultSuspectedTaintKey) {
+		t.Fatal("2 tasks in same namespace must not trigger suspected taint when RequireDistinctNamespaces=true")
+	}
+
+	// A 3rd event from tenantB crosses distinct namespace threshold=2 -> applies suspected taint.
+	if err := k8sClient.Create(c, makeTenantEv(tenantB, "tenant-b-ev-1", "job-3")); err != nil {
+		t.Fatalf("create tenant-b event: %v", err)
+	}
+	waitUntil(t, 10*time.Second, "suspected taint applied once tenantB reports same node", func() bool {
+		var curNode corev1.Node
+		if err := k8sClient.Get(c, types.NamespacedName{Name: nodeName}, &curNode); err != nil {
+			return false
+		}
+		return nodehealth.HasTaint(&curNode, nodehealth.DefaultSuspectedTaintKey)
+	})
 }

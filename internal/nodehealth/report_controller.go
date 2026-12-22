@@ -67,6 +67,10 @@ const (
 	// ReportUIDAnnotation records the owning NodeReport UID on diagnostic Jobs.
 	ReportUIDAnnotation = "nodehealth.scclabs.dev/report-uid"
 
+	// ReportActionAnnotation records the owning NodeReport action (Report/Verify/Patrol)
+	// on diagnostic Jobs so fault reports never attach to completed Patrol/Verify Jobs.
+	ReportActionAnnotation = "nodehealth.scclabs.dev/report-action"
+
 	diagnosticContainerName = "diagnostic"
 	defaultDiagNamespace    = "nodehealth-system"
 	defaultDiagTimeoutSec   = int64(300)
@@ -75,6 +79,7 @@ const (
 	budgetRetryRequeue      = time.Minute
 	diagPollRequeue         = 30 * time.Second
 	conditionTypeReady      = "Ready"
+	reasonInCooldown        = "InCooldown"
 )
 
 // +kubebuilder:rbac:groups=nodehealth.scclabs.dev,resources=nodereports,verbs=get;list;watch;create;update;patch;delete
@@ -248,11 +253,26 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if action == nhv1alpha1.ActionVerify {
 		return r.reconcileVerify(ctx, &report, beforeStatus, &node, eff, prof, now)
 	}
+	if action == nhv1alpha1.ActionPatrol {
+		return r.reconcilePatrol(ctx, &report, beforeStatus, &node, eff, prof, now)
+	}
 
+	return r.reconcileFaultReport(ctx, &report, beforeStatus, &node, eff, prof, now)
+}
+
+func (r *NodeReportReconciler) reconcileFaultReport(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	prof DiagnosticProfileConfig,
+	now time.Time,
+) (ctrl.Result, error) {
 	// If the node already holds a permanent unhealthy taint, settle immediately
 	// rather than running a diagnostic Job and falsely reporting Cleared.
-	if HasTaint(&node, r.unhealthyKey()) {
-		return ctrl.Result{}, r.finishReport(ctx, &report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy,
+	if HasTaint(node, r.unhealthyKey()) {
+		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy,
 			"AlreadyUnhealthy", fmt.Sprintf("Node %s already holds permanent taint %s", node.Name, r.unhealthyKey()), now, true)
 	}
 
@@ -263,7 +283,7 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// Step 1: Multi-task aggregation, window expiry, cooldown, and flapping checks for Suspected reports.
 	if severity == nhv1alpha1.SeveritySuspected && report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing {
-		done, res, err := r.reconcileSuspectedPreflight(ctx, &report, beforeStatus, &node, eff, now)
+		done, res, err := r.reconcileSuspectedPreflight(ctx, report, beforeStatus, node, eff, now)
 		if done || err != nil {
 			return res, err
 		}
@@ -275,30 +295,30 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if severity == nhv1alpha1.SeveritySuspected && prof.Image == "" && report.Status.DiagnosticJob == "" {
 		report.Status.Phase = nhv1alpha1.ReportPhasePending
 		report.Status.Message = "Diagnostic image not configured; suspected node not quarantined"
-		r.setReadyCondition(&report, metav1.ConditionFalse, "DiagnosticImageNotConfigured", report.Status.Message)
-		r.event(&report, corev1.EventTypeWarning, "DiagnosticImageNotConfigured", report.Status.Message)
-		return ctrl.Result{}, r.updateStatusIfChanged(ctx, beforeStatus, &report)
+		r.setReadyCondition(report, metav1.ConditionFalse, "DiagnosticImageNotConfigured", report.Status.Message)
+		r.event(report, corev1.EventTypeWarning, "DiagnosticImageNotConfigured", report.Status.Message)
+		return ctrl.Result{}, r.updateStatusIfChanged(ctx, beforeStatus, report)
 	}
 
 	// Step 3: Enforce blast-radius circuit breaker and dry-run before adding any new quarantine taint.
-	done, res, err := r.checkBudgetAndDryRun(ctx, &report, beforeStatus, &node, eff, now)
+	done, res, err := r.checkBudgetAndDryRun(ctx, report, beforeStatus, node, eff, now)
 	if done || err != nil {
 		return res, err
 	}
 
 	// Step 4: Confirmed + (SkipDiagnostic or no DiagnosticImage) -> immediate permanent quarantine.
 	if severity == nhv1alpha1.SeverityConfirmed && (report.Spec.SkipDiagnostic || prof.Image == "") {
-		return r.reconcileConfirmedImmediate(ctx, &report, beforeStatus, &node, eff, now)
+		return r.reconcileConfirmedImmediate(ctx, report, beforeStatus, node, eff, now)
 	}
 
 	// Step 5: Attach finalizer before tainting so deleting the report mid-diagnosis
 	// cleans up the temporary suspected taint.
-	if err := r.prepareSuspectedQuarantine(ctx, &report, &node, eff, now); err != nil {
+	if err := r.prepareSuspectedQuarantine(ctx, report, node, eff, now); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	// Step 6: Deduplicated per-node diagnostic Job and verdict.
-	return r.reconcileDiagnosticJob(ctx, &report, beforeStatus, &node, eff, prof, now)
+	return r.reconcileDiagnosticJob(ctx, report, beforeStatus, node, eff, prof, now)
 }
 
 func (r *NodeReportReconciler) prepareSuspectedQuarantine(
@@ -367,19 +387,21 @@ func (r *NodeReportReconciler) cleanupActiveReportOnDeletion(ctx context.Context
 	if otherActive {
 		return nil
 	}
-	var node corev1.Node
-	if err := r.Get(ctx, types.NamespacedName{Name: report.Spec.NodeName}, &node); err == nil {
-		orig := node.DeepCopy()
-		if RemoveTaint(&node, r.suspectedKey()) {
-			if !HasTaint(&node, r.unhealthyKey()) {
-				ClearQuarantineAnnotations(&node)
+	if report.Spec.Action != nhv1alpha1.ActionPatrol {
+		var node corev1.Node
+		if err := r.Get(ctx, types.NamespacedName{Name: report.Spec.NodeName}, &node); err == nil {
+			orig := node.DeepCopy()
+			if RemoveTaint(&node, r.suspectedKey()) {
+				if !HasTaint(&node, r.unhealthyKey()) {
+					ClearQuarantineAnnotations(&node)
+				}
+				if patchErr := patchNodeOptimistic(ctx, r.Client, orig, &node); patchErr != nil {
+					return patchErr
+				}
 			}
-			if patchErr := patchNodeOptimistic(ctx, r.Client, orig, &node); patchErr != nil {
-				return patchErr
-			}
+		} else if !apierrors.IsNotFound(err) {
+			return err
 		}
-	} else if !apierrors.IsNotFound(err) {
-		return err
 	}
 	r.deleteOwnedDiagnosticJob(ctx, report)
 	return nil

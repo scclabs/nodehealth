@@ -176,7 +176,8 @@ func TransformPodForCache(obj any) (any, error) {
 }
 
 // TransformEventForCache strips unused metadata from cached events.k8s.io/v1
-// Events while preserving fields required by EventBridgeReconciler.
+// Events while preserving fields and evidence-source annotations required by
+// EventBridgeReconciler.
 func TransformEventForCache(obj any) (any, error) {
 	if _, err := TransformStripHeavyMetadata(obj); err != nil {
 		return obj, err
@@ -186,7 +187,16 @@ func TransformEventForCache(obj any) (any, error) {
 		return obj, nil
 	}
 	ev.Labels = nil
-	ev.Annotations = nil
+	var kept map[string]string
+	for _, key := range []string{trainingEvidenceSourceAnnotation, genericEvidenceSourceAnnotation} {
+		if v, exists := ev.Annotations[key]; exists {
+			if kept == nil {
+				kept = make(map[string]string, 1)
+			}
+			kept[key] = v
+		}
+	}
+	ev.Annotations = kept
 	ev.Finalizers = nil
 	ev.OwnerReferences = nil
 	return ev, nil

@@ -129,12 +129,14 @@ func run(
 		return runStatus(ctx, cl, subArgs, stdout, stderr)
 	case "verify":
 		return runVerify(ctx, cl, subArgs, stdout, stderr, nowFn)
+	case "patrol":
+		return runPatrol(ctx, cl, subArgs, stdout, stderr, nowFn)
 	case "exempt":
 		return runExempt(ctx, cl, subArgs, stdout, stderr)
 	case "report":
 		return runReport(ctx, cl, subArgs, stdout, stderr, nowFn)
 	default:
-		return fmt.Errorf("unknown subcommand %q (supported: status, verify, exempt, report, version)", subcmd)
+		return fmt.Errorf("unknown subcommand %q (supported: status, verify, patrol, exempt, report, version)", subcmd)
 	}
 }
 
@@ -144,6 +146,7 @@ func printUsage(w io.Writer) {
 Commands:
   status   Show NodeHealthPolicy pool budgets and quarantined/exempt Nodes
   verify   Create an action=Verify NodeReport for a repaired Node
+  patrol   Create an action=Patrol NodeReport for a healthy idle Node
   exempt   Add or remove nodehealth.scclabs.dev/exempt=true on a Node
   report   Create a manual Suspected or Confirmed NodeReport
   version  Print build version information
@@ -356,17 +359,48 @@ func runVerify(
 	stdout, stderr io.Writer,
 	nowFn func() time.Time,
 ) error {
-	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	return runActionDiagnostic(
+		ctx, cl, args,
+		"verify", nhv1alpha1.ActionVerify, "PostRepairVerify", "Verify", "verification",
+		stdout, stderr, nowFn,
+	)
+}
+
+func runPatrol(
+	ctx context.Context,
+	cl client.Client,
+	args []string,
+	stdout, stderr io.Writer,
+	nowFn func() time.Time,
+) error {
+	return runActionDiagnostic(
+		ctx, cl, args,
+		"patrol", nhv1alpha1.ActionPatrol, "IdlePatrol", "Patrol", "patrol",
+		stdout, stderr, nowFn,
+	)
+}
+
+func runActionDiagnostic(
+	ctx context.Context,
+	cl client.Client,
+	args []string,
+	cmdName string,
+	action nhv1alpha1.NodeReportAction,
+	defaultReason, actionLabel, noun string,
+	stdout, stderr io.Writer,
+	nowFn func() time.Time,
+) error {
+	fs := flag.NewFlagSet(cmdName, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	reason := fs.String("reason", "PostRepairVerify", "Verification reason.")
+	reason := fs.String("reason", defaultReason, fmt.Sprintf("%s reason.", actionLabel))
 	source := fs.String("source", "kubectl-nodehealth", "Report source label.")
-	watch := fs.Bool("watch", false, "Wait until the Verify NodeReport reaches a terminal phase.")
+	watch := fs.Bool("watch", false, fmt.Sprintf("Wait until the %s NodeReport reaches a terminal phase.", actionLabel))
 	timeout := fs.Duration("timeout", 10*time.Minute, "Maximum wait time when --watch is enabled.")
 	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: kubectl nodehealth verify [flags] <node-name>")
+		return fmt.Errorf("usage: kubectl nodehealth %s [flags] <node-name>", cmdName)
 	}
 	nodeName := fs.Arg(0)
 	if errs := validation.IsDNS1123Subdomain(nodeName); len(errs) > 0 {
@@ -374,20 +408,20 @@ func runVerify(
 	}
 
 	ts := strconv.FormatInt(nowFn().Unix(), 36)
-	repName := nodehealth.FormatReportName("verify", nodeName, ts)
+	repName := nodehealth.FormatReportName(cmdName, nodeName, ts)
 	rep := &nhv1alpha1.NodeReport{
 		Name: repName,
 		Spec: nhv1alpha1.NodeReportSpec{
 			NodeName: nodeName,
-			Action:   nhv1alpha1.ActionVerify,
-			Reason:   *reason,
-			Source:   *source,
+			Action:   action,
+			Reason:   strings.TrimSpace(*reason),
+			Source:   strings.TrimSpace(*source),
 		},
 	}
 	if err := cl.Create(ctx, rep); err != nil {
-		return fmt.Errorf("create Verify NodeReport: %w", err)
+		return fmt.Errorf("create %s NodeReport: %w", actionLabel, err)
 	}
-	_, _ = fmt.Fprintf(stdout, "Created Verify NodeReport %s for node %s\n", rep.Name, nodeName)
+	_, _ = fmt.Fprintf(stdout, "Created %s NodeReport %s for node %s\n", actionLabel, rep.Name, nodeName)
 	if !*watch {
 		return nil
 	}
@@ -415,14 +449,14 @@ func runVerify(
 					_, _ = fmt.Fprintf(stdout, "Metric %s=%s %s\n", m.Name, m.Value, m.Unit)
 				}
 				if cur.Status.Phase != nhv1alpha1.ReportPhaseCleared {
-					return fmt.Errorf("verification ended in phase %s: %s", cur.Status.Phase, cur.Status.Message)
+					return fmt.Errorf("%s ended in phase %s: %s", noun, cur.Status.Phase, cur.Status.Message)
 				}
 				return nil
 			}
 		}
 		select {
 		case <-watchCtx.Done():
-			return fmt.Errorf("timed out waiting for Verify NodeReport %s: %w", rep.Name, watchCtx.Err())
+			return fmt.Errorf("timed out waiting for %s NodeReport %s: %w", actionLabel, rep.Name, watchCtx.Err())
 		case <-ticker.C:
 		}
 	}

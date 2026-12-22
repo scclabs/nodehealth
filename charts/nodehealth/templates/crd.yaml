@@ -77,6 +77,12 @@ spec:
                     format: int32
                     minimum: 1
                     type: integer
+                  requireDistinctNamespaces:
+                    description: |-
+                      RequireDistinctNamespaces requires tenant-pod and event-bridged Suspected
+                      reports to originate from distinct TaskRef namespaces before reaching
+                      MinDistinctTasks (defaults to false).
+                    type: boolean
                   window:
                     description: Window is the rolling aggregation time window for
                       Suspected reports.
@@ -307,6 +313,21 @@ spec:
                             within the policy.
                           maxLength: 63
                           minLength: 1
+                          type: string
+                        pendingTimeoutSeconds:
+                          description: |-
+                            PendingTimeoutSeconds optionally bounds how long a Patrol diagnostic Job
+                            may remain Pending before yielding cleanly as Cleared(NodeBusy) and
+                            deleting the Job (0 disables).
+                          format: int64
+                          maximum: 3600
+                          minimum: 0
+                          type: integer
+                        priorityClassName:
+                          description: |-
+                            PriorityClassName specifies an optional Kubernetes PriorityClass for the
+                            diagnostic Pod (e.g. a low-priority class for idle-node Patrol jobs).
+                          maxLength: 253
                           type: string
                         runAsNonRoot:
                           description: |-
@@ -605,11 +626,13 @@ spec:
               action:
                 default: Report
                 description: |-
-                  Action controls whether the report files a new fault (Report) or requests
-                  post-repair diagnostic verification of an already-quarantined node (Verify).
+                  Action controls whether the report files a new fault (Report), requests
+                  post-repair diagnostic verification of an already-quarantined node (Verify),
+                  or triggers a proactive low-disruption diagnostic check on a healthy idle node (Patrol).
                 enum:
                 - Report
                 - Verify
+                - Patrol
                 type: string
               evidence:
                 description: Evidence carries optional diagnostic details (error line,
@@ -668,6 +691,13 @@ spec:
                 == 0)
             - message: severity cannot be Confirmed when action is Verify
               rule: self.action != 'Verify' || self.severity != 'Confirmed'
+            - message: skipDiagnostic cannot be true when action is Patrol
+              rule: self.action != 'Patrol' || !self.skipDiagnostic
+            - message: taskRef cannot be set when action is Patrol
+              rule: self.action != 'Patrol' || (!has(self.taskRef) || size(self.taskRef)
+                == 0)
+            - message: severity cannot be Confirmed when action is Patrol
+              rule: self.action != 'Patrol' || self.severity != 'Confirmed'
             - message: skipDiagnostic can only be true when severity is Confirmed
               rule: self.severity == 'Confirmed' || !self.skipDiagnostic
           status:

@@ -1,0 +1,168 @@
+# Example proactive idle-node patrol CronJob for NodeHealth.
+#
+# Instead of embedding a cron scheduler inside the NodeHealth controller, deploy
+# this decoupled Kubernetes CronJob to scan healthy GPU pool nodes that currently
+# have no active GPU pods, hold no quarantine taints, and have a stale or missing
+# `nodehealth.scclabs.dev/last-patrolled-at` annotation (>24h), filing up to 5%
+# (capped at 10) `action: Patrol, reason: IdlePatrol` NodeReports per run.
+#
+# Pair with a low-priority PriorityClass (included below) and a matching
+# `idle-patrol` DiagnosticProfile in NodeHealthPolicy with
+# `priorityClassName: nodehealth-patrol-low` and `pendingTimeoutSeconds: 90` so
+# patrols yield cleanly as `Cleared(NodeBusy)` whenever formal training takes
+# over the node.
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: nodehealth-patrol-low
+value: -1000
+globalDefault: false
+preemptionPolicy: Never
+description: Low-priority non-preempting class for proactive NodeHealth idle-node patrol Jobs.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nodehealth-idle-patrol
+  namespace: nodehealth-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nodehealth-idle-patrol
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list"]
+  - apiGroups: ["nodehealth.scclabs.dev"]
+    resources: ["nodereports"]
+    verbs: ["get", "list", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nodehealth-idle-patrol
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nodehealth-idle-patrol
+subjects:
+  - kind: ServiceAccount
+    name: nodehealth-idle-patrol
+    namespace: nodehealth-system
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nodehealth-idle-patrol
+  namespace: nodehealth-system
+spec:
+  schedule: "0 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: nodehealth-idle-patrol
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: trigger-patrol
+              image: registry.k8s.io/kubectl:v1.32.5
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              env:
+                - name: POOL_SELECTOR
+                  value: "node-role.kubernetes.io/gpu=true"
+                - name: GPU_RESOURCE
+                  value: "nvidia.com/gpu"
+                - name: STALE_HOURS
+                  value: "24"
+                - name: MAX_CAP
+                  value: "10"
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  NOW=$(date -u +%s)
+                  CUTOFF_ISO=$(date -u -d "@$((NOW - STALE_HOURS * 3600))" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || \
+                    date -u -r "$((NOW - STALE_HOURS * 3600))" +%Y-%m-%dT%H:%M:%SZ)
+
+                  # Collect nodes currently running or pending pods that request GPUs.
+                  BUSY_NODES=$(kubectl get pods -A \
+                    --field-selector=status.phase!=Succeeded,status.phase!=Failed \
+                    -o jsonpath="{range .items[*]}{.spec.nodeName}{'\t'}{range .spec.containers[*]}{.resources.requests['${GPU_RESOURCE}']} {.resources.limits['${GPU_RESOURCE}']} {end}{'\n'}{end}" \
+                    | awk '$1 != "" && NF > 1 {print $1}' | sort -u)
+
+                  # Collect nodes with an already-active Patrol NodeReport.
+                  ACTIVE_PATROL=$(kubectl get nodereports \
+                    -o jsonpath="{range .items[?(@.spec.action=='Patrol')]}{.spec.nodeName}{'\t'}{.status.phase}{'\n'}{end}" \
+                    | awk '$2 == "" || $2 == "Pending" || $2 == "Diagnosing" || $2 == "BlockedByBudget" {print $1}' | sort -u)
+
+                  # List GPU pool nodes with taint keys, exempt flag, and last-patrolled-at timestamp.
+                  NODE_ROWS=$(kubectl get nodes -l "${POOL_SELECTOR}" \
+                    -o jsonpath="{range .items[*]}{.metadata.name}{'\t'}{.metadata.annotations['nodehealth.scclabs.dev/exempt']}{'\t'}{.metadata.annotations['nodehealth.scclabs.dev/last-patrolled-at']}{'\t'}{range .spec.taints[*]}{.key},{end}{'\n'}{end}")
+
+                  POOL_COUNT=$(printf '%s\n' "${NODE_ROWS}" | awk 'NF > 0 {c++} END {print c+0}')
+                  if [ "${POOL_COUNT}" -eq 0 ]; then
+                    exit 0
+                  fi
+
+                  # Cap per run to 5% of GPU pool nodes (minimum 1, maximum MAX_CAP).
+                  LIMIT=$(( (POOL_COUNT * 5 + 99) / 100 ))
+                  if [ "${LIMIT}" -lt 1 ]; then
+                    LIMIT=1
+                  fi
+                  if [ "${LIMIT}" -gt "${MAX_CAP}" ]; then
+                    LIMIT=${MAX_CAP}
+                  fi
+
+                  FILED=0
+                  printf '%s\n' "${NODE_ROWS}" | while IFS=$(printf '\t') read -r NODE EXEMPT LAST_PATROL TAINTS; do
+                    [ -n "${NODE}" ] || continue
+                    [ "${FILED}" -lt "${LIMIT}" ] || break
+
+                    # Skip exempt nodes.
+                    [ "${EXEMPT}" = "true" ] && continue
+
+                    # Skip nodes holding quarantine taints.
+                    case ",${TAINTS}," in
+                      *",scclabs.dev/node-unhealthy,"*|*",scclabs.dev/node-suspected,"*)
+                        continue
+                        ;;
+                    esac
+
+                    # Skip nodes with active GPU pods or active Patrol reports.
+                    printf '%s\n' "${BUSY_NODES}" | grep -Fxq "${NODE}" && continue
+                    printf '%s\n' "${ACTIVE_PATROL}" | grep -Fxq "${NODE}" && continue
+
+                    # Skip nodes patrolled within STALE_HOURS (RFC3339 UTC lexicographical comparison).
+                    if [ -n "${LAST_PATROL}" ] && awk -v a="${LAST_PATROL}" -v b="${CUTOFF_ISO}" 'BEGIN { exit !(a > b) }'; then
+                      continue
+                    fi
+
+                    SHORT_NODE=$(printf '%s' "${NODE}" | tr '[:upper:]._' '[:lower:]--' | cut -c1-36 | sed 's/-*$//')
+                    HASH=$(printf '%s' "${NODE}" | cksum | awk '{print $1}')
+                    NAME=$(printf 'patrol-%s-%s-%s' "${SHORT_NODE}" "${HASH}" "${NOW}" | cut -c1-63 | sed 's/-*$//')
+
+                    cat <<EOF | kubectl create -f -
+                  apiVersion: nodehealth.scclabs.dev/v1alpha1
+                  kind: NodeReport
+                  metadata:
+                    name: ${NAME}
+                  spec:
+                    nodeName: ${NODE}
+                    action: Patrol
+                    reason: IdlePatrol
+                    source: idle-patrol-cronjob
+                  EOF
+                    FILED=$((FILED + 1))
+                  done

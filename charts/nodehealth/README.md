@@ -113,6 +113,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.maxDiagnosticsPerWindow` | `0` | 震荡时间窗内单节点最大自动诊断次数（`0` 关闭） |
 | `controller.minDistinctTasks` | `2` | L2 聚合所需不同 `taskRef` 最小数量 |
 | `controller.aggregationWindow` | `"30m"` | L2 聚合滑动时间窗 |
+| `controller.requireDistinctNamespaces` | `false` | 多租户防刷：为 `true` 时，携带 `evidence-source=tenant-pod` 或事件桥接生成的 `Suspected` 报告按 `taskRef` 命名空间前缀去重计数 |
 | `controller.clusterName` | `""` | Webhook 载荷中的集群标识 |
 | `controller.maxConcurrentReconciles` | `4` | 每个控制器的最大并发协调数 |
 | `controller.kubeAPIQPS` | `50` | 访问 API Server 的客户端 QPS 上限 |

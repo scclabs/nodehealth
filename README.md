@@ -8,7 +8,7 @@ Kubernetes 集群级 GPU/RDMA 节点故障隔离、灰故障交叉聚合与主�
 | --- | --- | --- | --- |
 | **L1 确定性快路** | NPD / DCGM `NodeCondition`（默认 `GPUXidError=True,RDMALinkDown=True,GPUHealthy=False`） | 经 `QuarantineBudget`（默认池内上限 `5%`，保底 `1` 台）熔断校验 | 直接施加永久污点 `scclabs.dev/node-unhealthy:NoSchedule` |
 | **L2 疑似聚合层** | 工作负载算子发出的 `SuspectedNodeFault` K8s Warning Event（经内置事件桥接）或直接提交的 `Suspected` `NodeReport` | 时间窗（默认 `30m`）内满 `minDistinctTasks`（默认 `2`）个不同 `taskRef` 交叉上报 | 施加临时污点 `scclabs.dev/node-suspected:NoSchedule`（仅拦新调度，不杀在途任务） |
-| **L3 主动压测层** | 达聚合阈值的节点（或未跳过诊断的 `Confirmed` 上报） | 通过 `NodeAffinity` 排队等待本机 GPU 空闲后运行独占诊断 `Job`（如 `nccl-tests`）并校验 `minMetricValue` | 通过则移除临时污点恢复调度（`Cleared`）；失败则升级为 `scclabs.dev/node-unhealthy` |
+| **L3 主动压测与巡检层** | 达聚合阈值的节点、未跳过诊断的 `Confirmed` 上报、维修复检（`action: Verify`）或空闲池巡检（`action: Patrol`） | 通过 `NodeAffinity` 排队运行独占诊断 `Job`（如 DCGM / `nccl-tests` / RDMA）并校验 `metricRules`；`Patrol` 不打 `suspected` 污点且支持节点繁忙自动让出 | 通过则恢复调度或记录 `last-patrolled-at`（`Cleared`）；失败经 `QuarantineBudget` 熔断校验升级为 `scclabs.dev/node-unhealthy` |
 
 ## 快速安装
 
@@ -29,8 +29,10 @@ helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
 | [配置与运维指南](docs/configuration.md) | Dry-Run、运维逃生舱、防抖震荡、诊断压测、安全驱逐（Safe Drain）、Webhook 通知与规模调优 |
 | [安全与隔离架构](docs/security.md) | 最小权限 RBAC、爆炸半径熔断、控制面保护、诊断沙箱、Webhook SSRF 防护与 NetworkPolicy |
 | [监控指标与可观测性](docs/observability.md) | HTTPS 指标端点、Per-Pool 指标、`ServiceMonitor`、`PrometheusRule`、Grafana Dashboard 与全量指标清单 |
-| [NPD 规则集成示例](docs/integrations/npd-rules-example.yaml) | 独立 `node-problem-detector` 的 GPU Xid / RDMA 断链内核监控规则示例 |
+| [NPD 规则集成示例](docs/integrations/npd-rules-example.yaml) | 独立 `node-problem-detector` 的 GPU Xid / RDMA 断链与降级 / DCGM / 存储挂载监控规则示例 |
 | [周期复检 CronJob 示例](docs/integrations/scheduled-verify-cronjob-example.yaml) | 通过标准 Kubernetes `CronJob` 定期触发节点复检压测的解耦集成示例 |
+| [空闲节点巡检 CronJob 示例](docs/integrations/idle-patrol-cronjob-example.yaml) | 通过标准 Kubernetes `CronJob` 定期对健康空闲 GPU 节点发起 `action: Patrol` 体检的解耦集成示例 |
+| [GPU/RDMA 多 Profile 策略示例](docs/integrations/policy-gpu-rdma-example.yaml) | 面向大规模 GPU/RDMA 集群的生产 `NodeHealthPolicy`（覆盖空闲巡检、硬件/RDMA 专项压测与跨命名空间防刷） |
 
 ## 许可
 

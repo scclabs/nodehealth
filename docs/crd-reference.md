@@ -20,8 +20,8 @@ NodeHealth 在 API Group `nodehealth.scclabs.dev/v1alpha1` 下提供两个集群
 | `taskRef` | `string` | 否 | `""` | 受影响工作负载标识（≤253 字符，如 `namespace/traintask`）；空值统一折叠计为单一来源，防止匿名刷票绕过 `minDistinctTasks` 阈值 |
 | `source` | `string` | 否 | `""` | 上报来源标签（≤128 字符，如 `user`、`trainjob`、`npd`、`dcgm`） |
 | `evidence` | `string` | 否 | `""` | 可选诊断证据（≤2048 字符，如报错日志片段或 Xid 信息） |
-| `action` | `string` | 否 | `Report` | 枚举 `Report` / `Verify`：`Report` 提交故障；`Verify` 对已带 `scclabs.dev/node-unhealthy` 污点的维修节点执行复检压测 |
-| `skipDiagnostic` | `bool` | 否 | `false` | `severity: Confirmed` 时跳过主动诊断并直接施加永久污点；CRD CEL 强制禁止 `action: Verify` 与 `skipDiagnostic: true`、`taskRef` 非空或 `severity: Confirmed` 组合，同时禁止 `severity: Suspected` 搭配 `skipDiagnostic: true` |
+| `action` | `string` | 否 | `Report` | 枚举 `Report` / `Verify` / `Patrol`：`Report` 提交故障；`Verify` 对已带 `scclabs.dev/node-unhealthy` 污点的维修节点执行复检压测；`Patrol` 对健康空闲节点执行无污点主动巡检 |
+| `skipDiagnostic` | `bool` | 否 | `false` | `severity: Confirmed` 时跳过主动诊断并直接施加永久污点；CRD CEL 强制禁止 `action: Verify` 或 `action: Patrol` 与 `skipDiagnostic: true`、`taskRef` 非空或 `severity: Confirmed` 组合，同时禁止 `severity: Suspected` 搭配 `skipDiagnostic: true` |
 
 ### `status` 字段与生命周期
 
@@ -44,6 +44,14 @@ NodeHealth 在 API Group `nodehealth.scclabs.dev/v1alpha1` 下提供两个集群
 1. 控制器先校验节点上的 L1 确定性异常 `NodeCondition` 已全部恢复；若仍存在异常条件，拒绝放行并维持永久污点。
 2. 通过 `NodeAffinity` 调度独占诊断 `Job` 执行复检压测（CRD CEL 禁止通过 `skipDiagnostic: true` 绕过）。
 3. 仅当诊断成功且指标满足阈值时，控制器才移除 `scclabs.dev/node-unhealthy` 永久污点及隔离溯源注解，并将报告置为 `Cleared`。
+
+### 空闲节点主动巡检流程（`action: Patrol`）
+
+针对健康算力池中的空闲 GPU/RDMA 节点，可通过外部 CronJob（见 [docs/integrations/idle-patrol-cronjob-example.yaml](integrations/idle-patrol-cronjob-example.yaml)）或 `kubectl nodehealth patrol` 提交 `action: Patrol` 的 `NodeReport`：
+
+1. **前置跳过**：若节点已带隔离污点（`AlreadyQuarantined`）、命中活跃 L1 异常条件（`UnhealthyConditionActive`）、已豁免/池外、或距上次 `last-patrolled-at` / `last-cleared-at` 仍在冷却期内（`InCooldown`），报告直接以 `Cleared` 结束。
+2. **零污点启动与繁忙让出**：控制器**不施加 `scclabs.dev/node-suspected` 污点**，直接按匹配 `DiagnosticProfile`（建议设置低优先级 `priorityClassName` 与 `pendingTimeoutSeconds`）下发诊断 `Job`。若 `Job` 在 `pendingTimeoutSeconds` 内仍处于 `Pending`（被正式训练任务占卡），控制器删除该 `Job` 并以 `Cleared(NodeBusy)` 优雅让出。
+3. **防震荡写回与熔断隔离**：巡检通过仅更新独立节点注解 `nodehealth.scclabs.dev/last-patrolled-at`（**不写入 `diag-history`**，不触发震荡保护），终态为 `Cleared(PatrolPassed)`；巡检失败（`Job` 失败或指标不达标）必须先通过 `QuarantineBudget`（5% 熔断）校验，预算允许时施加 `scclabs.dev/node-unhealthy` 永久污点并置为 `ConfirmedUnhealthy`，触发预算上限时转 `BlockedByBudget` 等待重试。
 
 ### 终态 TTL 自动回收（GC）
 
@@ -81,6 +89,20 @@ spec:
   source: ops
 ```
 
+对健康空闲节点发起低侵入巡检：
+
+```yaml
+apiVersion: nodehealth.scclabs.dev/v1alpha1
+kind: NodeReport
+metadata:
+  name: patrol-gpu-node-02
+spec:
+  nodeName: gpu-node-02
+  action: Patrol
+  reason: IdlePatrol
+  source: idle-patrol-cronjob
+```
+
 ---
 
 ## `NodeHealthPolicy`（简称 `nhp`）
@@ -105,7 +127,7 @@ spec:
 | `dryRun` | 单池灰度演练开关（为 `true` 时该池仅记录事件/指标不打污点也不建诊断 `Job`；全局 `--dry-run=true` 始终优先不可被覆盖为 `false`） |
 | `drain` | 单池安全驱逐覆盖：`enabled`（开启需受全局 `--enable-drain=true` 安全上限保护）、`timeout`、`skipNamespaces` |
 | `budget` | 独立 `QuarantineBudget`：`maxUnhealthyPercent`（`0`-`100`，`0` 表示严格 `0%`，配合 `minAllowed: 0` 可冻结自动隔离）与 `minAllowed`（`>=0`） |
-| `aggregation` | L2 聚合参数：`minDistinctTasks`（`>=1`）与 `window`（必须 `> 0`） |
+| `aggregation` | L2 聚合参数：`minDistinctTasks`（`>=1`）、`window`（必须 `> 0`）与 `requireDistinctNamespaces`（可选布尔值，默认 `false`；为 `true` 时，携带 `evidence-source=tenant-pod` 或事件桥接生成的报告按 `taskRef` 命名空间前缀去重计数） |
 | `cooldown` | 防震荡参数：`diagnosticCooldown`（`>=0`）、`flappingWindow`（`>=0`）、`maxDiagnosticsPerWindow`（`>=0`） |
 | `diagnostics` | 诊断套件配置：`defaultProfile`（CRD CEL 准入校验必须存在于 `profiles` 中）与 `profiles`（最多 32 个 `DiagnosticProfile`，`name` 全局唯一） |
 
@@ -131,6 +153,8 @@ spec:
 | `hostNetwork` | 是否启用 `hostNetwork`（RDMA/InfiniBand 压测按需开启，受全局上限约束） |
 | `runAsNonRoot` | 可选布尔值：为 `true` 时强制诊断 Pod 非 root 运行；当控制器开启 `--diagnostic-run-as-non-root=true` 时，策略不可将其设为 `false` |
 | `imagePullSecrets` | 私有镜像拉取 Secret 名称列表（最多 16 项，单项 ≤253 字符） |
+| `priorityClassName` | 可选诊断 Pod `PriorityClass` 名称（≤253 字符，需满足 DNS-1123 子域名格式；空闲巡检建议设为低优先级无抢占类如 `nodehealth-patrol-low`） |
+| `pendingTimeoutSeconds` | 可选 `action: Patrol` 诊断 `Job` 处于 `Pending` 态的最大等待秒数（`0` ~ `3600`，`0` 关闭）；超时未调度说明节点被正式任务占用，自动删除 `Job` 并收口为 `Cleared(NodeBusy)` |
 | `timeoutSeconds` | 诊断 `Job` `activeDeadlineSeconds`（`0` ~ `86400` 秒） |
 | `metricRules` | 结构化多指标联合阈值规则列表（最多 16 条，每条含 `name`、`operator`（`gte` / `lte` / `eq`）、`threshold`、`required`）；非空时优先生效 |
 | `minMetricValue` | **Deprecated（`v1beta1` 计划收口至 `metricRules`）**：单指标阈值（字符串形式的十进制数） |

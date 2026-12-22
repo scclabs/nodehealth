@@ -195,9 +195,14 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 		NodeLabel:      SafeLabelValue(report.Spec.NodeName),
 		ReportLabel:    SafeLabelValue(report.Name),
 	}
+	reportAction := report.Spec.Action
+	if reportAction == "" {
+		reportAction = nhv1alpha1.ActionReport
+	}
 	jobAnnotations := map[string]string{
-		NodeNameAnnotation:  report.Spec.NodeName,
-		ReportUIDAnnotation: string(report.UID),
+		NodeNameAnnotation:     report.Spec.NodeName,
+		ReportUIDAnnotation:    string(report.UID),
+		ReportActionAnnotation: string(reportAction),
 	}
 	return &batchv1.Job{
 		Name:        name,
@@ -213,6 +218,7 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 					Labels: jobLabels,
 				},
 				Spec: corev1.PodSpec{
+					PriorityClassName:            strings.TrimSpace(prof.PriorityClassName),
 					RuntimeClassName:             runtimeClassName,
 					AutomountServiceAccountToken: new(false),
 					EnableServiceLinks:           new(false),

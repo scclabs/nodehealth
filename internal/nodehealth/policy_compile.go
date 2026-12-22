@@ -117,6 +117,9 @@ func applyPolicyGeneralSpecs(pol *nhv1alpha1.NodeHealthPolicy, resolved *Resolve
 			}
 			resolved.AggregationWindow = pol.Spec.Aggregation.Window.Duration
 		}
+		if pol.Spec.Aggregation.RequireDistinctNamespaces != nil {
+			resolved.RequireDistinctNamespaces = *pol.Spec.Aggregation.RequireDistinctNamespaces
+		}
 	}
 	if pol.Spec.Cooldown != nil {
 		if pol.Spec.Cooldown.DiagnosticCooldown != nil {
@@ -269,6 +272,26 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		timeout = fallback.TimeoutSeconds
 	}
 
+	pendingTimeout := prof.PendingTimeoutSeconds
+	if pendingTimeout < 0 || pendingTimeout > 3600 {
+		return DiagnosticProfileConfig{}, fmt.Errorf("invalid pendingTimeoutSeconds %d: must be between 0 and 3600",
+			pendingTimeout)
+	}
+	if pendingTimeout == 0 {
+		pendingTimeout = fallback.PendingTimeoutSeconds
+	}
+
+	priorityClassName := strings.TrimSpace(prof.PriorityClassName)
+	if priorityClassName == "" {
+		priorityClassName = strings.TrimSpace(fallback.PriorityClassName)
+	}
+	if priorityClassName != "" {
+		if errs := validation.IsDNS1123Subdomain(priorityClassName); len(errs) > 0 {
+			return DiagnosticProfileConfig{}, fmt.Errorf("invalid priorityClassName %q: %s",
+				priorityClassName, strings.Join(errs, "; "))
+		}
+	}
+
 	accelRes := strings.TrimSpace(prof.AcceleratorResource)
 	if accelRes == "" {
 		accelRes = strings.TrimSpace(fallback.AcceleratorResource)
@@ -312,29 +335,31 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 	}
 
 	return DiagnosticProfileConfig{
-		Name:                prof.Name,
-		MatchReasons:        slices.Clone(prof.MatchReasons),
-		Image:               prof.Image,
-		Command:             slices.Clone(prof.Command),
-		Args:                slices.Clone(prof.Args),
-		GPUCount:            prof.GPUCount,
-		AcceleratorResource: accelRes,
-		RuntimeClassName:    runtimeClassName,
-		CPULimit:            cpuLimit,
-		MemoryLimit:         memoryLimit,
-		TmpSizeLimit:        tmpSizeLimit,
-		ShmSize:             shmSize,
-		Env:                 envMap,
-		ExtraResources:      extraResources,
-		AllowIPCLock:        prof.AllowIPCLock,
-		HostNetwork:         prof.HostNetwork,
-		RunAsNonRoot:        runAsNonRoot,
-		RunAsUser:           runAsUser,
-		ImagePullSecrets:    pullSecrets,
-		TimeoutSeconds:      timeout,
-		MetricRules:         metricRules,
-		MinMetricValue:      minVal,
-		MetricOperator:      op,
+		Name:                  prof.Name,
+		MatchReasons:          slices.Clone(prof.MatchReasons),
+		Image:                 prof.Image,
+		Command:               slices.Clone(prof.Command),
+		Args:                  slices.Clone(prof.Args),
+		GPUCount:              prof.GPUCount,
+		AcceleratorResource:   accelRes,
+		RuntimeClassName:      runtimeClassName,
+		CPULimit:              cpuLimit,
+		MemoryLimit:           memoryLimit,
+		TmpSizeLimit:          tmpSizeLimit,
+		ShmSize:               shmSize,
+		Env:                   envMap,
+		ExtraResources:        extraResources,
+		AllowIPCLock:          prof.AllowIPCLock,
+		HostNetwork:           prof.HostNetwork,
+		RunAsNonRoot:          runAsNonRoot,
+		RunAsUser:             runAsUser,
+		ImagePullSecrets:      pullSecrets,
+		PriorityClassName:     priorityClassName,
+		PendingTimeoutSeconds: pendingTimeout,
+		TimeoutSeconds:        timeout,
+		MetricRules:           metricRules,
+		MinMetricValue:        minVal,
+		MetricOperator:        op,
 	}, nil
 }
 

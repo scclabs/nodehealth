@@ -149,6 +149,7 @@
         "maxDiagnosticsPerWindow": { "type": "integer", "minimum": 0 },
         "minDistinctTasks": { "type": "integer", "minimum": 1 },
         "aggregationWindow": { "type": "string" },
+        "requireDistinctNamespaces": { "type": "boolean" },
         "diagnosticImage": { "type": "string" },
         "diagnosticCommand": { "type": "string" },
         "diagnosticGPUCount": { "type": "integer", "minimum": 0 },

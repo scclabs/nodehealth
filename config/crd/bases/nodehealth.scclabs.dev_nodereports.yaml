@@ -63,11 +63,13 @@ spec:
               action:
                 default: Report
                 description: |-
-                  Action controls whether the report files a new fault (Report) or requests
-                  post-repair diagnostic verification of an already-quarantined node (Verify).
+                  Action controls whether the report files a new fault (Report), requests
+                  post-repair diagnostic verification of an already-quarantined node (Verify),
+                  or triggers a proactive low-disruption diagnostic check on a healthy idle node (Patrol).
                 enum:
                 - Report
                 - Verify
+                - Patrol
                 type: string
               evidence:
                 description: Evidence carries optional diagnostic details (error line,
@@ -126,6 +128,13 @@ spec:
                 == 0)
             - message: severity cannot be Confirmed when action is Verify
               rule: self.action != 'Verify' || self.severity != 'Confirmed'
+            - message: skipDiagnostic cannot be true when action is Patrol
+              rule: self.action != 'Patrol' || !self.skipDiagnostic
+            - message: taskRef cannot be set when action is Patrol
+              rule: self.action != 'Patrol' || (!has(self.taskRef) || size(self.taskRef)
+                == 0)
+            - message: severity cannot be Confirmed when action is Patrol
+              rule: self.action != 'Patrol' || self.severity != 'Confirmed'
             - message: skipDiagnostic can only be true when severity is Confirmed
               rule: self.severity == 'Confirmed' || !self.skipDiagnostic
           status:

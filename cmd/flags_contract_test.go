@@ -177,6 +177,10 @@ func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
 		t.Fatal("expected validateAndParseConfig to reject negative report-ttl")
 	}
 
+	if cfg.requireDistinctNamespaces {
+		t.Fatal("expected --require-distinct-namespaces default to be false")
+	}
+
 	// Verify shard-id and shard-count validation.
 	for _, sc := range []struct {
 		id, count int

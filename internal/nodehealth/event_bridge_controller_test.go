@@ -42,6 +42,7 @@ import (
 const (
 	testControllerTraining = "training"
 	testNodeGPU02          = "gpu-node-02"
+	testCustomAgent        = "custom-agent"
 )
 
 func newEventBridgeTestScheme(t *testing.T) *runtime.Scheme {
@@ -229,7 +230,7 @@ func TestEventBridgeFallbackFreeformAndDirectNodeEvent(t *testing.T) {
 		EventTime:         metav1.NewMicroTime(now),
 		Type:              corev1.EventTypeWarning,
 		Reason:            SuspectedNodeFaultEventReason,
-		DeprecatedSource:  corev1.EventSource{Component: "custom-agent"},
+		DeprecatedSource:  corev1.EventSource{Component: testCustomAgent},
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
 			Kind:       kindNode,
@@ -269,8 +270,8 @@ func TestEventBridgeFallbackFreeformAndDirectNodeEvent(t *testing.T) {
 	if got.Spec.Reason != SuspectedNodeFaultEventReason {
 		t.Fatalf("reason = %q, want %s", got.Spec.Reason, SuspectedNodeFaultEventReason)
 	}
-	if got.Spec.Source != "custom-agent" {
-		t.Fatalf("source = %q, want custom-agent", got.Spec.Source)
+	if got.Spec.Source != testCustomAgent {
+		t.Fatalf("source = %q, want %s", got.Spec.Source, testCustomAgent)
 	}
 	if strings.ContainsAny(got.Spec.Evidence, "\n\t") {
 		t.Fatalf("expected control characters stripped from evidence, got %q", got.Spec.Evidence)
@@ -530,5 +531,87 @@ func TestEventBridgeEvidenceSanitizationAndUnicodeTruncation(t *testing.T) {
 	}
 	if utf8.RuneCountInString(got) != maxReportEvidLen {
 		t.Fatalf("sanitized evidence rune count = %d, want %d", utf8.RuneCountInString(got), maxReportEvidLen)
+	}
+}
+
+func TestEventBridgeForwardsEvidenceSourceAndIgnoresPatrolCap(t *testing.T) {
+	s := newEventBridgeTestScheme(t)
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	gpuNode := &corev1.Node{Name: "gpu-prov-01"}
+
+	evTraining := makeTrainingSuspectedEvent("team-a", "t1.ev1", "uid-prov-1", "t1", "gpu-prov-01",
+		"node=gpu-prov-01 source=training reason=PreflightHardwareFault: gpu missing", now)
+	evTraining.Annotations = map[string]string{
+		trainingEvidenceSourceAnnotation: "tenant-pod\n",
+		"unrelated.io/noise":             "drop-me",
+	}
+
+	evGeneric := makeTrainingSuspectedEvent("team-b", "t2.ev2", "uid-prov-2", "t2", "gpu-prov-01",
+		"node=gpu-prov-01 source=training reason=PreflightCommFault: nccl slow", now)
+	evGeneric.Annotations = map[string]string{
+		genericEvidenceSourceAnnotation: testCustomAgent,
+	}
+
+	// Verify TransformEventForCache preserves evidence-source annotations while dropping noise.
+	trObj, err := TransformEventForCache(evTraining.DeepCopy())
+	if err != nil {
+		t.Fatalf("TransformEventForCache: %v", err)
+	}
+	trEv := trObj.(*eventsv1.Event)
+	if trEv.Annotations[trainingEvidenceSourceAnnotation] != "tenant-pod\n" {
+		t.Fatalf("expected TransformEventForCache to preserve %s, got %+v", trainingEvidenceSourceAnnotation, trEv.Annotations)
+	}
+	if _, exists := trEv.Annotations["unrelated.io/noise"]; exists {
+		t.Fatalf("expected TransformEventForCache to strip unrelated annotation, got %+v", trEv.Annotations)
+	}
+
+	// Active Patrol reports must NOT count toward active cap in EventBridgeReconciler.
+	patrols := make([]client.Object, 0, 8)
+	patrols = append(patrols, gpuNode, evTraining, evGeneric)
+	for i := range 5 {
+		patrols = append(patrols, &nhv1alpha1.NodeReport{
+			Name: "active-patrol-" + string(rune('0'+i)),
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: "gpu-prov-01",
+				Action:   nhv1alpha1.ActionPatrol,
+				Reason:   "IdlePatrol",
+			},
+			Status: nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseDiagnosing},
+		})
+	}
+
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(patrols...).Build()
+	rec := &EventBridgeReconciler{
+		Client:                  c,
+		Policies:                newEventBridgePolicyStore(nil, gpuNode),
+		MaxEventAge:             DefaultEventBridgeMaxAge,
+		MaxActiveReportsPerNode: 4,
+		Now:                     func() time.Time { return now },
+	}
+
+	for _, ev := range []*eventsv1.Event{evTraining, evGeneric} {
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{Namespace: ev.Namespace, Name: ev.Name}); err != nil {
+			t.Fatalf("reconcile %s: %v", ev.Name, err)
+		}
+	}
+
+	var reports nhv1alpha1.NodeReportList
+	if err := c.List(context.Background(), &reports); err != nil {
+		t.Fatal(err)
+	}
+	byTask := map[string]nhv1alpha1.NodeReport{}
+	for _, rep := range reports.Items {
+		if rep.Spec.Action == nhv1alpha1.ActionReport {
+			byTask[rep.Spec.TaskRef] = rep
+		}
+	}
+	if len(byTask) != 2 {
+		t.Fatalf("expected 2 bridged NodeReports despite 5 active Patrol reports, got %d", len(byTask))
+	}
+	if got := byTask["team-a/t1"].Annotations[EvidenceSourceAnnotation]; got != "tenant-pod" {
+		t.Fatalf("team-a/t1 evidence-source = %q, want tenant-pod", got)
+	}
+	if got := byTask["team-b/t2"].Annotations[EvidenceSourceAnnotation]; got != testCustomAgent {
+		t.Fatalf("team-b/t2 evidence-source = %q, want %s", got, testCustomAgent)
 	}
 }

@@ -81,6 +81,13 @@ const (
 	// DiagHistoryAnnotation stores comma-separated RFC3339 timestamps of recent diagnostic clearances.
 	DiagHistoryAnnotation = DefaultAnnotationPrefix + "diag-history"
 
+	// LastPatrolledAtAnnotation records the RFC3339 timestamp of the last Cleared idle-node Patrol run.
+	LastPatrolledAtAnnotation = DefaultAnnotationPrefix + "last-patrolled-at"
+
+	// EvidenceSourceAnnotation records the evidence provenance forwarded onto a bridged NodeReport
+	// (e.g. "tenant-pod" from training.scclabs.dev/evidence-source).
+	EvidenceSourceAnnotation = DefaultAnnotationPrefix + "evidence-source"
+
 	controlPlaneRoleLabel = "node-role.kubernetes.io/control-plane"
 	legacyMasterRoleLabel = "node-role.kubernetes.io/master"
 )
@@ -243,6 +250,35 @@ func LastClearedAt(node *corev1.Node) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return ts, true
+}
+
+// LastPatrolledAt parses LastPatrolledAtAnnotation on node, if present and valid.
+func LastPatrolledAt(node *corev1.Node) (time.Time, bool) {
+	if node == nil || len(node.Annotations) == 0 {
+		return time.Time{}, false
+	}
+	raw := strings.TrimSpace(node.Annotations[LastPatrolledAtAnnotation])
+	if raw == "" {
+		return time.Time{}, false
+	}
+	ts, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return ts, true
+}
+
+// RecordPatrolPass writes only LastPatrolledAtAnnotation on node without
+// modifying DiagHistoryAnnotation so routine idle patrols never trigger
+// flapping protection.
+func RecordPatrolPass(node *corev1.Node, now time.Time) {
+	if node == nil {
+		return
+	}
+	if node.Annotations == nil {
+		node.Annotations = make(map[string]string, 1)
+	}
+	node.Annotations[LastPatrolledAtAnnotation] = now.UTC().Format(time.RFC3339)
 }
 
 // BudgetLimit computes the maximum number of nodes allowed to be quarantined for a pool of size total.
