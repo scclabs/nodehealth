@@ -5,8 +5,9 @@
 - **安全指标端点**：Helm Chart 默认在 `:8443` 暴露受 `TokenReview` / `SubjectAccessReview` 保护的 HTTPS Prometheus 指标（直接运行二进制时 `--metrics-bind-address` 默认为 `0` 关闭），并支持通过 `--metrics-cert-dir`（Helm：`metrics.tls.secretName`）挂载正式 CA 签发证书。
 - **真实缓存同步就绪探针**：`/readyz` 在 Informer Cache 完成首次同步前返回 `503`，同步完成后返回 `200`（多副本选主场景下主备副本均会同步缓存并独立就绪）。
 - **`ServiceMonitor`**：通过 `metrics.serviceMonitor.enabled=true` 启用，支持自定义 `interval`、`scrapeTimeout`、`scheme`、`bearerTokenFile`、`additionalLabels` 及 `metrics.serviceMonitor.tlsConfig`（生产环境推荐配置 `caFile` 与 `serverName` 进行完整 TLS 校验）。
-- **`PrometheusRule`**：通过 `metrics.prometheusRule.enabled=true` 启用，内置 9 条生产告警规则：
-  - `NodeHealthBudgetBlocked`（`critical`）：过去 15 分钟内触发爆炸半径熔断拦截
+- **`PrometheusRule`**：通过 `metrics.prometheusRule.enabled=true` 启用，内置 10 条生产告警规则：
+  - `NodeHealthBudgetBlocked`（`critical`）：过去 15 分钟内触发总爆炸半径熔断拦截（`scope="total"`）
+  - `NodeHealthSuspectedBudgetBlocked`（`warning`）：过去 15 分钟内触发 L2 疑似子配额上限拦截（`scope="suspected"`，剩余池额度为 L1/确诊故障预留）
   - `NodeHealthQuarantineBudgetNearLimit`（`warning`）：任意节点池（按 `pool` 独立计算）隔离节点数持续达到该池预算上限的 80%
   - `NodeHealthHighDiagnosticFailureRate`（`warning`）：30 分钟内诊断确诊故障节点达到 3 台及以上
   - `NodeHealthReportStuckDiagnosing`（`warning`）：存在 `NodeReport` 持续处于 `Diagnosing` 阶段超过 45 分钟
@@ -31,12 +32,14 @@
 | `nodehealth_pool_size` | Gauge | `pool` | 按节点池拆分的当前受管节点数量 |
 | `nodehealth_budget_limit` | Gauge | — | 当前爆炸半径熔断器允许同时隔离的聚合最大节点数 |
 | `nodehealth_pool_budget_limit` | Gauge | `pool` | 按节点池拆分的爆炸半径熔断预算上限 |
+| `nodehealth_pool_suspected_budget_limit` | Gauge | `pool` | 按节点池拆分的疑似节点有效子预算上限（未启用子上限时等于 `nodehealth_pool_budget_limit`） |
 | `nodehealth_reports` | Gauge | `phase="Pending\|BlockedByBudget\|Diagnosing\|Cleared\|ConfirmedUnhealthy"` | 当前各生命周期阶段的 `NodeReport` 数量（多主哈希分片模式下按本分片节点独立统计） |
 | `nodehealth_policies_invalid` | Gauge | — | 当前编译失败或违反安全上限的无效 `NodeHealthPolicy` 数量 |
 | `nodehealth_active_drains` | Gauge | — | 当前正在执行安全驱逐的活跃故障节点数量 |
 | `nodehealth_webhook_queue_length` | Gauge | — | 当前异步 Webhook 投递队列中积压的待发送事件数 |
 | `nodehealth_webhook_circuit_open` | Gauge | — | 外部 Webhook 熔断器当前状态（`1` 为熔断打开，`0` 为闭合或半开探测） |
 | `nodehealth_budget_blocks_total` | Counter | — | 因触达爆炸半径预算上限而被拦截的隔离尝试总数 |
+| `nodehealth_budget_blocks_by_layer_total` | Counter | `layer,scope` | 按触发层级（`L1`/`L2`/`L3`）与熔断范围（`total`/`suspected`）拆分的预算拦截总数 |
 | `nodehealth_quarantine_actions_total` | Counter | `layer,action,reason,dry_run` | 按层级、动作、原因与演练标记统计的隔离动作总数 |
 | `nodehealth_diagnostics_total` | Counter | `verdict="cleared\|confirmed_unhealthy\|patrol_passed\|patrol_busy"` | 已完成的主动诊断与空闲巡检判决总数 |
 | `nodehealth_diagnostic_duration_seconds` | Histogram | `verdict="cleared\|confirmed_unhealthy\|patrol_passed"` | 主动诊断与空闲巡检 `Job` 耗时分布（秒） |

@@ -97,14 +97,15 @@ func (r *NodeReportReconciler) checkBudgetAndDryRun(
 	beforeStatus *nhv1alpha1.NodeReportStatus,
 	node *corev1.Node,
 	eff ResolvedPolicy,
+	tier QuarantineTier,
 	now time.Time,
 ) (bool, ctrl.Result, error) {
-	ok, budgetReason, err := eff.Budget.CanQuarantine(node)
+	ok, scope, budgetReason, err := eff.Budget.canQuarantineWithScope(node, tier)
 	if err != nil {
 		return true, ctrl.Result{}, err
 	}
 	if !ok {
-		metrics.BudgetBlocksTotal.Inc()
+		metrics.RecordBudgetBlock("L2", scope)
 		report.Status.Phase = nhv1alpha1.ReportPhaseBlockedByBudget
 		report.Status.Message = budgetReason
 		r.setReadyCondition(report, metav1.ConditionFalse, "BlockedByBudget", budgetReason)

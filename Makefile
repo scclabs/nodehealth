@@ -45,9 +45,14 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 	helm lint $(CHART_DIR)
 	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system >/dev/null
 	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
+		--set controller.maxSuspectedPercent=0 \
+		--set controller.maxSuspectedMin=0 \
 		--set controller.eventBridge.enabled=false >/dev/null
 	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
 		--set leaderElection=false \
+		--set controller.maxUnhealthyPercent=10 \
+		--set controller.maxSuspectedPercent=5 \
+		--set controller.maxSuspectedMin=1 \
 		--set controller.diagnosticCPULimit="" \
 		--set controller.diagnosticMemoryLimit="" \
 		--set controller.drain.enabled=true \

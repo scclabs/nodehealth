@@ -314,6 +314,8 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 			Budget: &nhv1alpha1.BudgetSpec{
 				MaxUnhealthyPercent: new(int32(10)),
 				MinAllowed:          new(int32(1)),
+				MaxSuspectedPercent: new(int32(5)),
+				MaxSuspectedMin:     new(int32(0)),
 			},
 			Diagnostics: &nhv1alpha1.DiagnosticsSpec{
 				DefaultProfile: "nccl",
@@ -347,7 +349,10 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 	}
 	got.Status.PoolNodes = 20
 	got.Status.QuarantinedNodes = 1
+	got.Status.UnhealthyNodes = 1
+	got.Status.SuspectedNodes = 0
 	got.Status.BudgetLimit = 2
+	got.Status.SuspectedBudgetLimit = 1
 	got.Status.ObservedGeneration = got.Generation
 	meta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{
 		Type:               "Ready",
@@ -364,23 +369,37 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 	if err := k8sClient.Get(ctx(t), client.ObjectKey{Name: gpuPoolPolicyName}, &refreshed); err != nil {
 		t.Fatalf("re-get NodeHealthPolicy: %v", err)
 	}
-	if refreshed.Status.PoolNodes != 20 || refreshed.Status.QuarantinedNodes != 1 || refreshed.Status.BudgetLimit != 2 {
+	if refreshed.Status.PoolNodes != 20 || refreshed.Status.QuarantinedNodes != 1 ||
+		refreshed.Status.UnhealthyNodes != 1 || refreshed.Status.SuspectedNodes != 0 ||
+		refreshed.Status.BudgetLimit != 2 || refreshed.Status.SuspectedBudgetLimit != 1 {
 		t.Fatalf("unexpected persisted NodeHealthPolicy status: %+v", refreshed.Status)
 	}
 
-	// Boundary values 0 and 100 for budget.maxUnhealthyPercent are accepted.
+	// Boundary values for maxUnhealthyPercent and maxSuspectedPercent (including
+	// fixed suspected cap 0%+min, explicit 100% opt-out, and fixed total + pct suspected).
 	for _, tc := range []struct {
-		name string
-		pct  int64
+		name   string
+		budget map[string]any
 	}{
-		{"policy-budget-0", 0},
-		{"policy-budget-100", 100},
+		{"policy-budget-0", map[string]any{fieldMaxUnhealthyPct: int64(0)}},
+		{"policy-budget-100", map[string]any{fieldMaxUnhealthyPct: int64(100)}},
+		{"policy-budget-suspected-fixed", map[string]any{
+			fieldMaxUnhealthyPct: int64(10), "minAllowed": int64(1),
+			"maxSuspectedPercent": int64(0), "maxSuspectedMin": int64(2),
+		}},
+		{"policy-budget-suspected-share-100", map[string]any{
+			fieldMaxUnhealthyPct: int64(10), "maxSuspectedPercent": int64(100),
+		}},
+		{"policy-budget-fixed-total-pct-suspected", map[string]any{
+			fieldMaxUnhealthyPct: int64(0), "minAllowed": int64(4),
+			"maxSuspectedPercent": int64(5),
+		}},
 	} {
 		u := makeUnstructured(kindNodeHealthPolicy, tc.name, map[string]any{
-			fieldBudget: map[string]any{fieldMaxUnhealthyPct: tc.pct},
+			fieldBudget: tc.budget,
 		})
 		if err := k8sClient.Create(ctx(t), u); err != nil {
-			t.Fatalf("expected budget.maxUnhealthyPercent=%d to succeed, got %v", tc.pct, err)
+			t.Fatalf("expected %s to succeed, got %v", tc.name, err)
 		}
 		delObj := u.DeepCopy()
 		t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), delObj) })
@@ -442,6 +461,22 @@ func TestNodeHealthPolicyCRDValidationAndStatus(t *testing.T) {
 		{
 			name: "budget percent over 100",
 			spec: map[string]any{fieldBudget: map[string]any{fieldMaxUnhealthyPct: int64(101)}},
+		},
+		{
+			name: "suspected budget percent negative",
+			spec: map[string]any{fieldBudget: map[string]any{"maxSuspectedPercent": int64(-1)}},
+		},
+		{
+			name: "suspected budget percent over 100",
+			spec: map[string]any{fieldBudget: map[string]any{"maxSuspectedPercent": int64(101)}},
+		},
+		{
+			name: "suspected budget min negative",
+			spec: map[string]any{fieldBudget: map[string]any{"maxSuspectedPercent": int64(5), "maxSuspectedMin": int64(-1)}},
+		},
+		{
+			name: "suspected budget percent exceeds total percent",
+			spec: map[string]any{fieldBudget: map[string]any{fieldMaxUnhealthyPct: int64(10), "maxSuspectedPercent": int64(20)}},
 		},
 		{
 			name: "priority out of range",

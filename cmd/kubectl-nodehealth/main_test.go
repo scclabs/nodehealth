@@ -57,9 +57,12 @@ func TestKubectlPluginStatusVerifyExemptReportAndVersion(t *testing.T) {
 		Name: testPolicyH100,
 		Spec: nhv1alpha1.NodeHealthPolicySpec{Priority: 100},
 		Status: nhv1alpha1.NodeHealthPolicyStatus{
-			PoolNodes:        16,
-			QuarantinedNodes: 1,
-			BudgetLimit:      2,
+			PoolNodes:            16,
+			QuarantinedNodes:     1,
+			UnhealthyNodes:       1,
+			SuspectedNodes:       0,
+			BudgetLimit:          2,
+			SuspectedBudgetLimit: 1,
 			Conditions: []metav1.Condition{{
 				Type:   "Ready",
 				Status: metav1.ConditionTrue,
@@ -119,7 +122,10 @@ func TestKubectlPluginStatusVerifyExemptReportAndVersion(t *testing.T) {
 			t.Fatalf("status failed: %v", err)
 		}
 		got := out.String()
-		for _, want := range []string{testPolicyH100, testNodeGPU01, "unhealthy", "GPUXidError=True", "Drained"} {
+		wantTokens := []string{
+			testPolicyH100, "SUSPECTED_LIMIT", testNodeGPU01, "unhealthy", "GPUXidError=True", "Drained",
+		}
+		for _, want := range wantTokens {
 			if !strings.Contains(got, want) {
 				t.Fatalf("status output missing %q:\n%s", want, got)
 			}
@@ -196,9 +202,12 @@ func TestKubectlPluginInterspersedJSONLongNameAndWatchRetry(t *testing.T) {
 		Name: testPolicyH100,
 		Spec: nhv1alpha1.NodeHealthPolicySpec{Priority: 100},
 		Status: nhv1alpha1.NodeHealthPolicyStatus{
-			PoolNodes:        16,
-			QuarantinedNodes: 1,
-			BudgetLimit:      2,
+			PoolNodes:            16,
+			QuarantinedNodes:     1,
+			UnhealthyNodes:       1,
+			SuspectedNodes:       0,
+			BudgetLimit:          2,
+			SuspectedBudgetLimit: 1,
 			Conditions: []metav1.Condition{{
 				Type:   "Ready",
 				Status: metav1.ConditionTrue,
@@ -247,7 +256,8 @@ func TestKubectlPluginInterspersedJSONLongNameAndWatchRetry(t *testing.T) {
 		if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
 			t.Fatalf("unmarshal status json: %v\n%s", err, out.String())
 		}
-		if len(decoded.Policies) != 1 || len(decoded.Nodes) != 1 || decoded.Nodes[0].Node != testNodeGPU01 {
+		if len(decoded.Policies) != 1 || decoded.Policies[0].SuspectedBudgetLimit != 1 ||
+			len(decoded.Nodes) != 1 || decoded.Nodes[0].Node != testNodeGPU01 {
 			t.Fatalf("unexpected status json output: %+v", decoded)
 		}
 	})

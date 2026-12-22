@@ -80,6 +80,7 @@ func NewPolicyStore(defaults ResolvedPolicy, defaultTracker *PoolTracker) *Polic
 		)
 	}
 	defaultTracker.SetBudgetParams(defaults.Budget.MaxUnhealthyPercent, defaults.Budget.MinAllowed)
+	defaultTracker.SetSuspectedBudgetParams(defaults.Budget.effectiveMaxSuspectedPercent(), defaults.Budget.MaxSuspectedMin)
 	defaults.Budget.Tracker = defaultTracker
 	defaults.PolicyName = ""
 	s := &PolicyStore{
@@ -705,16 +706,45 @@ func (s *PolicyStore) ResolveForNode(node *corev1.Node) (ResolvedPolicy, bool) {
 	return s.defaults, matchesDefault
 }
 
+// PoolDetailedStats reports point-in-time node counts and budget limits for a
+// single managed pool.
+type PoolDetailedStats struct {
+	PoolNodes            int
+	Quarantined          int
+	Unhealthy            int
+	Suspected            int
+	BudgetLimit          int
+	SuspectedBudgetLimit int
+	SuspectedCapped      bool
+}
+
 // PolicyPoolStats returns the current pool node count, quarantined node count,
 // and quarantine budget limit for a named NodeHealthPolicy in lock-free O(1).
 func (s *PolicyStore) PolicyPoolStats(policyName string) (poolNodes, quarantined, budgetLimit int) {
+	stats := s.PolicyPoolDetailedStats(policyName)
+	return stats.PoolNodes, stats.Quarantined, stats.BudgetLimit
+}
+
+// PolicyPoolDetailedStats returns the full pool node, taint breakdown, and
+// total/suspected budget limits for a named NodeHealthPolicy in lock-free O(1).
+func (s *PolicyStore) PolicyPoolDetailedStats(policyName string) PoolDetailedStats {
 	snap := s.loadSnap()
 	cp, ok := snap.byName[policyName]
 	if !ok {
-		return 0, 0, 0
+		return PoolDetailedStats{}
 	}
 	total, limit := cp.tracker.PoolCapacity()
-	return total, cp.tracker.PoolQuarantinedCount(), limit
+	suspectedLimit, capped := cp.tracker.SuspectedBudgetCapacity()
+	unhealthy, suspected := cp.tracker.QuarantinedNodeCounts()
+	return PoolDetailedStats{
+		PoolNodes:            total,
+		Quarantined:          cp.tracker.PoolQuarantinedCount(),
+		Unhealthy:            unhealthy,
+		Suspected:            suspected,
+		BudgetLimit:          limit,
+		SuspectedBudgetLimit: suspectedLimit,
+		SuspectedCapped:      capped,
+	}
 }
 
 // HasPolicy reports whether a compiled NodeHealthPolicy with name is loaded.
@@ -854,36 +884,42 @@ func (s *PolicyStore) PoolSnapshots() []metrics.PoolSnapshot {
 	snap := s.loadSnap()
 	if len(snap.policies) == 0 {
 		total, limit := s.defaultTracker.PoolCapacity()
+		suspectedLimit, _ := s.defaultTracker.SuspectedBudgetCapacity()
 		unhealthy, suspected := s.defaultTracker.QuarantinedNodeCounts()
 		return []metrics.PoolSnapshot{{
-			Pool:        defaultPoolLabel,
-			TotalNodes:  total,
-			BudgetLimit: limit,
-			Unhealthy:   unhealthy,
-			Suspected:   suspected,
+			Pool:                 defaultPoolLabel,
+			TotalNodes:           total,
+			BudgetLimit:          limit,
+			SuspectedBudgetLimit: suspectedLimit,
+			Unhealthy:            unhealthy,
+			Suspected:            suspected,
 		}}
 	}
 	out := make([]metrics.PoolSnapshot, 0, len(snap.policies)+1)
 	for _, cp := range snap.policies {
 		total, limit := cp.tracker.PoolCapacity()
+		suspectedLimit, _ := cp.tracker.SuspectedBudgetCapacity()
 		unhealthy, suspected := cp.tracker.QuarantinedNodeCounts()
 		out = append(out, metrics.PoolSnapshot{
-			Pool:        cp.name,
-			TotalNodes:  total,
-			BudgetLimit: limit,
-			Unhealthy:   unhealthy,
-			Suspected:   suspected,
+			Pool:                 cp.name,
+			TotalNodes:           total,
+			BudgetLimit:          limit,
+			SuspectedBudgetLimit: suspectedLimit,
+			Unhealthy:            unhealthy,
+			Suspected:            suspected,
 		})
 	}
 	if s.defaultTracker.PoolSize() > 0 {
 		total, limit := s.defaultTracker.PoolCapacity()
+		suspectedLimit, _ := s.defaultTracker.SuspectedBudgetCapacity()
 		unhealthy, suspected := s.defaultTracker.QuarantinedNodeCounts()
 		out = append(out, metrics.PoolSnapshot{
-			Pool:        defaultPoolLabel,
-			TotalNodes:  total,
-			BudgetLimit: limit,
-			Unhealthy:   unhealthy,
-			Suspected:   suspected,
+			Pool:                 defaultPoolLabel,
+			TotalNodes:           total,
+			BudgetLimit:          limit,
+			SuspectedBudgetLimit: suspectedLimit,
+			Unhealthy:            unhealthy,
+			Suspected:            suspected,
 		})
 	}
 	return out

@@ -57,6 +57,11 @@ func computeNodeBits(node *corev1.Node, unhealthyKey, suspectedKey string) uint8
 	return bits
 }
 
+type budgetReservation struct {
+	expiresAt time.Time
+	tier      QuarantineTier
+}
+
 // PoolTracker maintains an O(1) in-memory view of pool membership, quarantined
 // nodes, and short-lived optimistic reservations using a compact single-map
 // uint8 bitmap so QuarantineBudget checks and Prometheus scrapes never perform
@@ -71,6 +76,8 @@ type PoolTracker struct {
 
 	maxUnhealthyPercent atomic.Int64
 	minAllowed          atomic.Int64
+	maxSuspectedPercent atomic.Int64
+	maxSuspectedMin     atomic.Int64
 	poolCount           atomic.Int64
 	quarantinedCount    atomic.Int64
 	unhealthyCount      atomic.Int64
@@ -82,7 +89,7 @@ type PoolTracker struct {
 	nQuarantined int64
 	nUnhealthy   int64
 	nSuspected   int64
-	reservations map[string]time.Time
+	reservations map[string]budgetReservation
 }
 
 // NewPoolTracker constructs a PoolTracker for the given pool selector and taint keys.
@@ -94,10 +101,12 @@ func NewPoolTracker(poolSelector labels.Selector, unhealthyKey, suspectedKey str
 		reservationTTL:    defaultReservationTTL,
 		nowFn:             time.Now,
 		nodes:             make(map[string]uint8),
-		reservations:      make(map[string]time.Time),
+		reservations:      make(map[string]budgetReservation),
 	}
 	t.maxUnhealthyPercent.Store(5)
 	t.minAllowed.Store(1)
+	t.maxSuspectedPercent.Store(-1)
+	t.maxSuspectedMin.Store(0)
 	return t
 }
 
@@ -105,6 +114,14 @@ func NewPoolTracker(poolSelector labels.Selector, unhealthyKey, suspectedKey str
 func (t *PoolTracker) SetBudgetParams(maxPercent, minAllowed int) {
 	t.maxUnhealthyPercent.Store(int64(maxPercent))
 	t.minAllowed.Store(int64(minAllowed))
+}
+
+// SetSuspectedBudgetParams configures the optional suspected sub-budget parameters
+// used by PoolSnapshots and PolicyPoolDetailedStats. A negative maxSuspectedPercent
+// disables the separate suspected sub-cap.
+func (t *PoolTracker) SetSuspectedBudgetParams(maxSuspectedPercent, maxSuspectedMin int) {
+	t.maxSuspectedPercent.Store(int64(maxSuspectedPercent))
+	t.maxSuspectedMin.Store(int64(maxSuspectedMin))
 }
 
 // OnAdd implements toolscache.ResourceEventHandler.
@@ -304,30 +321,64 @@ func (t *PoolTracker) PoolCapacity() (totalNodes, budgetLimit int) {
 	return total, allowed
 }
 
+// SuspectedBudgetCapacity returns the effective maximum number of suspected
+// nodes allowed in this pool and whether a separate suspected sub-cap is active.
+func (t *PoolTracker) SuspectedBudgetCapacity() (suspectedLimit int, capped bool) {
+	total, limit := t.PoolCapacity()
+	maxSuspPct := int(t.maxSuspectedPercent.Load())
+	if total == 0 {
+		return 0, maxSuspPct >= 0
+	}
+	return SuspectedBudgetLimit(total, limit, maxSuspPct, int(t.maxSuspectedMin.Load()))
+}
+
 // PoolSnapshots implements metrics.PoolBreakdownProvider in lock-free O(1).
 func (t *PoolTracker) PoolSnapshots() []metrics.PoolSnapshot {
 	total, limit := t.PoolCapacity()
+	suspectedLimit, _ := t.SuspectedBudgetCapacity()
 	unhealthy, suspected := t.QuarantinedNodeCounts()
 	return []metrics.PoolSnapshot{{
-		Pool:        defaultPoolLabel,
-		TotalNodes:  total,
-		BudgetLimit: limit,
-		Unhealthy:   unhealthy,
-		Suspected:   suspected,
+		Pool:                 defaultPoolLabel,
+		TotalNodes:           total,
+		BudgetLimit:          limit,
+		SuspectedBudgetLimit: suspectedLimit,
+		Unhealthy:            unhealthy,
+		Suspected:            suspected,
 	}}
 }
 
 // Reserve checks the blast-radius budget in O(1) and atomically records an
-// optimistic reservation for targetNode if allowed.
+// optimistic high-priority unhealthy reservation for targetNode if allowed.
 func (t *PoolTracker) Reserve(targetNode *corev1.Node, maxUnhealthyPercent, minAllowed int) (bool, string) {
+	return t.ReserveFor(targetNode, QuarantineTierUnhealthy, maxUnhealthyPercent, minAllowed, -1, 0)
+}
+
+// ReserveFor checks the pool's total quarantine budget (and optional suspected
+// sub-cap when tier is QuarantineTierSuspected) in O(1) and atomically records
+// a tier-tagged optimistic reservation for targetNode if allowed.
+func (t *PoolTracker) ReserveFor(
+	targetNode *corev1.Node,
+	tier QuarantineTier,
+	maxUnhealthyPercent, minAllowed, maxSuspectedPercent, maxSuspectedMin int,
+) (bool, string) {
+	ok, _, reason := t.reserveWithScope(
+		targetNode, tier, maxUnhealthyPercent, minAllowed, maxSuspectedPercent, maxSuspectedMin)
+	return ok, reason
+}
+
+func (t *PoolTracker) reserveWithScope(
+	targetNode *corev1.Node,
+	tier QuarantineTier,
+	maxUnhealthyPercent, minAllowed, maxSuspectedPercent, maxSuspectedMin int,
+) (bool, string, string) {
 	if targetNode == nil {
-		return false, "target node is nil"
+		return false, budgetBlockScopeTotal, "target node is nil"
 	}
 	if HasTaint(targetNode, t.unhealthyTaintKey) || HasTaint(targetNode, t.suspectedTaintKey) {
-		return true, ""
+		return true, "", ""
 	}
 	if t.poolSelector != nil && !t.poolSelector.Matches(labels.Set(targetNode.Labels)) {
-		return false, fmt.Sprintf("node %s does not match pool selector", targetNode.Name)
+		return false, budgetBlockScopeTotal, fmt.Sprintf("node %s does not match pool selector", targetNode.Name)
 	}
 
 	now := t.now()
@@ -341,7 +392,7 @@ func (t *PoolTracker) Reserve(targetNode *corev1.Node, maxUnhealthyPercent, minA
 		total++
 	}
 	if total == 0 {
-		return false, "no nodes in pool"
+		return false, budgetBlockScopeTotal, "no nodes in pool"
 	}
 
 	// If targetNode is already recorded as quarantined in the tracker (e.g. a
@@ -349,35 +400,63 @@ func (t *PoolTracker) Reserve(targetNode *corev1.Node, maxUnhealthyPercent, minA
 	// allow without consuming an additional budget slot.
 	if targetBits&nodeFlagAnyTaint != 0 {
 		delete(t.reservations, targetNode.Name)
-		return true, ""
+		return true, "", ""
 	}
 
-	// Single-pass reservation pruning + non-overlapping count.
+	// Single-pass reservation pruning + non-overlapping total and suspected counts.
 	quarantined := int(t.nQuarantined)
+	suspected := int(t.nSuspected)
 	if len(t.reservations) > 0 {
-		for name, exp := range t.reservations {
-			if !now.Before(exp) {
+		for name, res := range t.reservations {
+			if !now.Before(res.expiresAt) {
 				delete(t.reservations, name)
 				continue
 			}
 			if name == targetNode.Name {
-				// Target already holds a live reservation: refresh TTL and allow.
-				t.reservations[targetNode.Name] = now.Add(t.reservationTTL)
-				return true, ""
+				// Target already holds a live reservation: refresh TTL and upgrade
+				// tier if an L1/confirmed caller supersedes an in-flight suspected
+				// reservation (never downgrade an unhealthy reservation).
+				nextTier := res.tier
+				if tier == QuarantineTierUnhealthy {
+					nextTier = QuarantineTierUnhealthy
+				}
+				t.reservations[targetNode.Name] = budgetReservation{
+					expiresAt: now.Add(t.reservationTTL),
+					tier:      nextTier,
+				}
+				return true, "", ""
 			}
-			if bits := t.nodes[name]; bits&nodeFlagAnyTaint == 0 {
+			bits := t.nodes[name]
+			if bits&nodeFlagAnyTaint == 0 {
 				quarantined++
+			}
+			if res.tier == QuarantineTierSuspected && bits&nodeFlagSuspected == 0 {
+				suspected++
 			}
 		}
 	}
 
 	allowed, pct := BudgetLimit(total, maxUnhealthyPercent, minAllowed)
 	if quarantined >= allowed {
-		return false, fmt.Sprintf("quarantine budget reached: %d/%d pool nodes already quarantined (limit %d, %d%%)",
+		return false, budgetBlockScopeTotal, fmt.Sprintf(
+			"quarantine budget reached: %d/%d pool nodes already quarantined (limit %d, %d%%)",
 			quarantined, total, allowed, pct)
 	}
-	t.reservations[targetNode.Name] = now.Add(t.reservationTTL)
-	return true, ""
+
+	if tier == QuarantineTierSuspected {
+		suspectedLimit, capped := SuspectedBudgetLimit(total, allowed, maxSuspectedPercent, maxSuspectedMin)
+		if capped && suspected >= suspectedLimit {
+			return false, budgetBlockScopeSuspected, fmt.Sprintf(
+				"suspected quarantine budget reached: %d/%d pool nodes already suspected (suspected limit %d, total %d/%d)",
+				suspected, total, suspectedLimit, quarantined, allowed)
+		}
+	}
+
+	t.reservations[targetNode.Name] = budgetReservation{
+		expiresAt: now.Add(t.reservationTTL),
+		tier:      tier,
+	}
+	return true, "", ""
 }
 
 // ReleaseReservation clears an optimistic reservation when a Patch fails or is skipped.

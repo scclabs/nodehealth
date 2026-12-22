@@ -253,6 +253,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 	}
 
 	// Touch labeled metrics so every registered MetricFamily is emitted on Gather.
+	BudgetBlocksByLayerTotal.WithLabelValues("L1", "total").Add(0)
 	DiagnosticsTotal.WithLabelValues("cleared").Add(0)
 	QuarantineActionsTotal.WithLabelValues("L1", "quarantine", "GPUXidError", "false").Add(0)
 	DiagnosticDurationSeconds.WithLabelValues("cleared").Observe(0)
@@ -267,6 +268,7 @@ func TestRegisteredMetricNames(t *testing.T) {
 	reg.MustRegister(
 		BuildInfo,
 		BudgetBlocksTotal,
+		BudgetBlocksByLayerTotal,
 		DiagnosticsTotal,
 		QuarantineActionsTotal,
 		DiagnosticDurationSeconds,
@@ -285,11 +287,12 @@ func TestRegisteredMetricNames(t *testing.T) {
 				budgetLimit:     2,
 				invalidPolicies: 1,
 				snapshots: []PoolSnapshot{{
-					Pool:        "h100-pool",
-					TotalNodes:  10,
-					BudgetLimit: 2,
-					Unhealthy:   1,
-					Suspected:   2,
+					Pool:                 "h100-pool",
+					TotalNodes:           10,
+					BudgetLimit:          2,
+					SuspectedBudgetLimit: 1,
+					Unhealthy:            1,
+					Suspected:            2,
 				}},
 			},
 			ReportStats: &stubReportStats{
@@ -340,8 +343,8 @@ func TestCollectorPerPoolAndReportStatsProvider(t *testing.T) {
 			totalNodes:  40,
 			budgetLimit: 2,
 			snapshots: []PoolSnapshot{
-				{Pool: "h100", TotalNodes: 20, BudgetLimit: 1, Unhealthy: 2, Suspected: 0},
-				{Pool: "a100", TotalNodes: 20, BudgetLimit: 1, Unhealthy: 1, Suspected: 1},
+				{Pool: "h100", TotalNodes: 20, BudgetLimit: 2, SuspectedBudgetLimit: 1, Unhealthy: 2, Suspected: 0},
+				{Pool: "a100", TotalNodes: 20, BudgetLimit: 1, SuspectedBudgetLimit: 1, Unhealthy: 1, Suspected: 1},
 			},
 		},
 		ReportStats: reports,
@@ -389,5 +392,24 @@ func TestCollectorPerPoolAndReportStatsProvider(t *testing.T) {
 	poolLimitMF := byName["nodehealth_pool_budget_limit"]
 	if poolLimitMF == nil || len(poolLimitMF.GetMetric()) != 2 {
 		t.Fatalf("expected 2 nodehealth_pool_budget_limit series, got %v", poolLimitMF)
+	}
+	poolSuspectedLimitMF := byName["nodehealth_pool_suspected_budget_limit"]
+	if poolSuspectedLimitMF == nil || len(poolSuspectedLimitMF.GetMetric()) != 2 {
+		t.Fatalf("expected 2 nodehealth_pool_suspected_budget_limit series, got %v", poolSuspectedLimitMF)
+	}
+}
+
+func TestRecordBudgetBlock(t *testing.T) {
+	beforeTotal := counterValue(t, BudgetBlocksTotal)
+	layerCounter := BudgetBlocksByLayerTotal.WithLabelValues("L2", "suspected")
+	beforeLayer := counterValue(t, layerCounter)
+
+	RecordBudgetBlock("L2", "suspected")
+
+	if delta := counterValue(t, BudgetBlocksTotal) - beforeTotal; delta != 1 {
+		t.Fatalf("BudgetBlocksTotal delta = %v, want 1", delta)
+	}
+	if delta := counterValue(t, layerCounter) - beforeLayer; delta != 1 {
+		t.Fatalf("BudgetBlocksByLayerTotal{L2,suspected} delta = %v, want 1", delta)
 	}
 }

@@ -22,9 +22,10 @@ import (
 )
 
 // BudgetSpec configures the quarantine blast-radius circuit breaker for a node pool.
+// +kubebuilder:validation:XValidation:rule="!has(self.maxSuspectedPercent) || !has(self.maxUnhealthyPercent) || self.maxUnhealthyPercent == 0 || self.maxSuspectedPercent <= self.maxUnhealthyPercent || self.maxSuspectedPercent == 100",message="maxSuspectedPercent must be <= maxUnhealthyPercent (or 100 to share the full pool budget)"
 type BudgetSpec struct {
 	// MaxUnhealthyPercent is the maximum percentage of pool nodes that may be
-	// quarantined simultaneously.
+	// quarantined simultaneously (unhealthy + suspected combined).
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
 	// +optional
@@ -35,6 +36,25 @@ type BudgetSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	MinAllowed *int32 `json:"minAllowed,omitempty"`
+
+	// MaxSuspectedPercent is the optional maximum percentage of pool nodes that
+	// may hold the suspected taint simultaneously, reserving remaining pool
+	// budget headroom for L1/confirmed unhealthy faults. Omit to inherit the
+	// controller default (shared full budget when unset); set 0 with
+	// maxSuspectedMin for an exact fixed suspected node cap, or 100 to
+	// explicitly share the full pool budget.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	MaxSuspectedPercent *int32 `json:"maxSuspectedPercent,omitempty"`
+
+	// MaxSuspectedMin is the floor on the number of suspected nodes allowed when
+	// maxSuspectedPercent is active (or the exact fixed suspected node cap when
+	// maxSuspectedPercent is 0). Clamped to the pool's overall quarantine budget
+	// limit. Defaults to 0 when omitted.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxSuspectedMin *int32 `json:"maxSuspectedMin,omitempty"`
 }
 
 // AggregationSpec configures multi-task aggregation for Suspected NodeReports.
@@ -354,9 +374,22 @@ type NodeHealthPolicyStatus struct {
 	// QuarantinedNodes is the number of pool nodes currently quarantined.
 	QuarantinedNodes int32 `json:"quarantinedNodes,omitempty"`
 
+	// UnhealthyNodes is the number of pool nodes currently holding the permanent
+	// unhealthy taint.
+	UnhealthyNodes int32 `json:"unhealthyNodes,omitempty"`
+
+	// SuspectedNodes is the number of pool nodes currently holding the temporary
+	// suspected taint.
+	SuspectedNodes int32 `json:"suspectedNodes,omitempty"`
+
 	// BudgetLimit is the current maximum number of pool nodes allowed to be
 	// quarantined simultaneously.
 	BudgetLimit int32 `json:"budgetLimit,omitempty"`
+
+	// SuspectedBudgetLimit is the current effective maximum number of pool nodes
+	// allowed to hold the suspected taint simultaneously (equals BudgetLimit when
+	// no separate suspected sub-cap is configured).
+	SuspectedBudgetLimit int32 `json:"suspectedBudgetLimit,omitempty"`
 
 	// ObservedGeneration is the last spec generation reconciled.
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
@@ -372,6 +405,7 @@ type NodeHealthPolicyStatus struct {
 // +kubebuilder:printcolumn:name="PoolNodes",type=integer,JSONPath=`.status.poolNodes`
 // +kubebuilder:printcolumn:name="Quarantined",type=integer,JSONPath=`.status.quarantinedNodes`
 // +kubebuilder:printcolumn:name="BudgetLimit",type=integer,JSONPath=`.status.budgetLimit`
+// +kubebuilder:printcolumn:name="SuspectedLimit",type=integer,JSONPath=`.status.suspectedBudgetLimit`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // NodeHealthPolicy defines per-pool node health isolation and diagnostic rules.

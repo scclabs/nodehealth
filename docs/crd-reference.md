@@ -126,7 +126,7 @@ spec:
 | `autoClearHealthy` | L1 条件全部恢复后是否自动清除永久污点 |
 | `dryRun` | 单池灰度演练开关（为 `true` 时该池仅记录事件/指标不打污点也不建诊断 `Job`；全局 `--dry-run=true` 始终优先不可被覆盖为 `false`） |
 | `drain` | 单池安全驱逐覆盖：`enabled`（开启需受全局 `--enable-drain=true` 安全上限保护）、`timeout`、`skipNamespaces` |
-| `budget` | 独立 `QuarantineBudget`：`maxUnhealthyPercent`（`0`-`100`，`0` 表示严格 `0%`，配合 `minAllowed: 0` 可冻结自动隔离）与 `minAllowed`（`>=0`） |
+| `budget` | 独立 `QuarantineBudget`：`maxUnhealthyPercent`（`0`-`100`，`0` 表示严格 `0%`，配合 `minAllowed: 0` 可冻结自动隔离）、`minAllowed`（`>=0`），以及可选的疑似子上限 `maxSuspectedPercent`（`0`-`100`，限制 `scclabs.dev/node-suspected` 同时占用名额，将剩余总预算预留给 L1/确诊故障；留空继承控制器默认，`0` 配合 `maxSuspectedMin` 可设固定台数封顶，`100` 显式共享全部池预算）与 `maxSuspectedMin`（`>=0`，疑似子上限保底台数，始终被池总预算上限钳位） |
 | `aggregation` | L2 聚合参数：`minDistinctTasks`（`>=1`）、`window`（必须 `> 0`）与 `requireDistinctNamespaces`（可选布尔值，默认 `false`；为 `true` 时，携带 `evidence-source=tenant-pod` 或事件桥接生成的报告按 `taskRef` 命名空间前缀去重计数） |
 | `cooldown` | 防震荡参数：`diagnosticCooldown`（`>=0`）、`flappingWindow`（`>=0`）、`maxDiagnosticsPerWindow`（`>=0`） |
 | `diagnostics` | 诊断套件配置：`defaultProfile`（CRD CEL 准入校验必须存在于 `profiles` 中）与 `profiles`（最多 32 个 `DiagnosticProfile`，`name` 全局唯一） |
@@ -166,7 +166,10 @@ spec:
 | --- | --- |
 | `poolNodes` | 当前由该策略纳管的节点总数 |
 | `quarantinedNodes` | 当前节点池内处于隔离状态的节点数 |
+| `unhealthyNodes` | 当前节点池内带有永久故障污点（`scclabs.dev/node-unhealthy`）的节点数 |
+| `suspectedNodes` | 当前节点池内带有临时疑似污点（`scclabs.dev/node-suspected`）的节点数 |
 | `budgetLimit` | 当前池内允许同时隔离的最大节点数 |
+| `suspectedBudgetLimit` | 当前池内允许同时处于疑似隔离状态的有效最大节点数（未配置疑似子上限时等于 `budgetLimit`） |
 | `observedGeneration` | 最近一次协调处理的 `metadata.generation` |
 | `conditions` | 标准 Kubernetes `Condition` 列表 |
 
@@ -188,8 +191,10 @@ spec:
     - GPUHealthy=False
   conditionHoldDuration: 30s
   budget:
-    maxUnhealthyPercent: 5
+    maxUnhealthyPercent: 10
     minAllowed: 1
+    maxSuspectedPercent: 5
+    maxSuspectedMin: 0
   aggregation:
     minDistinctTasks: 2
     window: 30m

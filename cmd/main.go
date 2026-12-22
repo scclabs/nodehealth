@@ -358,9 +358,17 @@ func main() {
 
 	poolTracker := nodehealth.NewPoolTracker(parsed.poolSel, cfg.unhealthyTaintKey, cfg.suspectedTaintKey)
 	poolTracker.SetBudgetParams(cfg.maxUnhealthyPercent, cfg.maxUnhealthyMin)
+	poolTracker.SetSuspectedBudgetParams(cfg.maxSuspectedPercent, cfg.maxSuspectedMin)
+	var maxSuspectedPct *int
+	if cfg.maxSuspectedPercent >= 0 {
+		v := cfg.maxSuspectedPercent
+		maxSuspectedPct = &v
+	}
 	budget := nodehealth.QuarantineBudget{
 		MaxUnhealthyPercent: cfg.maxUnhealthyPercent,
 		MinAllowed:          cfg.maxUnhealthyMin,
+		MaxSuspectedPercent: maxSuspectedPct,
+		MaxSuspectedMin:     cfg.maxSuspectedMin,
 		PoolSelector:        parsed.poolSel,
 		UnhealthyTaintKey:   cfg.unhealthyTaintKey,
 		SuspectedTaintKey:   cfg.suspectedTaintKey,
@@ -473,6 +481,8 @@ func main() {
 		"shardCount", parsed.shard.Count,
 		"unhealthyConditions", cfg.unhealthyConditions,
 		"maxUnhealthyPercent", cfg.maxUnhealthyPercent,
+		"maxSuspectedPercent", cfg.maxSuspectedPercent,
+		"maxSuspectedMin", cfg.maxSuspectedMin,
 		"minDistinctTasks", cfg.minDistinctTasks,
 		"requireDistinctNamespaces", cfg.requireDistinctNamespaces,
 		"dryRun", cfg.dryRun,

@@ -23,7 +23,7 @@ Helm Chart 默认创建的权限严格区分集群级与命名空间级作用域
 
 ## 爆炸半径熔断与控制面保护
 
-- **强制 `QuarantineBudget` 熔断**：所有自动施加隔离污点的操作（L1 快路与 L2/L3 链路）均必须通过 `QuarantineBudget` 校验（默认池内上限 `5%`，小池保底 `1` 台），严禁绕过熔断器封锁节点；显式配置 `maxUnhealthyPercent: 0` 严格按 `0%` 计算（配合 `minAllowed: 0` 可作为紧急冻结开关，配合 `minAllowed: N` 实现固定台数配额）。
+- **强制 `QuarantineBudget` 熔断与疑似子上限预留**：所有自动施加隔离污点的操作（L1 快路与 L2/L3 链路）均必须通过 `QuarantineBudget` 校验（默认池内上限 `5%`，小池保底 `1` 台），严禁绕过熔断器封锁节点；显式配置 `maxUnhealthyPercent: 0` 严格按 `0%` 计算（配合 `minAllowed: 0` 可作为紧急冻结开关，配合 `minAllowed: N` 实现固定台数配额）。可选配置 `maxSuspectedPercent` / `maxSuspectedMin`（CLI：`--max-suspected-percent` / `--max-suspected-min`）对 L2 `Suspected` 临时污点施加独立子上限（始终受池总预算钳位），防止疑似节点占满全部名额而饿死 L1 确定性硬故障、`Confirmed` 上报与 L3 巡检确诊升级。
 - **O(1) 计数、乐观预留、线性重索引与乐观锁 Patch 防并发覆盖**：`PoolTracker` 通过 Informer 维护 O(1) 节点池与隔离计数，在执行 `Node` `Patch` 前写入并发互斥的乐观预留，消除 Informer 传播延迟导致的并发超额封锁；策略变更触发的重索引与单节点事件通过读写锁线性化，彻底消除重索引覆盖并发污点的竞态；所有对 `Node` 污点与注解的写入均强制采用 `MergeFromWithOptimisticLock` 乐观锁，并发冲突自动重试而非静默覆盖其他控制器的修改。
 - **控制面保护与双污点强校验**：默认拒绝隔离带有 `node-role.kubernetes.io/control-plane` 或 `node-role.kubernetes.io/master` 标签的节点（仅当显式配置 `--allow-control-plane` / `controller.allowControlPlane=true` 时覆盖），启动期强制校验 `unhealthy-taint-key != suspected-taint-key`、合法 `poolSelector` 与非负时长。
 - **双污点严格分层与 Dry-Run 全链路保护**：`scclabs.dev/node-suspected` 仅拦截新调度、严禁触发驱逐；`scclabs.dev/node-unhealthy` 表示确诊硬件故障；开启全局 `--dry-run=true` 或单池 `spec.dryRun=true` 时，L1/L2/L3 与 Safe Drain 全链路均不修改污点、不创建诊断 `Job` 且不驱逐任何 Pod。

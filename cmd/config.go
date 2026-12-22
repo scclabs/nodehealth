@@ -54,6 +54,8 @@ type managerConfig struct {
 	poolSelectorStr                string
 	maxUnhealthyPercent            int
 	maxUnhealthyMin                int
+	maxSuspectedPercent            int
+	maxSuspectedMin                int
 	autoClearHealthy               bool
 	enableAutoVerify               bool
 	allowControlPlane              bool
@@ -159,6 +161,12 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"Maximum percentage of pool nodes that may be automatically quarantined at once (0-100).")
 	fs.IntVar(&cfg.maxUnhealthyMin, "max-unhealthy-min", 1,
 		"Minimum number of quarantined nodes allowed even in small pools.")
+	fs.IntVar(&cfg.maxSuspectedPercent, "max-suspected-percent", -1,
+		"Optional maximum percentage of pool nodes that may hold the suspected taint at once "+
+			"(0-100; -1 disables the separate suspected sub-cap so suspected shares the full pool budget).")
+	fs.IntVar(&cfg.maxSuspectedMin, "max-suspected-min", 0,
+		"Minimum number of suspected nodes allowed when --max-suspected-percent >= 0 "+
+			"(or exact fixed suspected cap when --max-suspected-percent=0; clamped to total budget limit).")
 	fs.BoolVar(&cfg.autoClearHealthy, "auto-clear-healthy", false,
 		"Automatically remove unhealthy-taint-key when deterministic unhealthy conditions clear.")
 	fs.BoolVar(&cfg.enableAutoVerify, "enable-auto-verify", false,
@@ -365,6 +373,23 @@ func validateNumericAndDurationFlags(cfg managerConfig) error {
 	}
 	if cfg.maxUnhealthyMin < 0 {
 		return fmt.Errorf("invalid flag max-unhealthy-min=%d: must be >= 0", cfg.maxUnhealthyMin)
+	}
+	if cfg.maxSuspectedPercent < -1 || cfg.maxSuspectedPercent > 100 {
+		return fmt.Errorf(
+			"invalid flag max-suspected-percent=%d: must be -1 (disabled) or between 0 and 100", cfg.maxSuspectedPercent)
+	}
+	if cfg.maxSuspectedMin < 0 {
+		return fmt.Errorf("invalid flag max-suspected-min=%d: must be >= 0", cfg.maxSuspectedMin)
+	}
+	if cfg.maxSuspectedMin > 0 && cfg.maxSuspectedPercent < 0 {
+		return fmt.Errorf(
+			"invalid flags: max-suspected-min=%d requires max-suspected-percent >= 0", cfg.maxSuspectedMin)
+	}
+	if cfg.maxSuspectedPercent >= 0 && cfg.maxUnhealthyPercent > 0 &&
+		cfg.maxSuspectedPercent > cfg.maxUnhealthyPercent && cfg.maxSuspectedPercent != 100 {
+		return fmt.Errorf(
+			"invalid flag max-suspected-percent=%d: must be <= max-unhealthy-percent (%d) or 100",
+			cfg.maxSuspectedPercent, cfg.maxUnhealthyPercent)
 	}
 	unhealthyKey := strings.TrimSpace(cfg.unhealthyTaintKey)
 	suspectedKey := strings.TrimSpace(cfg.suspectedTaintKey)

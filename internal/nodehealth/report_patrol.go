@@ -149,12 +149,12 @@ func (r *NodeReportReconciler) escalatePatrolFailure(
 	job *batchv1.Job,
 	now time.Time,
 ) (ctrl.Result, error) {
-	ok, budgetReason, err := eff.Budget.CanQuarantine(node)
+	ok, scope, budgetReason, err := eff.Budget.canQuarantineWithScope(node, QuarantineTierUnhealthy)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if !ok {
-		metrics.BudgetBlocksTotal.Inc()
+		metrics.RecordBudgetBlock("L3", scope)
 		report.Status.Phase = nhv1alpha1.ReportPhaseBlockedByBudget
 		report.Status.Message = budgetReason
 		r.setReadyCondition(report, metav1.ConditionFalse, "BlockedByBudget", budgetReason)
