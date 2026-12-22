@@ -425,7 +425,7 @@ func TestEventBridgeActiveCapAndTerminalReingestion(t *testing.T) {
 			Severity: nhv1alpha1.SeveritySuspected,
 			Action:   nhv1alpha1.ActionReport,
 			TaskRef:  "ml/task-1",
-			Reason:   "NCCLTimeout",
+			Reason:   testNCCLReason,
 		},
 		Status: nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseCleared},
 	}
@@ -542,8 +542,8 @@ func TestEventBridgeForwardsEvidenceSourceAndIgnoresPatrolCap(t *testing.T) {
 	evTraining := makeTrainingSuspectedEvent("team-a", "t1.ev1", "uid-prov-1", "t1", "gpu-prov-01",
 		"node=gpu-prov-01 source=training reason=PreflightHardwareFault: gpu missing", now)
 	evTraining.Annotations = map[string]string{
-		trainingEvidenceSourceAnnotation: "tenant-pod\n",
-		"unrelated.io/noise":             "drop-me",
+		legacyTrainingEvidenceSourceAnnotation: "tenant-pod\n",
+		"unrelated.io/noise":                   "drop-me",
 	}
 
 	evGeneric := makeTrainingSuspectedEvent("team-b", "t2.ev2", "uid-prov-2", "t2", "gpu-prov-01",
@@ -558,8 +558,8 @@ func TestEventBridgeForwardsEvidenceSourceAndIgnoresPatrolCap(t *testing.T) {
 		t.Fatalf("TransformEventForCache: %v", err)
 	}
 	trEv := trObj.(*eventsv1.Event)
-	if trEv.Annotations[trainingEvidenceSourceAnnotation] != "tenant-pod\n" {
-		t.Fatalf("expected TransformEventForCache to preserve %s, got %+v", trainingEvidenceSourceAnnotation, trEv.Annotations)
+	if trEv.Annotations[legacyTrainingEvidenceSourceAnnotation] != "tenant-pod\n" {
+		t.Fatalf("expected TransformEventForCache to preserve %s, got %+v", legacyTrainingEvidenceSourceAnnotation, trEv.Annotations)
 	}
 	if _, exists := trEv.Annotations["unrelated.io/noise"]; exists {
 		t.Fatalf("expected TransformEventForCache to strip unrelated annotation, got %+v", trEv.Annotations)
@@ -608,7 +608,7 @@ func TestEventBridgeForwardsEvidenceSourceAndIgnoresPatrolCap(t *testing.T) {
 	if len(byTask) != 2 {
 		t.Fatalf("expected 2 bridged NodeReports despite 5 active Patrol reports, got %d", len(byTask))
 	}
-	if got := byTask["team-a/t1"].Annotations[EvidenceSourceAnnotation]; got != "tenant-pod" {
+	if got := byTask["team-a/t1"].Annotations[EvidenceSourceAnnotation]; got != evidenceSourceTenantPod {
 		t.Fatalf("team-a/t1 evidence-source = %q, want tenant-pod", got)
 	}
 	if got := byTask["team-b/t2"].Annotations[EvidenceSourceAnnotation]; got != testCustomAgent {

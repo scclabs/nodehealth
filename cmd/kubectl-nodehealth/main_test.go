@@ -52,6 +52,7 @@ const (
 	watchTimeout10 = "10s"
 	testNodeGPU03  = "gpu-03"
 	testPolicyH100 = "h100-pool"
+	outputJSON     = "json"
 )
 
 func TestKubectlPluginStatusVerifyExemptReportAndVersion(t *testing.T) {
@@ -254,7 +255,8 @@ func TestKubectlPluginInterspersedJSONLongNameAndWatchRetry(t *testing.T) {
 
 	t.Run("status supports -o json and -l label selector", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
-		if err := run(context.Background(), []string{cmdStatus, "-o", "json"}, factory, &out, &errBuf, nowFn); err != nil {
+		statusJSONArgs := []string{cmdStatus, "-o", outputJSON}
+		if err := run(context.Background(), statusJSONArgs, factory, &out, &errBuf, nowFn); err != nil {
 			t.Fatalf("status -o json failed: %v", err)
 		}
 		var decoded statusOutput
@@ -429,7 +431,7 @@ func TestKubectlPluginRetryAndInconclusiveWatch(t *testing.T) {
 		retryFactory := func(_, _ string) (client.Client, error) { return retryClient, nil }
 
 		var out, errBuf bytes.Buffer
-		if err := run(context.Background(), []string{cmdStatus, "-o", "json"},
+		if err := run(context.Background(), []string{cmdStatus, "-o", outputJSON},
 			retryFactory, &out, &errBuf, nowFn); err != nil {
 			t.Fatalf("status json failed: %v", err)
 		}
@@ -486,4 +488,78 @@ func TestKubectlPluginRetryAndInconclusiveWatch(t *testing.T) {
 			t.Fatalf("expected Inconclusive error, got: %v", err)
 		}
 	})
+}
+
+func TestKubectlPluginStandbyRetryGuardAndExemptValidation(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	standbyNode := &corev1.Node{
+		Name: "gpu-standby-01",
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{
+				Key:    nodehealth.DefaultStandbyTaintKey,
+				Value:  nodehealth.TaintValueTrue,
+				Effect: corev1.TaintEffectNoSchedule,
+			}},
+		},
+	}
+	reservedNode := &corev1.Node{
+		Name: "gpu-reserved-01",
+		Annotations: map[string]string{
+			nodehealth.ReservedUntilAnnotation: "2026-12-22T12:10:00Z",
+		},
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{
+				Key:    nodehealth.DefaultReservedTaintKey,
+				Value:  "deadbeef01234567",
+				Effect: corev1.TaintEffectNoSchedule,
+			}},
+		},
+	}
+	healthyNode := &corev1.Node{Name: testNodeGPU02}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(buildScheme()).
+		WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+		WithObjects(standbyNode, reservedNode, healthyNode).
+		Build()
+	f := func(_, _ string) (client.Client, error) { return cl, nil }
+
+	var out, errBuf bytes.Buffer
+	if err := run(context.Background(), []string{cmdStatus, "-o", outputJSON}, f, &out, &errBuf, nowFn); err != nil {
+		t.Fatalf("status json failed: %v", err)
+	}
+	var decoded statusOutput
+	if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
+		t.Fatalf("unmarshal status json: %v", err)
+	}
+	var sawStandby, sawReserved bool
+	for _, n := range decoded.Nodes {
+		if n.Node == "gpu-standby-01" && n.State == "standby" {
+			sawStandby = true
+		}
+		if n.Node == "gpu-reserved-01" && n.State == "reserved" &&
+			n.ReservedFor == "deadbeef01234567" && n.ReservedUntil == "2026-12-22T12:10:00Z" {
+			sawReserved = true
+		}
+	}
+	if !sawStandby || !sawReserved {
+		t.Fatalf("expected standby and reserved nodes in status output, got %+v", decoded.Nodes)
+	}
+
+	// Retry on healthy node fails without --force, succeeds with --force.
+	out.Reset()
+	if err := run(context.Background(), []string{cmdRetry, testNodeGPU02}, f, &out, &errBuf, nowFn); err == nil {
+		t.Fatal("expected retry to reject healthy node without --force")
+	}
+	retryForceArgs := []string{cmdRetry, "--force", testNodeGPU02}
+	if err := run(context.Background(), retryForceArgs, f, &out, &errBuf, nowFn); err != nil {
+		t.Fatalf("expected retry --force to succeed, got: %v", err)
+	}
+
+	// Exempt rejects invalid DNS-1123 node name.
+	if err := run(context.Background(), []string{cmdExempt, "INVALID_NODE!"}, f, &out, &errBuf, nowFn); err == nil {
+		t.Fatal("expected exempt to reject invalid node name")
+	}
 }

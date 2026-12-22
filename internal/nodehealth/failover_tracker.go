@@ -18,12 +18,15 @@ package nodehealth
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
 )
+
+const victimPruneMinEntries = 256
 
 // NodeVictimEntry records the primary workload failover identity currently running on,
 // or recently abnormally departed from, a Kubernetes Node.
@@ -46,10 +49,13 @@ type trackedPodInfo struct {
 // even if the workload controller deleted its Pods before nodehealth confirmed the fault.
 type NodeVictimTracker struct {
 	mu                   sync.RWMutex
+	shardID              atomic.Int64
+	shardCount           atomic.Int64
 	targetResources      []string
 	stableOwnerLabelKeys []string
 	retentionWindow      time.Duration
 	nowFn                func() time.Time
+	lastPruneAt          time.Time
 
 	// activeTargetPods maps nodeName -> podUID -> trackedPodInfo for non-terminal target Pods.
 	activeTargetPods map[string]map[types.UID]trackedPodInfo
@@ -73,7 +79,7 @@ func NewNodeVictimTracker(targetResources, stableOwnerLabelKeys []string, retent
 	if retentionWindow <= 0 {
 		retentionWindow = DefaultFailoverVictimRetention
 	}
-	return &NodeVictimTracker{
+	t := &NodeVictimTracker{
 		targetResources:      targetResources,
 		stableOwnerLabelKeys: stableOwnerLabelKeys,
 		retentionWindow:      retentionWindow,
@@ -82,6 +88,44 @@ func NewNodeVictimTracker(targetResources, stableOwnerLabelKeys []string, retent
 		activeWorkloadPods:   make(map[string]map[types.UID]struct{}),
 		podToNode:            make(map[types.UID]string),
 		lastVictimByNode:     make(map[string]NodeVictimEntry),
+	}
+	t.shardCount.Store(1)
+	return t
+}
+
+// SetShard configures deterministic hash sharding so the tracker only retains
+// workload Pod state for Nodes owned by this shard.
+func (t *NodeVictimTracker) SetShard(shard ShardConfig) {
+	if shard.Count <= 0 {
+		shard = ShardConfig{ID: 0, Count: 1}
+	}
+	t.shardID.Store(int64(shard.ID))
+	t.shardCount.Store(int64(shard.Count))
+}
+
+func (t *NodeVictimTracker) ownsNode(nodeName string) bool {
+	if nodeName == "" {
+		return false
+	}
+	count := int(t.shardCount.Load())
+	if count <= 1 {
+		return true
+	}
+	return int(fnv32a(nodeName)%uint32(count)) == int(t.shardID.Load())
+}
+
+// NodeDeleteHandler returns a ResourceEventHandler suitable for attaching to
+// the Node informer so deleted Nodes immediately release all cached victim state.
+func (t *NodeVictimTracker) NodeDeleteHandler() toolscache.ResourceEventHandler {
+	return toolscache.ResourceEventHandlerFuncs{
+		DeleteFunc: func(obj any) {
+			if tomb, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+				obj = tomb.Obj
+			}
+			if node, ok := obj.(*corev1.Node); ok && node != nil {
+				t.DeleteNode(node.Name)
+			}
+		},
 	}
 }
 
@@ -115,8 +159,20 @@ func (t *NodeVictimTracker) ObservePod(pod *corev1.Pod) {
 		return
 	}
 	nodeName := pod.Spec.NodeName
+	if nodeName != "" && !t.ownsNode(nodeName) {
+		nodeName = ""
+	}
 	isDiagnostic := pod.Labels[ManagedByLabel] == ManagedByValue
 	isDaemon := IsDaemonSetPod(pod)
+
+	// Lock-free/RLock fast-path for steady-state non-terminal Pod status updates
+	// where node assignment, resource units, and failover eligibility are unchanged.
+	if nodeName != "" && pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
+		if t.isUnchangedActivePod(pod, nodeName, isDiagnostic, isDaemon) {
+			return
+		}
+	}
+
 	ownerID := ""
 	var units int64
 	if !isDiagnostic && !isDaemon {
@@ -149,6 +205,7 @@ func (t *NodeVictimTracker) ObservePod(pod *corev1.Pod) {
 		}
 		t.removePodFromNodeLocked(nodeName, pod.UID, false, now)
 		delete(t.podToNode, pod.UID)
+		t.maybePruneExpiredVictimsLocked(now)
 	default:
 		t.podToNode[pod.UID] = nodeName
 		if !isDiagnostic && !isDaemon {
@@ -186,6 +243,35 @@ func (t *NodeVictimTracker) ObservePod(pod *corev1.Pod) {
 	}
 }
 
+func (t *NodeVictimTracker) isUnchangedActivePod(pod *corev1.Pod, nodeName string, isDiagnostic, isDaemon bool) bool {
+	t.mu.RLock()
+	prevNode, tracked := t.podToNode[pod.UID]
+	if !tracked || prevNode != nodeName {
+		t.mu.RUnlock()
+		return false
+	}
+	if isDiagnostic || isDaemon {
+		_, inWorkload := t.activeWorkloadPods[nodeName][pod.UID]
+		_, inTarget := t.activeTargetPods[nodeName][pod.UID]
+		t.mu.RUnlock()
+		return !inWorkload && !inTarget
+	}
+	_, inWorkload := t.activeWorkloadPods[nodeName][pod.UID]
+	prevInfo, inTarget := t.activeTargetPods[nodeName][pod.UID]
+	t.mu.RUnlock()
+	if !inWorkload {
+		return false
+	}
+	units := PodTargetResourceUnits(pod, t.targetResources)
+	if units <= 0 {
+		return !inTarget
+	}
+	if !inTarget || prevInfo.units != units {
+		return false
+	}
+	return DeriveFailoverID(pod, t.stableOwnerLabelKeys) == prevInfo.ownerID
+}
+
 // DeletePod removes pod from active maps; abnormal (non-Succeeded) departures retain the last winner
 // for retentionWindow so failover still resolves the affected workload.
 func (t *NodeVictimTracker) DeletePod(pod *corev1.Pod) {
@@ -204,6 +290,9 @@ func (t *NodeVictimTracker) DeletePod(pod *corev1.Pod) {
 	if nodeName == "" {
 		return
 	}
+	if !t.ownsNode(nodeName) {
+		return
+	}
 	succeeded := pod.Status.Phase == corev1.PodSucceeded
 	if !succeeded && pod.Labels[ManagedByLabel] != ManagedByValue && !IsDaemonSetPod(pod) {
 		if units := PodTargetResourceUnits(pod, t.targetResources); units > 0 {
@@ -213,6 +302,22 @@ func (t *NodeVictimTracker) DeletePod(pod *corev1.Pod) {
 		}
 	}
 	t.removePodFromNodeLocked(nodeName, pod.UID, succeeded, now)
+	t.maybePruneExpiredVictimsLocked(now)
+}
+
+func (t *NodeVictimTracker) maybePruneExpiredVictimsLocked(now time.Time) {
+	if len(t.lastVictimByNode) < victimPruneMinEntries {
+		return
+	}
+	if !t.lastPruneAt.IsZero() && now.Sub(t.lastPruneAt) < t.retentionWindow/2 {
+		return
+	}
+	t.lastPruneAt = now
+	for n, entry := range t.lastVictimByNode {
+		if !entry.DepartedAt.IsZero() && now.Sub(entry.DepartedAt) > t.retentionWindow {
+			delete(t.lastVictimByNode, n)
+		}
+	}
 }
 
 // DeleteNode clears all cached state for a deleted Node to prevent memory leaks.

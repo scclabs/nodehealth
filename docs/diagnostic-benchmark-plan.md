@@ -56,8 +56,7 @@ flowchart TB
 对照当前仓库实现，方案设计严格受以下硬边界约束：
 
 1. **退出码与日志指标采集契约**（见 `internal/nodehealth/diagnostic_job.go`）：
-   - 当 Job 退出码非 0（`JobFailed`）时，控制器直接判定 `DiagnosticFailed` 并**跳过 Pod 日志指标解析**（`NodeReport.status.metrics` 为空）。
-   - **落地要求**：诊断编排器必须采用 **Collect-All, Emit-JSON, Exit-0** 策略——各子测试独立带 `timeout` 执行；子项失败时发射明确失败指标（如 `dcgm_diag_pass=0`、`rdma_min_bw_gbps=0`）并继续完成其余子项，最后 `exit 0` 交由控制器按 `metricRules` 精确判定并完整回写全部指标与失败明细；仅在环境致命损坏（无法拉起任何测试/参数非法）时 `exit 1`。
+   - 控制器在 Job 失败或执行超时时已支持 Best-Effort 采集已输出的部分指标写入 `NodeReport.status.metrics`，但为确保所有子测试完整执行并由 `metricRules` 精确给出全维失败明细，诊断编排器仍采用 **Collect-All, Emit-JSON, Exit-0** 策略——各子测试独立带 `timeout` 执行；子项失败时发射明确失败指标（如 `dcgm_diag_pass=0`、`rdma_min_bw_gbps=0`）并继续完成其余子项，最后 `exit 0` 交由控制器按 `metricRules` 精确判定并完整回写全部指标与失败明细；仅在环境致命损坏（无法拉起任何测试/参数非法）时 `exit 1`。
 2. **指标数量与字段上限**（见 `internal/nodehealth/measure.go` 与 `api/v1alpha1/nodehealthpolicy_types.go`）：
    - 单次诊断日志最多保留最后 **`64`** 条 JSON Marker（`maxParsedMetrics = 64`）；
    - 单个 `DiagnosticProfile.metricRules` 最多 **`16`** 条（CRD `MaxItems=16`）；

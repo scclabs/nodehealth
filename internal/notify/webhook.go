@@ -93,6 +93,7 @@ const (
 	EventNodeRecovered             = "NodeRecovered"
 	EventNodeFlappingDetected      = "NodeFlappingDetected"
 	EventNodeSuspected             = "NodeSuspected"
+	EventStandbyUnavailable        = "StandbyUnavailable"
 
 	// Delivery result labels passed to OnSent.
 	ResultSucceeded   = "succeeded"
@@ -119,6 +120,8 @@ var (
 		netip.MustParsePrefix("64:ff9b:1::/48"),     // RFC 8215 NAT64 local-use prefix
 		netip.MustParsePrefix("100::/64"),           // RFC 6666 discard-only
 		netip.MustParsePrefix("2001:db8::/32"),      // RFC 3849 documentation
+		netip.MustParsePrefix("2001::/32"),          // RFC 4380 Teredo tunneling
+		netip.MustParsePrefix("2002::/16"),          // RFC 3056 6to4 tunneling
 		netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IMDSv2 IPv6 endpoint
 	}
 
@@ -141,6 +144,7 @@ func DefaultEvents() []string {
 		EventNodeDrainTimeout,
 		EventNodeRecovered,
 		EventNodeFlappingDetected,
+		EventStandbyUnavailable,
 	}
 }
 
@@ -709,15 +713,25 @@ func validateWebhookURL(rawURL string, allowHTTP bool) error {
 	scheme := strings.ToLower(parsed.Scheme)
 	switch scheme {
 	case "https":
-		return nil
 	case "http":
-		if allowHTTP {
-			return nil
+		if !allowHTTP {
+			return errors.New("webhook URL must use https:// unless AllowHTTP is enabled")
 		}
-		return errors.New("webhook URL must use https:// unless AllowHTTP is enabled")
 	default:
 		return fmt.Errorf("unsupported webhook URL scheme %q", parsed.Scheme)
 	}
+	if host := parsed.Hostname(); host != "" {
+		if ip, err := netip.ParseAddr(host); err == nil {
+			// Always fail fast on universally forbidden literal targets (cloud metadata,
+			// link-local, unspecified, multicast, NAT64/6to4/Teredo, broadcast), even
+			// when AllowPrivateIPs or AllowProxy is enabled. Private/loopback IPs are
+			// additionally enforced by the dialer Control hook at connection time.
+			if err := validateTargetIP(ip, true); err != nil {
+				return fmt.Errorf("invalid webhook target IP: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 // SanitizeURLForLog strips userinfo, query parameters, and fragments from a URL

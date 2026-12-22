@@ -35,6 +35,7 @@ helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
 | [GPU/RDMA 多 Profile 策略示例](docs/integrations/policy-gpu-rdma-example.yaml) | 面向大规模 GPU/RDMA 集群的生产 `NodeHealthPolicy`（覆盖空闲巡检、硬件/RDMA 专项压测与跨命名空间防刷） |
 | [跨节点 RDMA Responder 锚点示例](docs/integrations/rdma-responder-example.yaml) | 面向跨机架 / Leaf-Spine RDMA 压测的无状态 Responder 锚点 `DaemonSet` 与 `Service` 编排示例 |
 | [多维基准诊断落地执行方案](docs/diagnostic-benchmark-plan.md) | 超越 `nccl-tests` 的多维基准（DCGM / `nvbandwidth` / GEMM+SDC / `perftest` / `STREAM` / `fio`）镜像工程与灰度标定方案 |
+| [备机定向补位（Standby Failover）方案](docs/standby-failover-plan.md) | 跨 Workload 零侵入热备节点定向留机、Pod/JobSet 准入容忍注入与修好自动回池机制 |
 
 ## 许可
 

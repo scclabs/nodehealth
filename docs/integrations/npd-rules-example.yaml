@@ -4,9 +4,18 @@
 # Recommended NodeConditions and hold durations for large GPU/RDMA clusters:
 #   - GPUXidError=True           (NPD kmsg, hold 0s)   : fatal Xid / GPU fell off bus
 #   - RDMALinkDown=True          (NPD kmsg, hold 30s)  : mlx5_core / IB port link down
-#   - GPUHealthy=False           (DCGM Watch, hold 30s): NVLink down, ECC row remap failed, PCIe degradation, sustained throttling
+#   - DCGMHealthError=True       (NPD custom, hold 30s): NVLink down, ECC row remap failed, PCIe degradation, DCGM health failure
+#   - GPUHealthy=False           (NVIDIA GPU Operator / DCGM Health Monitor only — inverted polarity!)
 #   - RDMADegraded=True          (NPD custom, hold 2m) : IB/RoCE negotiated rate below spec or surging symbol/rcv errors
 #   - StorageMountUnhealthy=True (NPD custom, hold 2m) : shared training filesystem mount hung / stale handle
+#
+# IMPORTANT POLARITY NOTE:
+#   node-problem-detector "permanent" rules ALWAYS set condition status=False when
+#   healthy (exit 0) and status=True when unhealthy (exit non-zero). Therefore the
+#   NPD custom monitor below publishes `DCGMHealthError` (match with
+#   `DCGMHealthError=True` in NodeHealth) rather than `GPUHealthy`, avoiding
+#   polarity inversion against NodeHealth's default `GPUHealthy=False` rule (which
+#   matches external NVIDIA DCGM health controllers that report healthy=True).
 #
 # Note: NodeHealth is fully decoupled from NPD rule names. If your existing
 # cluster NPD uses custom condition types (for example GPUUnhealthy=True or
@@ -73,9 +82,10 @@ data:
       ]
     }
 
-  # Example custom-plugin monitor for DCGM GPU health watch (GPUHealthy=False).
-  # In production, you may also write GPUHealthy directly via NVIDIA GPU Operator
-  # / DCGM Health Monitor instead of a custom NPD plugin.
+  # Example custom-plugin monitor for DCGM GPU health watch (DCGMHealthError=True).
+  # Add `DCGMHealthError=True` to --unhealthy-conditions or NodeHealthPolicy.spec.unhealthyConditions.
+  # Do NOT bind an NPD permanent rule to `GPUHealthy` when NodeHealth checks `GPUHealthy=False`,
+  # because NPD sets permanent conditions to False when healthy!
   dcgm-health-custom-monitor.json: |
     {
       "plugin": "custom",
@@ -88,7 +98,7 @@ data:
       "source": "dcgm-health-monitor",
       "conditions": [
         {
-          "type": "GPUHealthy",
+          "type": "DCGMHealthError",
           "reason": "DCGMHealthy",
           "message": "DCGM health checks report all GPUs healthy (NVLink, ECC, PCIe, thermal)"
         }
@@ -96,7 +106,7 @@ data:
       "rules": [
         {
           "type": "permanent",
-          "condition": "GPUHealthy",
+          "condition": "DCGMHealthError",
           "reason": "DCGMUnhealthy",
           "path": "/opt/nodehealth-plugins/check_dcgm_health.sh",
           "args": ["--fail-on-nvlink", "--fail-on-ecc-remap", "--fail-on-pcie-degraded"],

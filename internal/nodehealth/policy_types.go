@@ -152,6 +152,7 @@ type compiledPolicy struct {
 	selectorKey string
 	selector    labels.Selector
 	tracker     *PoolTracker
+	prevNodes   []string
 	resolved    ResolvedPolicy
 }
 

@@ -118,10 +118,12 @@ func (r *NodeReportReconciler) reconcileVerify(
 	}
 
 	if !controllerutil.ContainsFinalizer(report, ReportFinalizer) {
+		savedStatus := report.Status.DeepCopy()
 		controllerutil.AddFinalizer(report, ReportFinalizer)
 		if err := r.Update(ctx, report); err != nil {
 			return ctrl.Result{}, err
 		}
+		report.Status = *savedStatus
 	}
 
 	return r.reconcileDiagnosticJob(ctx, report, beforeStatus, node, eff, prof, now)

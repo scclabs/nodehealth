@@ -165,8 +165,17 @@ func DeriveFailoverID(pod *corev1.Pod, stableLabelKeys []string) string {
 }
 
 // DeriveFailoverIDFromTaskRef derives the matching failover ID for a SuspectedNodeFault
-// task reference formatted as "<namespace>/<name>" (e.g. TrainTask events) as a restart-safe fallback.
+// task reference formatted as "<namespace>/<name>" as a restart-safe fallback.
 func DeriveFailoverIDFromTaskRef(taskRef string, stableLabelKeys []string) string {
+	return DeriveFailoverIDFromTaskRefWithKind(taskRef, "", stableLabelKeys)
+}
+
+// DeriveFailoverIDFromTaskRefWithKind derives the matching failover ID for a
+// task reference formatted as "<namespace>/<name>", mapping standard Kubernetes
+// workload Kinds (JobSet, LeaderWorkerSet, RayCluster, Kubeflow jobs, TrainTask)
+// to their corresponding label key in stableLabelKeys before falling back to
+// stableLabelKeys[0].
+func DeriveFailoverIDFromTaskRefWithKind(taskRef, kind string, stableLabelKeys []string) string {
 	ns, name, ok := strings.Cut(strings.TrimSpace(taskRef), "/")
 	ns = strings.TrimSpace(ns)
 	name = strings.TrimSpace(name)
@@ -177,14 +186,36 @@ func DeriveFailoverIDFromTaskRef(taskRef string, stableLabelKeys []string) strin
 	if len(keys) == 0 {
 		keys = DefaultFailoverStableOwnerLabelKeys()
 	}
-	labelKey := DefaultTrainTaskLabelKey
-	if !slices.Contains(keys, DefaultTrainTaskLabelKey) {
-		if len(keys) == 0 || strings.TrimSpace(keys[0]) == "" {
-			return ""
-		}
-		labelKey = strings.TrimSpace(keys[0])
+	labelKey := labelKeyForWorkloadKind(kind, keys)
+	if labelKey == "" {
+		return ""
 	}
 	return ShortFailoverHash(ns + "\x00label:" + labelKey + "\x00" + name)
+}
+
+func labelKeyForWorkloadKind(kind string, keys []string) string {
+	var preferred string
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "jobset":
+		preferred = DefaultJobSetNameLabelKey
+	case "leaderworkerset":
+		preferred = "leaderworkerset.sigs.k8s.io/name"
+	case "raycluster":
+		preferred = "ray.io/cluster"
+	case "pytorchjob", "tfjob", "xgboostjob", "mpijob", "mxjob", "paddlejob":
+		preferred = "training.kubeflow.org/job-name"
+	case "traintask":
+		preferred = DefaultTrainTaskLabelKey
+	}
+	if preferred != "" && slices.Contains(keys, preferred) {
+		return preferred
+	}
+	for _, k := range keys {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 // PodTargetResourceUnits returns the effective total units of targetResources requested by pod.
@@ -257,6 +288,20 @@ func IsDaemonSetPod(pod *corev1.Pod) bool {
 	for i := range pod.OwnerReferences {
 		ref := &pod.OwnerReferences[i]
 		if ref.Controller != nil && *ref.Controller && ref.Kind == ownerKindDaemonSet {
+			return true
+		}
+	}
+	return false
+}
+
+// HasDaemonSetOwner reports whether pod carries any DaemonSet OwnerReference
+// (used conservatively by safe drain so DaemonSet pods are never evicted).
+func HasDaemonSetOwner(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	for i := range pod.OwnerReferences {
+		if pod.OwnerReferences[i].Kind == ownerKindDaemonSet {
 			return true
 		}
 	}

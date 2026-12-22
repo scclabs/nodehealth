@@ -158,8 +158,9 @@ func buildManagerOptions(cfg managerConfig, shardSel labels.Selector, shard node
 	}
 	if cfg.enableFailover {
 		podCacheCfg = cache.ByObject{
-			Transform: nodehealth.NewFailoverPodTransform(
+			Transform: nodehealth.NewShardAwareFailoverPodTransform(
 				cfg.diagnosticNamespace,
+				shard,
 				splitList(cfg.failoverStableOwnerLabels),
 				splitList(cfg.failoverTargetResources),
 			),
@@ -224,6 +225,12 @@ func registerTrackerHandlers(
 				os.Exit(1)
 			}
 		}
+		if victimTracker != nil {
+			if _, err := nodeInformer.AddEventHandler(victimTracker.NodeDeleteHandler()); err != nil {
+				setupLog.Error(err, "Failed to attach NodeVictimTracker delete handler to Node informer")
+				os.Exit(1)
+			}
+		}
 	}
 	if polInformer, err := mgr.GetCache().GetInformer(context.Background(), &nhv1alpha1.NodeHealthPolicy{}); err != nil {
 		setupLog.Error(err, "Failed to register NodeHealthPolicy informer handler")
@@ -271,6 +278,7 @@ func setupControllers(
 			VictimTracker:              victimTracker,
 			NodeIndex:                  failoverNodeIndex,
 			Shard:                      shard,
+			Notifier:                   notifier,
 			UnhealthyTaintKey:          cfg.unhealthyTaintKey,
 			SuspectedTaintKey:          cfg.suspectedTaintKey,
 			StandbyTaintKey:            cfg.standbyTaintKey,
@@ -553,6 +561,7 @@ func main() {
 			splitList(cfg.failoverStableOwnerLabels),
 			cfg.failoverVictimRetention,
 		)
+		victimTracker.SetShard(parsed.shard)
 		failoverNodeIndex = nodehealth.NewFailoverNodeIndex(
 			cfg.unhealthyTaintKey,
 			cfg.suspectedTaintKey,
@@ -561,6 +570,7 @@ func main() {
 			splitList(cfg.failoverMatchNodeLabels),
 			splitList(cfg.failoverTopologyLabels),
 		)
+		failoverNodeIndex.SetShard(parsed.shard)
 	}
 
 	registerTrackerHandlers(mgr, policyStore, reportTracker, victimTracker, failoverNodeIndex)

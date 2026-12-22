@@ -113,6 +113,7 @@
         "apiServerPorts": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 65535 } },
         "apiServerCIDRs": { "type": "array", "items": { "type": "string" } },
         "metricsIngressFrom": { "type": "array", "items": { "type": "object" } },
+        "webhookIngressFrom": { "type": "array", "items": { "type": "object" } },
         "webhookPorts": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 65535 } },
         "webhookCIDRs": { "type": "array", "items": { "type": "string" } },
         "diagnosticPodIsolation": {

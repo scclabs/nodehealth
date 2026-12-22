@@ -29,6 +29,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1280,5 +1281,27 @@ func TestWebhookSecretLimitsCRLFAndLiveMetricsProviders(t *testing.T) {
 	}
 	if n.WebhookCircuitOpen() {
 		t.Fatal("expected WebhookCircuitOpen=false after successful recovery probe")
+	}
+}
+
+func TestV5WebhookTunnelSSRFAndStartupMetadataRejection(t *testing.T) {
+	for _, blocked := range []string{
+		"https://169.254.169.254/latest/meta-data",
+		"https://100.100.100.200/latest/meta-data",
+		"https://[fd00:ec2::254]/latest/meta-data",
+		"https://[2002:a9fe:a9fe::1]/hook",
+		"https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/hook",
+	} {
+		if _, err := NewWebhookNotifier(WebhookConfig{
+			URL:             blocked,
+			AllowPrivateIPs: true,
+			AllowProxy:      true,
+		}); err == nil {
+			t.Fatalf("expected NewWebhookNotifier to reject universally blocked literal IP %q at startup", blocked)
+		}
+	}
+
+	if !slices.Contains(DefaultEvents(), EventStandbyUnavailable) {
+		t.Fatalf("expected %s included in DefaultEvents()", EventStandbyUnavailable)
 	}
 }

@@ -176,6 +176,8 @@ type statusNodeSummary struct {
 	Source             string `json:"source,omitempty"`
 	ManualIntervention string `json:"manualIntervention,omitempty"`
 	DrainState         string `json:"drainState,omitempty"`
+	ReservedFor        string `json:"reservedFor,omitempty"`
+	ReservedUntil      string `json:"reservedUntil,omitempty"`
 	Exempt             bool   `json:"exempt"`
 	QuarantinedAt      string `json:"quarantinedAt,omitempty"`
 }
@@ -196,6 +198,8 @@ func runStatus(ctx context.Context, cl client.Client, args []string, stdout, std
 	shortOut := fs.String("o", "", "Shorthand for --output.")
 	unhealthyKey := fs.String("unhealthy-taint-key", nodehealth.DefaultUnhealthyTaintKey, "Unhealthy taint key.")
 	suspectedKey := fs.String("suspected-taint-key", nodehealth.DefaultSuspectedTaintKey, "Suspected taint key.")
+	standbyKey := fs.String("standby-taint-key", nodehealth.DefaultStandbyTaintKey, "Standby taint key.")
+	reservedKey := fs.String("reserved-taint-key", nodehealth.DefaultReservedTaintKey, "Reserved standby taint key.")
 	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
@@ -223,7 +227,7 @@ func runStatus(ctx context.Context, cl client.Client, args []string, stdout, std
 	if err != nil {
 		return err
 	}
-	nodes, err := collectStatusNodes(ctx, cl, nodeSel, *unhealthyKey, *suspectedKey)
+	nodes, err := collectStatusNodes(ctx, cl, nodeSel, *unhealthyKey, *suspectedKey, *standbyKey, *reservedKey)
 	if err != nil {
 		return err
 	}
@@ -282,7 +286,7 @@ func collectStatusNodes(
 	ctx context.Context,
 	cl client.Client,
 	nodeSel labels.Selector,
-	unhealthyKey, suspectedKey string,
+	unhealthyKey, suspectedKey, standbyKey, reservedKey string,
 ) ([]statusNodeSummary, error) {
 	out := []statusNodeSummary{}
 	var continueToken string
@@ -302,19 +306,28 @@ func collectStatusNodes(
 			n := &nodes.Items[i]
 			isUnhealthy := nodehealth.HasTaint(n, unhealthyKey)
 			isSuspected := nodehealth.HasTaint(n, suspectedKey)
+			isStandby := nodehealth.HasTaint(n, standbyKey)
+			reservedFor, isReserved := nodehealth.TaintValue(n, reservedKey)
 			isExempt := nodehealth.IsExemptNode(n)
 			manualReason := nodehealth.ManualInterventionReason(n)
-			if !isUnhealthy && !isSuspected && !isExempt && manualReason == "" {
+			if !isUnhealthy && !isSuspected && !isStandby && !isReserved && !isExempt && manualReason == "" {
 				continue
 			}
+			var states []string
+			if isUnhealthy {
+				states = append(states, "unhealthy")
+			}
+			if isSuspected {
+				states = append(states, "suspected")
+			}
+			if isReserved {
+				states = append(states, "reserved")
+			} else if isStandby {
+				states = append(states, "standby")
+			}
 			state := "healthy"
-			switch {
-			case isUnhealthy && isSuspected:
-				state = "unhealthy,suspected"
-			case isUnhealthy:
-				state = "unhealthy"
-			case isSuspected:
-				state = "suspected"
+			if len(states) > 0 {
+				state = strings.Join(states, ",")
 			}
 			out = append(out, statusNodeSummary{
 				Node:               n.Name,
@@ -323,6 +336,8 @@ func collectStatusNodes(
 				Source:             n.Annotations[nodehealth.QuarantineSourceAnnotation],
 				ManualIntervention: manualReason,
 				DrainState:         n.Annotations[nodehealth.DrainStateAnnotation],
+				ReservedFor:        reservedFor,
+				ReservedUntil:      n.Annotations[nodehealth.ReservedUntilAnnotation],
 				Exempt:             isExempt,
 				QuarantinedAt:      n.Annotations[nodehealth.QuarantinedAtAnnotation],
 			})
@@ -348,17 +363,20 @@ func renderStatusTable(stdout io.Writer, result statusOutput) {
 	}
 	_ = pw.Flush()
 
-	_, _ = fmt.Fprintln(stdout, "\nQUARANTINED / EXEMPT NODES")
+	_, _ = fmt.Fprintln(stdout, "\nQUARANTINED / STANDBY / EXEMPT NODES")
 	nw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(nw, "NODE\tSTATE\tREASON\tSOURCE\tMANUAL_INTERVENTION\tDRAIN_STATE\tEXEMPT\tQUARANTINED_AT")
+	_, _ = fmt.Fprintln(nw,
+		"NODE\tSTATE\tREASON\tSOURCE\tMANUAL_INTERVENTION\tDRAIN_STATE\tRESERVED_FOR\tRESERVED_UNTIL\tEXEMPT\tQUARANTINED_AT")
 	for _, n := range result.Nodes {
-		_, _ = fmt.Fprintf(nw, "%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
+		_, _ = fmt.Fprintf(nw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
 			n.Node,
 			n.State,
 			dashIfEmpty(n.Reason),
 			dashIfEmpty(n.Source),
 			dashIfEmpty(n.ManualIntervention),
 			dashIfEmpty(n.DrainState),
+			dashIfEmpty(n.ReservedFor),
+			dashIfEmpty(n.ReservedUntil),
 			n.Exempt,
 			dashIfEmpty(n.QuarantinedAt),
 		)
@@ -454,6 +472,8 @@ func runRetry(
 	reason := fs.String("reason", "ManualRetry", "Diagnostic retry reason.")
 	source := fs.String("source", "kubectl-nodehealth", "Report source label.")
 	unhealthyKey := fs.String("unhealthy-taint-key", nodehealth.DefaultUnhealthyTaintKey, "Unhealthy taint key.")
+	suspectedKey := fs.String("suspected-taint-key", nodehealth.DefaultSuspectedTaintKey, "Suspected taint key.")
+	force := fs.Bool("force", false, "Allow retry even if the node does not hold the suspected taint.")
 	watch := fs.Bool("watch", false, "Wait until the retry NodeReport reaches a terminal phase.")
 	timeout := fs.Duration("timeout", 10*time.Minute, "Maximum wait time when --watch is enabled.")
 	if err := parseInterspersedFlags(fs, args); err != nil {
@@ -475,6 +495,12 @@ func runRetry(
 		return fmt.Errorf(
 			"node %s holds permanent taint %s; use 'kubectl nodehealth verify %s' instead",
 			nodeName, *unhealthyKey, nodeName)
+	}
+	if !*force && !nodehealth.HasTaint(&node, *suspectedKey) && !nodehealth.NeedsManualIntervention(&node) {
+		return fmt.Errorf(
+			"node %s does not hold suspected taint %s or manual-intervention annotation; "+
+				"use 'kubectl nodehealth patrol %s' for healthy nodes or pass --force",
+			nodeName, *suspectedKey, nodeName)
 	}
 
 	orig := node.DeepCopy()
@@ -562,6 +588,9 @@ func runExempt(ctx context.Context, cl client.Client, args []string, stdout, std
 		return errors.New("usage: kubectl nodehealth exempt [--remove] <node-name>")
 	}
 	nodeName := fs.Arg(0)
+	if errs := validation.IsDNS1123Subdomain(nodeName); len(errs) > 0 {
+		return fmt.Errorf("invalid node name %q: %s", nodeName, strings.Join(errs, "; "))
+	}
 
 	var node corev1.Node
 	if err := cl.Get(ctx, types.NamespacedName{Name: nodeName}, &node); err != nil {

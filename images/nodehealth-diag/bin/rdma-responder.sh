@@ -30,50 +30,8 @@ if [[ -z "${BW_BIN}" || -z "${LAT_BIN}" ]]; then
   exit 1
 fi
 
-discover_active_hcas() {
-  local -a hcas=()
-  local port dev state phys
-  if [[ -d "${SYSFS_IB}" ]]; then
-    for port in "${SYSFS_IB}"/*/ports/*; do
-      [[ -d "${port}" ]] || continue
-      dev=$(basename "$(dirname "$(dirname "${port}")")")
-      state=$(cat "${port}/state" 2>/dev/null || true)
-      phys=$(cat "${port}/phys_state" 2>/dev/null || true)
-      if [[ "${state}" == *"ACTIVE"* && "${phys}" == *"LinkUp"* ]]; then
-        hcas+=("${dev}")
-      fi
-    done
-  fi
-  if (( ${#hcas[@]} > 0 )); then
-    IFS=,; echo "${hcas[*]}"
-  fi
-}
-
-detect_gid_index() {
-  local hca="$1"
-  if [[ -n "${RDMA_GID_INDEX:-}" ]]; then
-    printf '%s\n' "${RDMA_GID_INDEX}"
-    return 0
-  fi
-  local ll
-  ll=$(cat "${SYSFS_IB}/${hca}/ports/1/link_layer" 2>/dev/null || true)
-  if [[ "${ll}" != "Ethernet" ]]; then
-    return 0
-  fi
-  local gfile idx gtype gval
-  for gfile in "${SYSFS_IB}/${hca}/ports/1/gid_attrs/types/"*; do
-    [[ -r "${gfile}" ]] || continue
-    idx=$(basename "${gfile}")
-    gtype=$(cat "${gfile}" 2>/dev/null || true)
-    gval=$(cat "${SYSFS_IB}/${hca}/ports/1/gids/${idx}" 2>/dev/null || true)
-    if [[ "${gtype}" == *"RoCE v2"* && "${gval}" == 0000:0000:0000:0000:0000:ffff:* ]]; then
-      printf '%s\n' "${idx}"
-      return 0
-    fi
-  done
-}
-
-HCA_CSV="${RDMA_RESPONDER_HCAS:-$(discover_active_hcas)}"
+read -r _ _ DETECTED_HCAS < <(read_rdma_port_health "${SYSFS_IB}")
+HCA_CSV="${RDMA_RESPONDER_HCAS:-${DETECTED_HCAS}}"
 if [[ -z "${HCA_CSV}" ]]; then
   log_warn "No active RDMA HCAs discovered under ${SYSFS_IB}"
   exit 1
@@ -106,7 +64,7 @@ trap cleanup EXIT INT TERM
 supervise_listener() {
   local kind="$1" bin="$2" hca="$3" port="$4" gpu_idx="$5"
   local gid
-  gid=$(detect_gid_index "${hca}")
+  gid=$(detect_rdma_gid_index "${hca}" "${SYSFS_IB}")
   local -a base_args=(-d "${hca}" -p "${port}" -F)
   [[ -n "${gid}" ]] && base_args+=(-x "${gid}")
   if [[ "${kind}" == "bw" ]]; then

@@ -29,7 +29,11 @@ spec:
           port: {{ .Values.metrics.port }}
     {{- end }}
     {{- if and .Values.controller.failover .Values.controller.failover.webhook .Values.controller.failover.webhook.enabled }}
-    - ports:
+    - {{- if .Values.networkPolicy.webhookIngressFrom }}
+      from:
+        {{- toYaml .Values.networkPolicy.webhookIngressFrom | nindent 8 }}
+      {{- end }}
+      ports:
         - protocol: TCP
           port: {{ default 9443 .Values.controller.failover.webhook.port }}
     {{- end }}

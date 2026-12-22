@@ -18,13 +18,16 @@ package nodehealth
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -33,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 	"github.com/scclabs/nodehealth/internal/metrics"
@@ -337,10 +341,11 @@ func BenchmarkNodeCacheCopy(b *testing.B) {
 }
 
 const (
-	benchPoolLabelKey = "node-pool"
-	benchRDMACond     = "RDMALinkDown=True"
-	benchRDMACondType = "RDMALinkDown"
-	benchScaleNodes   = 100000
+	benchPoolLabelKey     = "node-pool"
+	benchRDMACond         = "RDMALinkDown=True"
+	benchRDMACondType     = "RDMALinkDown"
+	benchScaleNodes       = 100000
+	benchContainerTrainer = "trainer"
 )
 
 func makeBenchPolicies(b *testing.B, count int) *PolicyStore {
@@ -587,6 +592,303 @@ func BenchmarkReindexFromStore100k(b *testing.B) {
 	for b.Loop() {
 		if !store.ReindexFromStore() {
 			b.Fatal("expected ReindexFromStore to run")
+		}
+	}
+}
+
+func makeFailoverBenchCluster(n, standbyCount int) ([]corev1.Node, *FailoverNodeIndex) {
+	matchLabels := DefaultFailoverMatchNodeLabels()
+	topoLabels := DefaultFailoverTopologyLabels()
+	idx := NewFailoverNodeIndex(
+		DefaultUnhealthyTaintKey, DefaultSuspectedTaintKey, DefaultStandbyTaintKey, DefaultReservedTaintKey,
+		matchLabels, topoLabels,
+	)
+	nodes := make([]corev1.Node, n)
+	gpuProductKey := matchLabels[0]
+	for i := range n {
+		name := fmt.Sprintf("fo-node-%06d", i)
+		node := corev1.Node{
+			Name: name,
+			Labels: map[string]string{
+				gpuProductKey:                 "H100-SXM5-80GB",
+				"topology.kubernetes.io/zone": fmt.Sprintf("az-%d", i%10),
+			},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{
+					Type:   corev1.NodeReady,
+					Status: corev1.ConditionTrue,
+				}},
+			},
+		}
+		if i < standbyCount {
+			EnsureTaint(&node, DefaultStandbyTaintKey, TaintValueTrue)
+		}
+		nodes[i] = node
+		idx.OnAdd(&nodes[i], false)
+	}
+	return nodes, idx
+}
+
+func BenchmarkFailoverCandidateSelect100k(b *testing.B) {
+	const standbyCount = 200
+	nodes, idx := makeFailoverBenchCluster(benchScaleNodes, standbyCount)
+	badNode := &nodes[benchScaleNodes-1]
+	rec := &StandbyFailoverReconciler{
+		MatchNodeLabels:     DefaultFailoverMatchNodeLabels(),
+		TopologyMatchLabels: DefaultFailoverTopologyLabels(),
+	}
+
+	b.Run("node_index_oS", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			cands := idx.SelectStandbyNames(badNode, false, false, nil)
+			if len(cands) == 0 {
+				b.Fatal("expected standby candidates")
+			}
+		}
+	})
+
+	b.Run("full_scan_fallback_oN", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			cands := rec.selectStandbyCandidates(badNode, nodes)
+			if len(cands) == 0 {
+				b.Fatal("expected standby candidates")
+			}
+		}
+	})
+}
+
+func BenchmarkFailoverShouldRefill100k(b *testing.B) {
+	const standbyCount = 200
+	nodes, idx := makeFailoverBenchCluster(benchScaleNodes, standbyCount)
+	recovered := &nodes[benchScaleNodes-1]
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	b.Run("node_index_oS", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			// az-9 has 20 standby nodes; target=25 triggers reserve + release.
+			if !idx.TryReserveRefill(recovered, 25, now) {
+				b.Fatal("expected refill allowed")
+			}
+			idx.ReleaseRefillReservation(recovered.Name)
+		}
+	})
+
+	b.Run("full_scan_oN", func(b *testing.B) {
+		matchLabels := DefaultFailoverMatchNodeLabels()
+		topoLabels := DefaultFailoverTopologyLabels()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			count := 0
+			for i := range nodes {
+				cand := &nodes[i]
+				if cand.Name == recovered.Name || !cand.DeletionTimestamp.IsZero() {
+					continue
+				}
+				if !HasTaint(cand, DefaultStandbyTaintKey) && !HasTaint(cand, DefaultReservedTaintKey) {
+					continue
+				}
+				if matchesRequiredLabels(recovered, cand, matchLabels) &&
+					matchesRequiredLabels(recovered, cand, topoLabels) {
+					count++
+				}
+			}
+			if count >= 25 {
+				b.Fatalf("expected count < 25, got %d", count)
+			}
+		}
+	})
+}
+
+func BenchmarkFailoverNodeHeartbeat100k(b *testing.B) {
+	nodes, idx := makeFailoverBenchCluster(benchScaleNodes, 200)
+	oldNode := &nodes[benchScaleNodes-1] // regular non-standby node
+	newNode := oldNode.DeepCopy()
+	newNode.Status.Conditions[0].LastHeartbeatTime = metav1.Now()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		idx.OnUpdate(oldNode, newNode)
+	}
+}
+
+func BenchmarkFailoverPodWatchSteadyState(b *testing.B) {
+	tracker := NewNodeVictimTracker(nil, nil, 10*time.Minute)
+	ctrlTrue := true
+	gpuQty := resource.MustParse("8")
+	oldPod := &corev1.Pod{
+		Namespace: v5TestNSMLProd,
+		Name:      "train-alpha-worker-0",
+		UID:       "pod-uid-1",
+		Labels:    map[string]string{DefaultTrainTaskLabelKey: "train-alpha"},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "batch/v1",
+			Kind:       jobKind,
+			Name:       "train-alpha-r1",
+			UID:        "job-uid-1",
+			Controller: &ctrlTrue,
+		}},
+		Spec: corev1.PodSpec{
+			NodeName: "fo-node-050000",
+			Containers: []corev1.Container{{
+				Name:  benchContainerTrainer,
+				Image: "busybox:1.36",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{DefaultAcceleratorResource: gpuQty},
+					Limits:   corev1.ResourceList{DefaultAcceleratorResource: gpuQty},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	newPod := oldPod.DeepCopy()
+	newPod.ResourceVersion = "999"
+	tracker.ObservePod(oldPod)
+
+	idx := NewFailoverNodeIndex(
+		DefaultUnhealthyTaintKey, DefaultSuspectedTaintKey, DefaultStandbyTaintKey, DefaultReservedTaintKey,
+		DefaultFailoverMatchNodeLabels(), DefaultFailoverTopologyLabels(),
+	)
+	rec := &StandbyFailoverReconciler{NodeIndex: idx}
+	pred := rec.PodPredicate()
+
+	b.Run("victim_tracker_observe_unchanged", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			tracker.ObservePod(newPod)
+		}
+	})
+
+	b.Run("pod_predicate_unreserved_node", func(b *testing.B) {
+		upd := event.UpdateEvent{ObjectOld: oldPod, ObjectNew: newPod}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if pred.Update(upd) {
+				b.Fatal("expected unreserved node pod update filtered out")
+			}
+		}
+	})
+}
+
+func BenchmarkFailoverTemplateWebhookJobSet(b *testing.B) {
+	type rjJobTemplate struct {
+		Spec batchv1.JobSpec `json:"spec"`
+	}
+	type rjSpec struct {
+		Name     string        `json:"name"`
+		Template rjJobTemplate `json:"template"`
+	}
+	gpuQty := resource.MustParse("8")
+	rjs := make([]rjSpec, 10)
+	for i := range rjs {
+		rjs[i] = rjSpec{
+			Name: fmt.Sprintf("workers-%02d", i),
+			Template: rjJobTemplate{
+				Spec: batchv1.JobSpec{
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Labels: map[string]string{
+								DefaultJobSetNameLabelKey: "llm-70b-pretrain",
+								"app":                     benchContainerTrainer,
+							},
+						},
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{
+								Name:  benchContainerTrainer,
+								Image: "ghcr.io/scclabs/trainer:v1",
+								Resources: corev1.ResourceRequirements{
+									Requests: corev1.ResourceList{DefaultAcceleratorResource: gpuQty},
+									Limits:   corev1.ResourceList{DefaultAcceleratorResource: gpuQty},
+								},
+							}},
+						},
+					},
+				},
+			},
+		}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"apiVersion": jobSetAPIGroup + "/" + jobSetAPIVersion,
+		"kind":       jobSetKind,
+		"metadata": map[string]any{
+			"name":      "llm-70b-pretrain",
+			"namespace": v5TestNSMLProd,
+		},
+		"spec": map[string]any{
+			"replicatedJobs": rjs,
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	h := &FailoverTemplateHandler{Defaulter: &FailoverPodDefaulter{}}
+	req := admission.Request{
+		Namespace: v5TestNSMLProd,
+		Kind:      metav1.GroupVersionKind{Group: jobSetAPIGroup, Version: jobSetAPIVersion, Kind: jobSetKind},
+		Object:    runtime.RawExtension{Raw: payload},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		resp := h.Handle(context.Background(), req)
+		if !resp.Allowed || len(resp.Patches) != 10 {
+			b.Fatalf("expected 10 patches, got allowed=%v patches=%d", resp.Allowed, len(resp.Patches))
+		}
+	}
+}
+
+func BenchmarkPolicyOwnedNodeNames100k(b *testing.B) {
+	const numPolicies = 50
+	store := makeBenchPolicies(b, numPolicies)
+	nodes := makeLightPoolNodes(numPolicies)
+	for _, n := range nodes {
+		store.UpdateNode(n)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		names := store.OwnedNodeNames("pool-policy-25")
+		if len(names) != benchScaleNodes/numPolicies {
+			b.Fatalf("expected %d owned nodes, got %d", benchScaleNodes/numPolicies, len(names))
+		}
+	}
+}
+
+func BenchmarkDrainPredicateHeartbeat100k(b *testing.B) {
+	const numPolicies = 50
+	store := makeBenchPolicies(b, numPolicies)
+	oldNode := &corev1.Node{
+		Name:   "gpu-node-050000",
+		Labels: makeRealisticGPULabels("pool-25", 1700000001),
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	EnsureTaint(oldNode, DefaultUnhealthyTaintKey, TaintValueTrue)
+	newNode := oldNode.DeepCopy()
+	newNode.Labels[gfdTimestampLabel] = "1700000061"
+	newNode.Status.Conditions[0].LastHeartbeatTime = metav1.Now()
+
+	drainRec := &NodeDrainReconciler{Policies: store}
+	pred := drainRec.EventPredicate()
+	upd := event.UpdateEvent{ObjectOld: oldNode, ObjectNew: newNode}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if pred.Update(upd) {
+			b.Fatal("expected Drain predicate to skip steady-state GFD/heartbeat update")
 		}
 	}
 }

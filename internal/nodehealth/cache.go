@@ -256,6 +256,18 @@ func TransformPodForCache(obj any) (any, error) {
 // CreationTimestamp, OwnerReferences, failover/owner Labels, Spec.NodeName, summed
 // target resource units, and Status.Phase.
 func NewFailoverPodTransform(diagNamespace string, stableOwnerLabelKeys, targetResources []string) func(any) (any, error) {
+	return NewShardAwareFailoverPodTransform(diagNamespace, ShardConfig{}, stableOwnerLabelKeys, targetResources)
+}
+
+// NewShardAwareFailoverPodTransform extends NewFailoverPodTransform with deterministic
+// hash sharding: when shard.Enabled() is true, workload Pods already scheduled onto
+// foreign-shard Nodes (and foreign-shard diagnostic Pods) are stripped to minimal
+// ObjectMeta shells so per-replica Pod cache memory scales linearly down with shard count.
+func NewShardAwareFailoverPodTransform(
+	diagNamespace string,
+	shard ShardConfig,
+	stableOwnerLabelKeys, targetResources []string,
+) func(any) (any, error) {
 	keptLabelKeys := make(map[string]struct{}, len(stableOwnerLabelKeys)+2)
 	keptLabelKeys[FailoverEligibleLabel] = struct{}{}
 	keptLabelKeys[ManagedByLabel] = struct{}{}
@@ -281,7 +293,19 @@ func NewFailoverPodTransform(diagNamespace string, stableOwnerLabelKeys, targetR
 			return TransformStripHeavyMetadata(obj)
 		}
 		if pod.Namespace == diagNamespace && pod.Labels[ManagedByLabel] == ManagedByValue {
+			if shard.Enabled() {
+				nodeName := pod.Annotations[NodeNameAnnotation]
+				if nodeName == "" {
+					nodeName = pod.Spec.NodeName
+				}
+				if nodeName != "" && !shard.OwnsNode(nodeName) {
+					return stripForeignShardPod(pod), nil
+				}
+			}
 			return TransformPodForCache(pod)
+		}
+		if shard.Enabled() && pod.Spec.NodeName != "" && !shard.OwnsNode(pod.Spec.NodeName) {
+			return stripForeignShardPod(pod), nil
 		}
 		units := PodTargetResourceUnits(pod, targetResources)
 		nodeName := pod.Spec.NodeName
@@ -321,6 +345,17 @@ func NewFailoverPodTransform(diagNamespace string, stableOwnerLabelKeys, targetR
 	}
 }
 
+func stripForeignShardPod(pod *corev1.Pod) *corev1.Pod {
+	pod.Labels = nil
+	pod.Annotations = nil
+	pod.ManagedFields = nil
+	pod.Finalizers = nil
+	pod.OwnerReferences = nil
+	pod.Spec = corev1.PodSpec{}
+	pod.Status = corev1.PodStatus{}
+	return pod
+}
+
 // TransformEventForCache strips unused metadata from cached events.k8s.io/v1
 // Events while preserving fields and evidence-source annotations required by
 // EventBridgeReconciler.
@@ -334,7 +369,11 @@ func TransformEventForCache(obj any) (any, error) {
 	}
 	ev.Labels = nil
 	var kept map[string]string
-	for _, key := range []string{trainingEvidenceSourceAnnotation, genericEvidenceSourceAnnotation} {
+	for _, key := range []string{
+		EvidenceSourceAnnotation,
+		genericEvidenceSourceAnnotation,
+		legacyTrainingEvidenceSourceAnnotation,
+	} {
 		if v, exists := ev.Annotations[key]; exists {
 			if kept == nil {
 				kept = make(map[string]string, 1)
@@ -350,17 +389,18 @@ func TransformEventForCache(obj any) (any, error) {
 
 // NewShardAwareEventTransform returns an Informer cache transform that strips
 // unused metadata on owned SuspectedNodeFault Events and minimizes foreign-shard
-// Events down to a minimal ObjectMeta shell when hash sharding is enabled.
+// or non-Node-targeted Events down to a minimal ObjectMeta shell.
 func NewShardAwareEventTransform(shard ShardConfig) func(any) (any, error) {
-	if !shard.Enabled() {
-		return TransformEventForCache
-	}
 	return func(obj any) (any, error) {
 		ev, ok := obj.(*eventsv1.Event)
 		if !ok {
 			return TransformStripHeavyMetadata(obj)
 		}
-		if nodeName, ok := extractEventTargetNode(ev); !ok || shard.OwnsNode(nodeName) {
+		nodeName, hasTarget := extractEventTargetNode(ev)
+		if hasTarget && (!shard.Enabled() || shard.OwnsNode(nodeName)) {
+			return TransformEventForCache(ev)
+		}
+		if !hasTarget && !shard.Enabled() {
 			return TransformEventForCache(ev)
 		}
 		ev.Labels = nil

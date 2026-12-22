@@ -77,6 +77,7 @@ var builtinAllowedReasons = map[string]struct{}{
 	"job_failed":                   {},
 	"execution_timeout":            {},
 	"already_unhealthy":            {},
+	"already_quarantined":          {},
 	"image_pull_failed":            {},
 	"container_start_failed":       {},
 	"pending_timeout":              {},

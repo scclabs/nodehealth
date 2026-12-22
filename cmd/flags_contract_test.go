@@ -89,6 +89,11 @@ func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
 	})
 
 	// Verify default diagnostic-image validation against allowed-diagnostic-image-prefixes.
+	testConfigFlagValidationContracts(t, cfg)
+}
+
+func testConfigFlagValidationContracts(t *testing.T, cfg managerConfig) {
+	t.Helper()
 	badCfg := cfg
 	badCfg.diagnosticImage = "untrusted.io/evil/diag:latest"
 	badCfg.allowedDiagnosticImagePrefixes = "registry.internal/nodehealth/,ghcr.io/scclabs/"
@@ -120,12 +125,18 @@ func TestHelmDeploymentFlagsMatchCLI(t *testing.T) {
 			t.Fatalf("expected validateAndParseConfig to reject diagnostic-memory-limit=%q", invalid)
 		}
 	}
-	for _, valid := range []string{"", "0", "2", "500m", "2Gi"} {
+	for _, validCPU := range []string{"", "0", "2", "500m"} {
 		okCfg := cfg
-		okCfg.diagnosticCPULimit = valid
-		okCfg.diagnosticMemoryLimit = valid
+		okCfg.diagnosticCPULimit = validCPU
 		if _, err := validateAndParseConfig(okCfg); err != nil {
-			t.Fatalf("expected validateAndParseConfig to accept limit=%q, got: %v", valid, err)
+			t.Fatalf("expected validateAndParseConfig to accept cpu limit=%q, got: %v", validCPU, err)
+		}
+	}
+	for _, validMem := range []string{"", "0", "512Mi", "2Gi"} {
+		okCfg := cfg
+		okCfg.diagnosticMemoryLimit = validMem
+		if _, err := validateAndParseConfig(okCfg); err != nil {
+			t.Fatalf("expected validateAndParseConfig to accept memory limit=%q, got: %v", validMem, err)
 		}
 	}
 
@@ -435,6 +446,29 @@ func TestFailoverFlagValidation(t *testing.T) {
 	badPort.failoverWebhookPort = 0
 	if _, err := validateAndParseConfig(badPort); err == nil {
 		t.Fatal("expected error for invalid failover-webhook-port when webhook enabled")
+	}
+	badCertDir := cfg
+	badCertDir.enableFailoverWebhook = true
+	badCertDir.failoverWebhookCertDir = ""
+	if _, err := validateAndParseConfig(badCertDir); err == nil {
+		t.Fatal("expected error for empty failover-webhook-cert-dir when webhook enabled")
+	}
+	badTaintKey := cfg
+	badTaintKey.unhealthyTaintKey = "invalid taint key!"
+	if _, err := validateAndParseConfig(badTaintKey); err == nil {
+		t.Fatal("expected error for invalid unhealthy-taint-key")
+	}
+	exceedCPU := cfg
+	exceedCPU.diagnosticCPULimit = "32"
+	exceedCPU.diagnosticMaxCPULimit = "16"
+	if _, err := validateAndParseConfig(exceedCPU); err == nil {
+		t.Fatal("expected error when diagnostic-cpu-limit exceeds diagnostic-max-cpu-limit")
+	}
+	exceedMem := cfg
+	exceedMem.diagnosticMemoryLimit = "64Gi"
+	exceedMem.diagnosticMaxMemoryLimit = "32Gi"
+	if _, err := validateAndParseConfig(exceedMem); err == nil {
+		t.Fatal("expected error when diagnostic-memory-limit exceeds diagnostic-max-memory-limit")
 	}
 }
 
