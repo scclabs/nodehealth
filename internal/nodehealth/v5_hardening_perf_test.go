@@ -145,6 +145,7 @@ func TestB33EventBridgeRejectsCrossNamespaceSpoofingAndDecouplesEvidence(t *test
 		Client:            c,
 		Policies:          store,
 		AllowedNamespaces: []string{v5TestNSMLProd},
+		EnableFailover:    true,
 		Now:               func() time.Time { return now },
 	}
 

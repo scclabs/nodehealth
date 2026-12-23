@@ -261,6 +261,7 @@ func ClearQuarantineAnnotations(node *corev1.Node) bool {
 		QuarantinedAtAnnotation,
 		ManualInterventionAnnotation,
 		FailoverVictimAnnotation,
+		FailoverVictimPriorityAnnotation,
 		FailoverAllocatedAnnotation,
 		RemediationActionAnnotation,
 		RemediationStateAnnotation,

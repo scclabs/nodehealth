@@ -690,6 +690,7 @@ func TestE2E_EventBridgeAntiSpoofingAndActiveCapFlooding(t *testing.T) {
 		MaxEventAge:             nodehealth.DefaultEventBridgeMaxAge,
 		MaxActiveReportsPerNode: 4,
 		UseNodeIndex:            true,
+		EnableFailover:          true,
 	}).SetupWithManager(mgr); err != nil {
 		cancel()
 		t.Fatal(err)

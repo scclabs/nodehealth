@@ -25,6 +25,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -649,5 +650,217 @@ func TestFailoverTemplateHandlerJobSetAndJob(t *testing.T) {
 	})
 	if !diagResp.Allowed || len(diagResp.Patches) != 0 {
 		t.Fatalf("diagnostic Job must never be mutated, got patches=%+v", diagResp.Patches)
+	}
+}
+
+func TestReportEscalationFailoverVictimGating(t *testing.T) {
+	s := testScheme(t)
+	now := time.Date(2026, 12, 23, 10, 6, 42, 0, time.UTC)
+
+	t.Run("disabled skips failover-victim on L2 immediate and L3 escalation", func(t *testing.T) {
+		nodeL2 := makeReadyNode("g0007-l2", "zone-a")
+		nodeL3 := makeReadyNode("g0007-l3", "zone-a", corev1.Taint{
+			Key:    DefaultSuspectedTaintKey,
+			Value:  TaintValueTrue,
+			Effect: corev1.TaintEffectNoSchedule,
+		})
+		const reportSource = "drill-platform"
+		repL2 := &nhv1alpha1.NodeReport{
+			Name:        "rep-l2-confirmed",
+			Annotations: map[string]string{FailoverVictimAnnotation: "preexisting012345"},
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: nodeL2.Name,
+				Severity: nhv1alpha1.SeverityConfirmed,
+				Action:   nhv1alpha1.ActionReport,
+				Source:   reportSource,
+				TaskRef:  "ml-prod/train-job-a",
+				Reason:   testNCCLReason,
+			},
+		}
+		repL3 := &nhv1alpha1.NodeReport{
+			Name:        "rep-l3-suspected",
+			Annotations: map[string]string{FailoverVictimAnnotation: "preexisting6789ab"},
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: nodeL3.Name,
+				Severity: nhv1alpha1.SeveritySuspected,
+				Action:   nhv1alpha1.ActionReport,
+				Source:   reportSource,
+				TaskRef:  "ml-prod/train-job-b",
+				Reason:   testNCCLReason,
+			},
+		}
+
+		fc := fake.NewClientBuilder().WithScheme(s).
+			WithStatusSubresource(&nhv1alpha1.NodeReport{}).
+			WithObjects(nodeL2, nodeL3, repL2, repL3).
+			Build()
+		store := NewStaticPolicyStore(ResolvedPolicy{
+			Budget: QuarantineBudget{MaxUnhealthyPercent: 100, MinAllowed: 1},
+		})
+		rec := &NodeReportReconciler{
+			Client:         fc,
+			Scheme:         s,
+			Policies:       store,
+			EnableFailover: false,
+			VictimTracker:  nil,
+			Now:            func() time.Time { return now },
+		}
+
+		// L2 immediate escalation via Reconcile.
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{Name: repL2.Name}); err != nil {
+			t.Fatalf("reconcile L2 confirmed report: %v", err)
+		}
+		var gotL2 corev1.Node
+		if err := fc.Get(context.Background(), client.ObjectKey{Name: nodeL2.Name}, &gotL2); err != nil {
+			t.Fatal(err)
+		}
+		if !HasTaint(&gotL2, DefaultUnhealthyTaintKey) {
+			t.Fatalf("expected unhealthy taint on %s, got %+v", nodeL2.Name, gotL2.Spec.Taints)
+		}
+		if got := gotL2.Annotations[FailoverVictimAnnotation]; got != "" {
+			t.Fatalf("expected no failover-victim annotation when failover disabled, got %q", got)
+		}
+
+		// L3 escalation path (resolveReportVictimID + escalateNodeWithVictim, even if caller passes a victimID).
+		if got := rec.resolveReportVictimID(repL3, nodeL3, now); got != "" {
+			t.Fatalf("expected empty resolved victim ID when failover disabled, got %q", got)
+		}
+		if err := rec.escalateNodeWithVictim(context.Background(), nodeL3, testNCCLReason, "L3/nodereport/"+repL3.Name, "forced-victim-id", now); err != nil {
+			t.Fatalf("escalateNodeWithVictim: %v", err)
+		}
+		var gotL3 corev1.Node
+		if err := fc.Get(context.Background(), client.ObjectKey{Name: nodeL3.Name}, &gotL3); err != nil {
+			t.Fatal(err)
+		}
+		if !HasTaint(&gotL3, DefaultUnhealthyTaintKey) || HasTaint(&gotL3, DefaultSuspectedTaintKey) {
+			t.Fatalf("expected unhealthy taint and suspected taint removed on %s, got %+v", nodeL3.Name, gotL3.Spec.Taints)
+		}
+		if got := gotL3.Annotations[FailoverVictimAnnotation]; got != "" {
+			t.Fatalf("expected no failover-victim annotation on L3 escalation when failover disabled, got %q", got)
+		}
+	})
+
+	t.Run("enabled falls back to taskRef derivation without VictimTracker", func(t *testing.T) {
+		node := makeReadyNode("g0007-enabled", "zone-a")
+		rep := &nhv1alpha1.NodeReport{
+			Name: "rep-enabled",
+			Spec: nhv1alpha1.NodeReportSpec{
+				NodeName: node.Name,
+				Severity: nhv1alpha1.SeveritySuspected,
+				Action:   nhv1alpha1.ActionReport,
+				Source:   "drill-platform",
+				TaskRef:  "ml-prod/train-job-c",
+				Reason:   testNCCLReason,
+			},
+		}
+		fc := fake.NewClientBuilder().WithScheme(s).WithObjects(node, rep).Build()
+		rec := &NodeReportReconciler{
+			Client:         fc,
+			Scheme:         s,
+			EnableFailover: true,
+			VictimTracker:  nil,
+			Now:            func() time.Time { return now },
+		}
+
+		wantVictim := DeriveFailoverIDFromTaskRef(rep.Spec.TaskRef, nil)
+		gotVictim := rec.resolveReportVictimID(rep, node, now)
+		if gotVictim != wantVictim || gotVictim == "" {
+			t.Fatalf("expected derived victim ID %q when failover enabled, got %q", wantVictim, gotVictim)
+		}
+		if err := rec.escalateNodeWithVictim(context.Background(), node, testNCCLReason, "L3/nodereport/"+rep.Name, gotVictim, now); err != nil {
+			t.Fatalf("escalateNodeWithVictim: %v", err)
+		}
+		var gotNode corev1.Node
+		if err := fc.Get(context.Background(), client.ObjectKey{Name: node.Name}, &gotNode); err != nil {
+			t.Fatal(err)
+		}
+		if gotNode.Annotations[FailoverVictimAnnotation] != wantVictim {
+			t.Fatalf("expected failover-victim=%q, got %q", wantVictim, gotNode.Annotations[FailoverVictimAnnotation])
+		}
+	})
+}
+
+func TestEventBridgeSkipsFailoverVictimWhenFailoverDisabled(t *testing.T) {
+	s := testScheme(t)
+	now := time.Date(2026, 12, 23, 10, 15, 0, 0, time.UTC)
+
+	gpuNode := makeReadyNode("g0007-eb", "zone-a")
+	ev := &eventsv1.Event{
+		Namespace:           v5TestNSMLProd,
+		Name:                "eb-jobset-fault",
+		UID:                 types.UID("uid-eb-disabled-1"),
+		EventTime:           metav1.NewMicroTime(now),
+		Type:                corev1.EventTypeWarning,
+		Reason:              SuspectedNodeFaultEventReason,
+		ReportingController: "jobset-controller",
+		Regarding: corev1.ObjectReference{
+			APIVersion: "jobset.x-k8s.io/v1alpha1",
+			Kind:       jobSetKind,
+			Namespace:  v5TestNSMLProd,
+			Name:       "eb-disabled-train",
+		},
+		Related: &corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       kindNode,
+			Name:       gpuNode.Name,
+		},
+		Note: "node=g0007-eb source=jobset reason=NCCLTimeout: timeout",
+	}
+
+	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(gpuNode, ev).Build()
+	store := NewStaticPolicyStore(ResolvedPolicy{
+		Budget:           QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1},
+		MinDistinctTasks: 2,
+	})
+	rec := &EventBridgeReconciler{
+		Client:            fc,
+		Policies:          store,
+		AllowedNamespaces: []string{v5TestNSMLProd},
+		EnableFailover:    false,
+		VictimTracker:     nil,
+		Now:               func() time.Time { return now },
+	}
+
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{Namespace: ev.Namespace, Name: ev.Name}); err != nil {
+		t.Fatalf("reconcile event: %v", err)
+	}
+	var reps nhv1alpha1.NodeReportList
+	if err := fc.List(context.Background(), &reps); err != nil {
+		t.Fatal(err)
+	}
+	if len(reps.Items) != 1 {
+		t.Fatalf("expected 1 bridged NodeReport, got %d", len(reps.Items))
+	}
+	if got := reps.Items[0].Annotations[FailoverVictimAnnotation]; got != "" {
+		t.Fatalf("expected no failover-victim annotation on bridged NodeReport when failover disabled, got %q", got)
+	}
+}
+
+func TestClearQuarantineAnnotationsRemovesFailoverPriority(t *testing.T) {
+	node := &corev1.Node{
+		Name: "g0007-clear",
+		Annotations: map[string]string{
+			QuarantineReasonAnnotation:       testNCCLReason,
+			FailoverVictimAnnotation:         "clearvictim012345",
+			FailoverVictimPriorityAnnotation: "1000",
+			FailoverAllocatedAnnotation:      "tok:spare-1",
+			"unrelated.io/keep":              "preserved",
+		},
+	}
+	if !ClearQuarantineAnnotations(node) {
+		t.Fatal("expected ClearQuarantineAnnotations to report changes")
+	}
+	for _, key := range []string{
+		QuarantineReasonAnnotation,
+		FailoverVictimAnnotation,
+		FailoverVictimPriorityAnnotation,
+		FailoverAllocatedAnnotation,
+	} {
+		if _, exists := node.Annotations[key]; exists {
+			t.Fatalf("expected annotation %q to be deleted", key)
+		}
+	}
+	if node.Annotations["unrelated.io/keep"] != "preserved" {
+		t.Fatalf("expected unrelated annotation preserved, got %+v", node.Annotations)
 	}
 }
