@@ -124,4 +124,6 @@ ENV PATH="/opt/diag/bin:/opt/diag/tools:${PATH}" \
     OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
 
 WORKDIR /tmp
+LABEL org.opencontainers.image.source="https://github.com/scclabs/nodehealth"
+LABEL org.opencontainers.image.description="GPU/RDMA/Host active diagnostic benchmark suite for NodeHealth L3 Jobs"
 ENTRYPOINT ["/opt/diag/bin/diag-runner.sh"]
