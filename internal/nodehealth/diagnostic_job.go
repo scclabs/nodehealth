@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
@@ -854,23 +855,86 @@ func (r *NodeReportReconciler) findOrAttachDiagnosticJob(
 	if hasIncompatibleActive {
 		return nil, false, true, nil
 	}
-	// If a sibling fault report already ran and finished a compatible diagnostic Job
-	// for this node on or after this report's creation time, attach to that Job so an
-	// unbound Pending sibling racing with settlement never launches a duplicate Job.
-	// Never attach a fault report to a finished Patrol, Verify, or different-profile Job.
-	if !isNonFaultAction(report.Spec.Action) && !report.CreationTimestamp.IsZero() {
-		for i := range jobs.Items {
-			j := &jobs.Items[i]
-			if isGoldenPeerResponderJob(j) || !isCompatibleDiagnosticJob(j, report, prof) {
+	finished, err := r.findFinishedSiblingDiagnosticJob(ctx, report, nodeName, prof, jobs.Items)
+	if err != nil {
+		return nil, false, false, err
+	}
+	return finished, false, false, nil
+}
+
+// findFinishedSiblingDiagnosticJob attaches an unbound Pending sibling fault report
+// to a compatible diagnostic Job that already finished on or after the report's
+// creation time while its owning report is still settling, preventing duplicate Jobs.
+// Never attaches to finished Patrol, Verify, different-profile Jobs, or to Jobs whose
+// owning report already completed settlement when timestamps collide within 1s.
+func (r *NodeReportReconciler) findFinishedSiblingDiagnosticJob(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	nodeName string,
+	prof DiagnosticProfileConfig,
+	jobs []batchv1.Job,
+) (*batchv1.Job, error) {
+	if isNonFaultAction(report.Spec.Action) || report.CreationTimestamp.IsZero() {
+		return nil, nil
+	}
+	var nodeReports []nhv1alpha1.NodeReport
+	reportsLoaded := false
+	for i := range jobs {
+		j := &jobs[i]
+		if isGoldenPeerResponderJob(j) || !isCompatibleDiagnosticJob(j, report, prof) {
+			continue
+		}
+		if !j.DeletionTimestamp.IsZero() || !jobTargetsNode(j, nodeName) ||
+			j.CreationTimestamp.IsZero() || j.CreationTimestamp.Time.Before(report.CreationTimestamp.Time) {
+			continue
+		}
+		if j.CreationTimestamp.Time.Equal(report.CreationTimestamp.Time) {
+			if !reportsLoaded {
+				var listErr error
+				nodeReports, listErr = r.listReportsForNode(ctx, nodeName)
+				if listErr != nil {
+					return nil, listErr
+				}
+				reportsLoaded = true
+			}
+			if isFinishedJobOwnerAlreadySettled(j, nodeReports) {
 				continue
 			}
-			if j.DeletionTimestamp.IsZero() && jobTargetsNode(j, nodeName) &&
-				!j.CreationTimestamp.IsZero() && !j.CreationTimestamp.Time.Before(report.CreationTimestamp.Time) {
-				return j, false, false, nil
-			}
+		}
+		return j, nil
+	}
+	return nil, nil
+}
+
+// isFinishedJobOwnerAlreadySettled reports whether job belongs to an earlier
+// incident whose owning NodeReport(s) have already reached a terminal phase and
+// released ReportFinalizer (i.e. settleSiblingReports has already completed).
+func isFinishedJobOwnerAlreadySettled(job *batchv1.Job, nodeReports []nhv1alpha1.NodeReport) bool {
+	if job == nil {
+		return false
+	}
+	jobRef := job.Namespace + "/" + job.Name
+	ownerUID := strings.TrimSpace(job.Annotations[ReportUIDAnnotation])
+	ownerLabel := strings.TrimSpace(job.Labels[ReportLabel])
+
+	matchedAny := false
+	for i := range nodeReports {
+		rep := &nodeReports[i]
+		isOwner := (ownerUID != "" && string(rep.UID) == ownerUID) ||
+			(ownerUID == "" && ownerLabel != "" && SafeLabelValue(rep.Name) == ownerLabel) ||
+			rep.Status.DiagnosticJob == jobRef
+		if !isOwner {
+			continue
+		}
+		matchedAny = true
+		if !rep.Status.Phase.IsTerminal() || controllerutil.ContainsFinalizer(rep, ReportFinalizer) {
+			return false
 		}
 	}
-	return nil, false, false, nil
+	if matchedAny {
+		return true
+	}
+	return ownerUID != "" || ownerLabel != ""
 }
 
 func jobTargetsNode(job *batchv1.Job, nodeName string) bool {

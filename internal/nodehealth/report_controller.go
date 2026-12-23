@@ -19,6 +19,7 @@ package nodehealth
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -249,6 +250,9 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	var node corev1.Node
 	if err := r.Get(ctx, types.NamespacedName{Name: report.Spec.NodeName}, &node); err != nil {
 		if apierrors.IsNotFound(err) {
+			if cleanupErr := r.cleanupAbortingActiveReport(ctx, &report, nil, false); cleanupErr != nil {
+				return ctrl.Result{}, cleanupErr
+			}
 			r.clearActiveNodeJob(report.Spec.NodeName, "")
 			return ctrl.Result{}, r.finishReport(ctx, &report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy,
 				"NodeNotFound", fmt.Sprintf("Node %s no longer exists", report.Spec.NodeName), now, false)
@@ -501,6 +505,9 @@ func (r *NodeReportReconciler) cleanupAbortingActiveReport(
 	node *corev1.Node,
 	stripSuspected bool,
 ) error {
+	unlock := r.lockNodeDiag(report.Spec.NodeName)
+	defer unlock()
+
 	if stripSuspected && node != nil && HasTaint(node, r.suspectedKey()) {
 		orig := node.DeepCopy()
 		if RemoveTaint(node, r.suspectedKey()) {
@@ -512,16 +519,16 @@ func (r *NodeReportReconciler) cleanupAbortingActiveReport(
 			}
 		}
 	}
-	if report.Status.DiagnosticJob == "" && report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing {
+	if report.Status.DiagnosticJob == "" &&
+		report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing &&
+		!controllerutil.ContainsFinalizer(report, ReportFinalizer) {
 		return nil
 	}
-	otherActive, err := r.hasOtherActiveDiagnosingReport(ctx, report.Spec.NodeName, report.Name, report.Status.DiagnosticJob)
-	if err != nil {
-		return err
-	}
-	if otherActive {
-		return nil
-	}
+	// Every caller aborts due to a Node-level transition (NodeNotFound, NodeExempted,
+	// OutOfPool, AlreadyUnhealthy, or Verify precondition failure) affecting all
+	// sibling reports sharing this Job. Checking hasOtherActiveDiagnosingReport here
+	// would cause concurrent sibling workers to see each other in the cache and leak
+	// the diagnostic Job.
 	return r.deleteOwnedDiagnosticJob(ctx, report)
 }
 
@@ -564,29 +571,71 @@ func (r *NodeReportReconciler) cleanupActiveReportOnDeletion(ctx context.Context
 
 func (r *NodeReportReconciler) deleteOwnedDiagnosticJob(ctx context.Context, report *nhv1alpha1.NodeReport) error {
 	r.cleanupGoldenPeerJob(ctx, report)
-	if report.Status.DiagnosticJob == "" {
+	diagNS := r.diagnosticNamespace()
+	if report.Status.DiagnosticJob != "" {
+		ns, name, ok := strings.Cut(report.Status.DiagnosticJob, "/")
+		if !ok || ns != diagNS || name == "" {
+			return nil
+		}
+		return r.deleteDiagnosticJobByName(ctx, report.Spec.NodeName, ns, name, "")
+	}
+	// Fallback when a diagnostic Job was created (and recorded in activeNodeJobs)
+	// right before a Status().Update 409 Conflict or crash prevented persisting
+	// report.Status.DiagnosticJob prior to abort or deletion.
+	if report.Name == "" {
 		return nil
 	}
-	ns, name, ok := strings.Cut(report.Status.DiagnosticJob, "/")
-	if !ok || ns != r.diagnosticNamespace() || name == "" {
-		return nil
+	candidates := make([]string, 0, 3)
+	if v, ok := r.activeNodeJobs.Load(report.Spec.NodeName); ok {
+		if entry, ok := v.(activeJobEntry); ok {
+			if ns, name, cutOK := strings.Cut(entry.ref, "/"); cutOK && ns == diagNS && name != "" {
+				candidates = append(candidates, name)
+			}
+		}
 	}
+	baseName := DiagnosticJobName(report.Name)
+	if !slices.Contains(candidates, baseName) {
+		candidates = append(candidates, baseName)
+	}
+	if report.UID != "" {
+		uidName := DiagnosticJobNameWithUID(report.Name, string(report.UID))
+		if uidName != baseName && !slices.Contains(candidates, uidName) {
+			candidates = append(candidates, uidName)
+		}
+	}
+	for _, name := range candidates {
+		if err := r.deleteDiagnosticJobByName(ctx, report.Spec.NodeName, diagNS, name, string(report.UID)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *NodeReportReconciler) deleteDiagnosticJobByName(
+	ctx context.Context,
+	nodeName, ns, name, requireUID string,
+) error {
+	jobRef := ns + "/" + name
 	var job batchv1.Job
 	if err := r.getJobDirectFallback(ctx, types.NamespacedName{Namespace: ns, Name: name}, &job); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.clearActiveNodeJob(report.Spec.NodeName, report.Status.DiagnosticJob)
+			r.clearActiveNodeJob(nodeName, jobRef)
 			return nil
 		}
 		return err
 	}
-	if job.Labels[ManagedByLabel] != ManagedByValue || !jobTargetsNode(&job, report.Spec.NodeName) {
+	if job.Labels[ManagedByLabel] != ManagedByValue || !jobTargetsNode(&job, nodeName) {
+		return nil
+	}
+	if requireUID != "" && job.Annotations[ReportUIDAnnotation] != "" &&
+		job.Annotations[ReportUIDAnnotation] != requireUID {
 		return nil
 	}
 	prop := metav1.DeletePropagationBackground
 	if err := r.Delete(ctx, &job, &client.DeleteOptions{PropagationPolicy: &prop}); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	r.clearActiveNodeJob(report.Spec.NodeName, report.Status.DiagnosticJob)
+	r.clearActiveNodeJob(nodeName, jobRef)
 	return nil
 }
 
@@ -992,6 +1041,58 @@ func (r *NodeReportReconciler) mapDiagnosticPodToReports(ctx context.Context, ob
 	return matchDiagnosticOwnerReports(items, jobRef, pod.Annotations[ReportUIDAnnotation], pod.Labels[ReportLabel])
 }
 
+// NodeAbortPredicate admits only Node transitions that require immediate abort or
+// re-evaluation of active NodeReports (node deletion, exemption enabled, permanent
+// unhealthy escalation, or policy-relevant label changes), ignoring all steady-state
+// kubelet heartbeats and unrelated metadata updates.
+func (r *NodeReportReconciler) NodeAbortPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldNode, ok1 := e.ObjectOld.(*corev1.Node)
+			newNode, ok2 := e.ObjectNew.(*corev1.Node)
+			if !ok1 || !ok2 || !r.Shard.OwnsNode(newNode.Name) {
+				return false
+			}
+			if !IsExemptNode(oldNode) && IsExemptNode(newNode) {
+				return true
+			}
+			unhKey := r.unhealthyKey()
+			if !HasTaint(oldNode, unhKey) && HasTaint(newNode, unhKey) {
+				return true
+			}
+			return r.Policies != nil && !r.Policies.RelevantLabelsEqual(oldNode.Labels, newNode.Labels)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			node, ok := e.Object.(*corev1.Node)
+			return ok && r.Shard.OwnsNode(node.Name)
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// mapNodeAbortToReports enqueues all non-terminal NodeReports targeting a Node
+// that was deleted, exempted, escalated to unhealthy, or changed pool labels.
+func (r *NodeReportReconciler) mapNodeAbortToReports(ctx context.Context, obj client.Object) []reconcile.Request {
+	node, ok := obj.(*corev1.Node)
+	if !ok || node == nil || !r.Shard.OwnsNode(node.Name) {
+		return nil
+	}
+	items, err := r.listReportsForNode(ctx, node.Name)
+	if err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range items {
+		item := &items[i]
+		if item.Status.Phase.IsTerminal() {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{Name: item.Name})
+	}
+	return reqs
+}
+
 // SetupWithManager registers the field index and NodeReportReconciler.
 func (r *NodeReportReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Policies == nil {
@@ -1039,6 +1140,8 @@ func (r *NodeReportReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&nhv1alpha1.NodeReport{},
 			handler.EnqueueRequestsFromMapFunc(r.mapNodeReportToPendingSiblings),
 			builder.WithPredicates(NodeReportSiblingRefreshPredicate())).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.mapNodeAbortToReports),
+			builder.WithPredicates(r.NodeAbortPredicate())).
 		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.mapDiagnosticJobToReports),
 			builder.WithPredicates(DiagnosticJobPredicate())).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapDiagnosticPodToReports),
