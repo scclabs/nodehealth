@@ -1,32 +1,62 @@
 # NodeHealth Helm Chart
 
-本目录包含 NodeHealth 控制器的 Helm Chart，用于部署控制器 `Deployment`、`NodeReport` / `NodeHealthPolicy` CRD、最小权限 RBAC 以及可选的 `ServiceMonitor`、`PrometheusRule`、`PodDisruptionBudget` 和 `NetworkPolicy`。
+本目录包含 NodeHealth 控制器的 Helm Chart，用于部署控制器 `Deployment`、`NodeReport` / `NodeHealthPolicy` CRD、最小权限 RBAC 以及可选的 `nodehealth-straggler` 慢节点检测器、Failover Mutating Webhook、`ServiceMonitor`、`PrometheusRule`、Grafana Dashboard、`PodDisruptionBudget` 和 `NetworkPolicy`。
+
+> 如需完整的分阶段上线教程（环境自检、节点池策略与阈值标定、NPD/慢节点/热备补位集成及常见排障），请先阅读 **[部署指南](../../docs/deployment.md)**。
+
+## 前置条件
+
+- Kubernetes `1.28+`（支持 CRD CEL 校验规则）
+- Helm `3.12+`（支持 OCI Registry）
+- 若启用 L3 多维硬件压测（`nodehealth-diag`），请先确认集群 GPU 节点标签（`kubectl get nodes --show-labels`）及是否需要 `RuntimeClass`（`kubectl get runtimeclass`）
 
 ## 安装与升级
 
-从 GHCR OCI 仓库直接安装（默认拉取最新可用 Chart）：
+### 1. 快速演练安装（Dry-Run 推荐首次使用）
+
+仅评估规则并输出日志、Event 与指标，**不打污点、不建诊断 Job、不驱逐 Pod**：
 
 ```bash
 helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
   --namespace nodehealth-system --create-namespace \
-  --set controller.poolSelector="node-role.kubernetes.io/gpu=true"
+  --set controller.dryRun=true \
+  --set controller.poolSelector="node-role.kubernetes.io/gpu=true" \
+  --set controller.conditionHoldDuration="30s"
 ```
 
-如需从本地源码目录安装或调试：
+### 2. 生产 GPU/RDMA 集群安装（使用预置 Values 模板）
+
+仓库已提供与 [docs/integrations/policy-gpu-rdma-example.yaml](../../docs/integrations/policy-gpu-rdma-example.yaml) 对齐的生产配置模板（含双副本高可用、PDB、L3 多维压测资源天花板与白名单）：
+
+```bash
+# 按需修改模板中的 controller.poolSelector、controller.clusterName 与镜像前缀后执行
+helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
+  --namespace nodehealth-system --create-namespace \
+  -f docs/integrations/values-gpu-production-example.yaml
+```
+
+> **重要提示**：使用 8 卡多维压测策略时，必须通过 Helm 放宽 `controller.diagnosticMaxCPULimit`、`controller.diagnosticMaxMemoryLimit`、`controller.diagnosticAllowIPCLock`、`controller.diagnosticHostNetwork` 等全局安全天花板（上方生产模板已预设），否则 `NodeHealthPolicy` 编译将触发 `SecurityPolicyError`。
+
+### 3. 本地源码安装与离线部署
 
 ```bash
 helm upgrade --install nodehealth ./charts/nodehealth \
   --namespace nodehealth-system --create-namespace \
-  --set controller.poolSelector="node-role.kubernetes.io/gpu=true"
+  -f docs/integrations/values-quickstart-dryrun-example.yaml
 ```
 
-卸载 Release（CRD 默认受 `crds.keep=true` 保护，避免误删现存 `NodeReport` / `NodeHealthPolicy` 资源）：
+### 4. 升级后检查与安全卸载
 
 ```bash
+# 验证控制器就绪与策略状态
+kubectl -n nodehealth-system rollout status deployment/nodehealth-nodehealth
+kubectl get nodehealthpolicies
+
+# 卸载 Release（CRD 默认受 crds.keep=true 保护，避免误删现存 NodeReport / NodeHealthPolicy 资源）
 helm uninstall nodehealth --namespace nodehealth-system
 ```
 
-若需配合 `node-problem-detector`（NPD）上报 GPU Xid / RDMA 断链等内核事件，请独立部署官方 NPD Chart 并参考 [docs/integrations/npd-rules-example.yaml](../../docs/integrations/npd-rules-example.yaml) 加载自定义规则。
+若需配合 `node-problem-detector`（NPD）上报 GPU Xid / RDMA 断链等内核事件，请独立部署官方 NPD Chart 并参考 [docs/integrations/npd-rules-example.yaml](../../docs/integrations/npd-rules-example.yaml) 加载自定义规则（完整步骤见 [部署指南](../../docs/deployment.md#51-接入-l1-内核与硬件信号node-problem-detector)）。
 
 ## 配置参数参考
 
@@ -251,6 +281,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 
 ## 相关文档
 
+- [部署指南](../../docs/deployment.md)
 - [CRD 接口参考](../../docs/crd-reference.md)
 - [配置与运维指南](../../docs/configuration.md)
 - [安全与隔离架构](../../docs/security.md)

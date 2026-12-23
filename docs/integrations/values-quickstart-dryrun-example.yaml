@@ -1,0 +1,37 @@
+# Quickstart Shadow Mode (Dry-Run) values for first-time NodeHealth deployment.
+#
+# In dryRun mode, NodeHealth evaluates L1 conditions, L2 aggregation, and
+# QuarantineBudget rules and emits Events, logs, and Prometheus metrics,
+# WITHOUT tainting nodes, creating diagnostic Jobs, or draining Pods.
+#
+# Usage:
+#   helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
+#     --namespace nodehealth-system --create-namespace \
+#     -f docs/integrations/values-quickstart-dryrun-example.yaml
+#
+# After confirming node pool matching and alert accuracy, switch to
+# docs/integrations/values-gpu-production-example.yaml (dryRun: false).
+
+controller:
+  # Safe observation mode: no taints, no diagnostic Jobs, no Pod evictions.
+  dryRun: true
+
+  # Optional cluster identifier included in Webhook alert payloads.
+  clusterName: "my-gpu-cluster"
+
+  # Label selector matching the GPU/RDMA nodes managed by the default pool.
+  # Inspect your cluster labels first via:
+  #   kubectl get nodes --show-labels
+  # Common alternatives: "nvidia.com/gpu.present=true" or "accelerator=nvidia"
+  poolSelector: "node-role.kubernetes.io/gpu=true"
+
+  # Blast-radius circuit breaker: at most 5% of pool nodes (min 1) quarantined at once.
+  maxUnhealthyPercent: 5
+  maxUnhealthyMin: 1
+
+  # Debounce transient L1 NodeCondition spikes for 30s before taking action.
+  conditionHoldDuration: "30s"
+
+metrics:
+  enabled: true
+  secure: true

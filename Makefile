@@ -99,6 +99,10 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 		--set networkPolicy.enabled=true \
 		--set metrics.serviceMonitor.enabled=true \
 		--set metrics.prometheusRule.enabled=true >/dev/null
+	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
+		-f docs/integrations/values-quickstart-dryrun-example.yaml >/dev/null
+	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
+		-f docs/integrations/values-gpu-production-example.yaml >/dev/null
 
 .PHONY: helm-package
 helm-package: helm-lint ## Package the nodehealth chart into dist/.
