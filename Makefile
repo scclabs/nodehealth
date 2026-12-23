@@ -127,6 +127,11 @@ test-contract: manifests setup-envtest ## Run envtest contract and integration t
 	KUBEBUILDER_ASSETS="$$("$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" \
 		go test -tags=contract -race ./test/contract/... -count=1 -v
 
+.PHONY: test-e2e
+test-e2e: manifests setup-envtest ## Run full-stack automated E2E tests with real compiled binaries and apiserver.
+	KUBEBUILDER_ASSETS="$$("$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" \
+		go test -tags=e2e -race -timeout=10m ./test/e2e/... -count=1 -v
+
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter.
 	"$(GOLANGCI_LINT)" run

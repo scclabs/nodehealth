@@ -249,6 +249,9 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	var node corev1.Node
 	if err := r.Get(ctx, types.NamespacedName{Name: report.Spec.NodeName}, &node); err != nil {
 		if apierrors.IsNotFound(err) {
+			if cleanupErr := r.cleanupAbortingActiveReport(ctx, &report, nil, false); cleanupErr != nil {
+				return ctrl.Result{}, cleanupErr
+			}
 			r.clearActiveNodeJob(report.Spec.NodeName, "")
 			return ctrl.Result{}, r.finishReport(ctx, &report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy,
 				"NodeNotFound", fmt.Sprintf("Node %s no longer exists", report.Spec.NodeName), now, false)
@@ -992,6 +995,58 @@ func (r *NodeReportReconciler) mapDiagnosticPodToReports(ctx context.Context, ob
 	return matchDiagnosticOwnerReports(items, jobRef, pod.Annotations[ReportUIDAnnotation], pod.Labels[ReportLabel])
 }
 
+// NodeAbortPredicate admits only Node transitions that require immediate abort or
+// re-evaluation of active NodeReports (node deletion, exemption enabled, permanent
+// unhealthy escalation, or policy-relevant label changes), ignoring all steady-state
+// kubelet heartbeats and unrelated metadata updates.
+func (r *NodeReportReconciler) NodeAbortPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldNode, ok1 := e.ObjectOld.(*corev1.Node)
+			newNode, ok2 := e.ObjectNew.(*corev1.Node)
+			if !ok1 || !ok2 || !r.Shard.OwnsNode(newNode.Name) {
+				return false
+			}
+			if !IsExemptNode(oldNode) && IsExemptNode(newNode) {
+				return true
+			}
+			unhKey := r.unhealthyKey()
+			if !HasTaint(oldNode, unhKey) && HasTaint(newNode, unhKey) {
+				return true
+			}
+			return r.Policies != nil && !r.Policies.RelevantLabelsEqual(oldNode.Labels, newNode.Labels)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			node, ok := e.Object.(*corev1.Node)
+			return ok && r.Shard.OwnsNode(node.Name)
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// mapNodeAbortToReports enqueues all non-terminal NodeReports targeting a Node
+// that was deleted, exempted, escalated to unhealthy, or changed pool labels.
+func (r *NodeReportReconciler) mapNodeAbortToReports(ctx context.Context, obj client.Object) []reconcile.Request {
+	node, ok := obj.(*corev1.Node)
+	if !ok || node == nil || !r.Shard.OwnsNode(node.Name) {
+		return nil
+	}
+	items, err := r.listReportsForNode(ctx, node.Name)
+	if err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range items {
+		item := &items[i]
+		if item.Status.Phase.IsTerminal() {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{Name: item.Name})
+	}
+	return reqs
+}
+
 // SetupWithManager registers the field index and NodeReportReconciler.
 func (r *NodeReportReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Policies == nil {
@@ -1039,6 +1094,8 @@ func (r *NodeReportReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&nhv1alpha1.NodeReport{},
 			handler.EnqueueRequestsFromMapFunc(r.mapNodeReportToPendingSiblings),
 			builder.WithPredicates(NodeReportSiblingRefreshPredicate())).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.mapNodeAbortToReports),
+			builder.WithPredicates(r.NodeAbortPredicate())).
 		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.mapDiagnosticJobToReports),
 			builder.WithPredicates(DiagnosticJobPredicate())).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapDiagnosticPodToReports),
