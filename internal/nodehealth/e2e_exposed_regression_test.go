@@ -308,6 +308,65 @@ func TestNodeDeletedWithTwoSiblingDiagnosingReportsStillDeletesJob(t *testing.T)
 	}
 }
 
+func TestNodeDeletedRightAfterJobCreateBeforeStatusPersistedDeletesJob(t *testing.T) {
+	s := testScheme(t)
+	now := time.Date(2026, 12, 23, 8, 15, 0, 0, time.UTC)
+
+	repName := "rep-unbound-race"
+	repUID := types.UID("uid-unbound-race")
+	diagJob := &batchv1.Job{
+		Name:      DiagnosticJobName(repName),
+		Namespace: defaultDiagNamespace,
+		Labels: map[string]string{
+			ManagedByLabel: ManagedByValue,
+			NodeLabel:      SafeLabelValue(testGPUNode1),
+			ReportLabel:    SafeLabelValue(repName),
+		},
+		Annotations: map[string]string{
+			NodeNameAnnotation:  testGPUNode1,
+			ReportUIDAnnotation: string(repUID),
+		},
+	}
+	// Report has ReportFinalizer (added before Job creation) but Status.DiagnosticJob
+	// is still empty (simulating a 409 Conflict on Status().Update right before Node deletion).
+	rep := &nhv1alpha1.NodeReport{
+		Name:       repName,
+		UID:        repUID,
+		Finalizers: []string{ReportFinalizer},
+		Spec:       nhv1alpha1.NodeReportSpec{NodeName: testGPUNode1, Severity: nhv1alpha1.SeverityConfirmed, Reason: testNCCLReason},
+	}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithIndex(&nhv1alpha1.NodeReport{}, NodeNameIndexField, ExtractNodeReportNodeName).
+		WithObjects(diagJob, rep).
+		WithStatusSubresource(rep).
+		Build()
+
+	r := &NodeReportReconciler{
+		Client:       cl,
+		Scheme:       s,
+		UseNodeIndex: true,
+		Policies:     NewStaticPolicyStore(ResolvedPolicy{Budget: QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1}}),
+		Now:          func() time.Time { return now },
+	}
+	r.recordActiveNodeJob(testGPUNode1, defaultDiagNamespace+"/"+diagJob.Name)
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: rep.Name}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: defaultDiagNamespace, Name: diagJob.Name}, &batchv1.Job{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected unbound diagnostic Job deleted on NodeNotFound, got err=%v", err)
+	}
+	var got nhv1alpha1.NodeReport
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: rep.Name}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != nhv1alpha1.ReportPhaseConfirmedUnhealthy || len(got.Finalizers) != 0 {
+		t.Fatalf("expected ConfirmedUnhealthy with 0 finalizers, got phase=%s finalizers=%v", got.Status.Phase, got.Finalizers)
+	}
+}
+
 func TestNodeAbortPredicateAndMapping(t *testing.T) {
 	s := testScheme(t)
 	store := NewStaticPolicyStore(ResolvedPolicy{

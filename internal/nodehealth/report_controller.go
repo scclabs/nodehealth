@@ -19,6 +19,7 @@ package nodehealth
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -518,7 +519,9 @@ func (r *NodeReportReconciler) cleanupAbortingActiveReport(
 			}
 		}
 	}
-	if report.Status.DiagnosticJob == "" && report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing {
+	if report.Status.DiagnosticJob == "" &&
+		report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing &&
+		!controllerutil.ContainsFinalizer(report, ReportFinalizer) {
 		return nil
 	}
 	// Every caller aborts due to a Node-level transition (NodeNotFound, NodeExempted,
@@ -568,29 +571,71 @@ func (r *NodeReportReconciler) cleanupActiveReportOnDeletion(ctx context.Context
 
 func (r *NodeReportReconciler) deleteOwnedDiagnosticJob(ctx context.Context, report *nhv1alpha1.NodeReport) error {
 	r.cleanupGoldenPeerJob(ctx, report)
-	if report.Status.DiagnosticJob == "" {
+	diagNS := r.diagnosticNamespace()
+	if report.Status.DiagnosticJob != "" {
+		ns, name, ok := strings.Cut(report.Status.DiagnosticJob, "/")
+		if !ok || ns != diagNS || name == "" {
+			return nil
+		}
+		return r.deleteDiagnosticJobByName(ctx, report.Spec.NodeName, ns, name, "")
+	}
+	// Fallback when a diagnostic Job was created (and recorded in activeNodeJobs)
+	// right before a Status().Update 409 Conflict or crash prevented persisting
+	// report.Status.DiagnosticJob prior to abort or deletion.
+	if report.Name == "" {
 		return nil
 	}
-	ns, name, ok := strings.Cut(report.Status.DiagnosticJob, "/")
-	if !ok || ns != r.diagnosticNamespace() || name == "" {
-		return nil
+	candidates := make([]string, 0, 3)
+	if v, ok := r.activeNodeJobs.Load(report.Spec.NodeName); ok {
+		if entry, ok := v.(activeJobEntry); ok {
+			if ns, name, cutOK := strings.Cut(entry.ref, "/"); cutOK && ns == diagNS && name != "" {
+				candidates = append(candidates, name)
+			}
+		}
 	}
+	baseName := DiagnosticJobName(report.Name)
+	if !slices.Contains(candidates, baseName) {
+		candidates = append(candidates, baseName)
+	}
+	if report.UID != "" {
+		uidName := DiagnosticJobNameWithUID(report.Name, string(report.UID))
+		if uidName != baseName && !slices.Contains(candidates, uidName) {
+			candidates = append(candidates, uidName)
+		}
+	}
+	for _, name := range candidates {
+		if err := r.deleteDiagnosticJobByName(ctx, report.Spec.NodeName, diagNS, name, string(report.UID)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *NodeReportReconciler) deleteDiagnosticJobByName(
+	ctx context.Context,
+	nodeName, ns, name, requireUID string,
+) error {
+	jobRef := ns + "/" + name
 	var job batchv1.Job
 	if err := r.getJobDirectFallback(ctx, types.NamespacedName{Namespace: ns, Name: name}, &job); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.clearActiveNodeJob(report.Spec.NodeName, report.Status.DiagnosticJob)
+			r.clearActiveNodeJob(nodeName, jobRef)
 			return nil
 		}
 		return err
 	}
-	if job.Labels[ManagedByLabel] != ManagedByValue || !jobTargetsNode(&job, report.Spec.NodeName) {
+	if job.Labels[ManagedByLabel] != ManagedByValue || !jobTargetsNode(&job, nodeName) {
+		return nil
+	}
+	if requireUID != "" && job.Annotations[ReportUIDAnnotation] != "" &&
+		job.Annotations[ReportUIDAnnotation] != requireUID {
 		return nil
 	}
 	prop := metav1.DeletePropagationBackground
 	if err := r.Delete(ctx, &job, &client.DeleteOptions{PropagationPolicy: &prop}); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	r.clearActiveNodeJob(report.Spec.NodeName, report.Status.DiagnosticJob)
+	r.clearActiveNodeJob(nodeName, jobRef)
 	return nil
 }
 
