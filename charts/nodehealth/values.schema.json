@@ -121,6 +121,7 @@
           "additionalProperties": false,
           "properties": {
             "enabled": { "type": "boolean" },
+            "ingress": { "type": "array", "items": { "type": "object" } },
             "egress": { "type": "array", "items": { "type": "object" } }
           }
         }
@@ -240,6 +241,7 @@
                 "certName": { "type": "string" },
                 "keyName": { "type": "string" },
                 "secretName": { "type": "string" },
+                "caBundle": { "type": "string" },
                 "certManager": {
                   "type": "object",
                   "additionalProperties": false,
@@ -295,7 +297,11 @@
         "prometheusURL": { "type": "string" },
         "prometheusTimeout": { "type": "string" },
         "prometheusCAFile": { "type": "string" },
+        "prometheusCASecretName": { "type": "string" },
+        "prometheusCAKey": { "type": "string" },
         "prometheusBearerTokenFile": { "type": "string" },
+        "prometheusBearerTokenSecretName": { "type": "string" },
+        "prometheusBearerTokenKey": { "type": "string" },
         "prometheusInsecureSkipVerify": { "type": "boolean" },
         "promNodeLabel": { "type": "string" },
         "promRDMANodeLabel": { "type": "string" },

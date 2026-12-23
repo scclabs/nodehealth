@@ -23,6 +23,7 @@ package nodehealth
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -678,10 +679,11 @@ type MatchedCondition struct {
 // ready-to-act QuarantineUnhealthy and QuarantineSuspected rules from rules
 // still waiting for their holdDuration to elapse.
 type ConditionEvaluation struct {
-	ReadyUnhealthy *MatchedCondition
-	UnhealthyWait  time.Duration
-	ReadySuspected *MatchedCondition
-	SuspectedWait  time.Duration
+	ReadyUnhealthy    *MatchedCondition
+	UnhealthyWait     time.Duration
+	ReadySuspected    *MatchedCondition
+	ReadySuspectedAll []MatchedCondition
+	SuspectedWait     time.Duration
 }
 
 // AnyMatched reports whether any configured condition rule matched the Node.
@@ -737,15 +739,20 @@ func EvaluateConditionRules(
 			hold := rule.EffectiveHoldDuration(defaultHold)
 			var remaining time.Duration
 			if hold > 0 && !c.LastTransitionTime.IsZero() {
-				if elapsed := now.Sub(c.LastTransitionTime.Time); elapsed < hold {
+				elapsed := max(now.Sub(c.LastTransitionTime.Time), 0)
+				if elapsed < hold {
 					remaining = hold - elapsed
 				}
 			}
 			if rule.EffectiveAction() == nhv1alpha1.ConditionActionSuspected {
 				if remaining > 0 {
 					res.SuspectedWait = minPositiveDuration(res.SuspectedWait, remaining)
-				} else if res.ReadySuspected == nil || earlierCondition(c, res.ReadySuspected.Cond) {
-					res.ReadySuspected = &MatchedCondition{Rule: rule, Cond: c}
+				} else {
+					matched := MatchedCondition{Rule: rule, Cond: c}
+					res.ReadySuspectedAll = append(res.ReadySuspectedAll, matched)
+					if res.ReadySuspected == nil || earlierCondition(c, res.ReadySuspected.Cond) {
+						res.ReadySuspected = &MatchedCondition{Rule: rule, Cond: c}
+					}
 				}
 			} else {
 				if remaining > 0 {
@@ -755,6 +762,17 @@ func EvaluateConditionRules(
 				}
 			}
 		}
+	}
+	if len(res.ReadySuspectedAll) > 1 {
+		slices.SortStableFunc(res.ReadySuspectedAll, func(a, b MatchedCondition) int {
+			if earlierCondition(a.Cond, b.Cond) {
+				return -1
+			}
+			if earlierCondition(b.Cond, a.Cond) {
+				return 1
+			}
+			return strings.Compare(string(a.Rule.Type), string(b.Rule.Type))
+		})
 	}
 	return res
 }

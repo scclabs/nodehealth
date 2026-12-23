@@ -362,6 +362,7 @@ func countActiveReportsWithRecent(
 		return activeCount, ""
 	}
 	kept := pending[:0]
+	dedupReason := ""
 	for _, rec := range pending {
 		if !now.Before(rec.expiresAt) {
 			continue
@@ -370,20 +371,22 @@ func countActiveReportsWithRecent(
 			continue
 		}
 		kept = append(kept, rec)
-		if rec.name == incoming.Name {
-			shard.recent[nodeName] = kept
-			return 0, "already_exists"
+		if dedupReason == "" {
+			if rec.name == incoming.Name {
+				dedupReason = "already_exists"
+			} else if rec.taskRef == incoming.Spec.TaskRef {
+				dedupReason = "active_task_report"
+			}
 		}
 		activeCount++
-		if rec.taskRef != "" && rec.taskRef == incoming.Spec.TaskRef {
-			shard.recent[nodeName] = kept
-			return 0, "active_task_report"
-		}
 	}
 	if len(kept) == 0 {
 		delete(shard.recent, nodeName)
 	} else {
 		shard.recent[nodeName] = kept
+	}
+	if dedupReason != "" {
+		return 0, dedupReason
 	}
 	return activeCount, ""
 }
@@ -624,19 +627,27 @@ func extractEventTaskRef(ev *eventsv1.Event) string {
 	if name == "" || kind == kindNode {
 		return ""
 	}
-	ns := strings.TrimSpace(ev.Regarding.Namespace)
-	if ns != "" {
-		// Always bind to the RBAC-enforced Event namespace (validated equal above).
-		ns = strings.TrimSpace(ev.Namespace)
-	}
+	evNS := strings.TrimSpace(ev.Namespace)
+	regNS := strings.TrimSpace(ev.Regarding.Namespace)
+	// Strip '/' from name/kind so a tenant cannot forge an arbitrary namespace
+	// prefix in Spec.TaskRef when regarding.namespace is omitted.
+	safeName := strings.ReplaceAll(name, "/", "_")
+	safeKind := strings.ReplaceAll(strings.ToLower(kind), "/", "_")
 	var ref string
 	switch {
-	case ns != "":
-		ref = ns + "/" + name
-	case kind != "":
-		ref = strings.ToLower(kind) + "/" + name
+	case regNS != "" && evNS != "":
+		// Always bind to the RBAC-enforced Event namespace (validated equal above).
+		ref = evNS + "/" + safeName
+	case evNS != "":
+		if safeKind != "" {
+			ref = evNS + "/" + safeKind + ":" + safeName
+		} else {
+			ref = evNS + "/" + safeName
+		}
+	case safeKind != "":
+		ref = safeKind + "/" + safeName
 	default:
-		ref = name
+		ref = safeName
 	}
 	return sanitizeSingleLine(ref, maxReportTaskRefLen)
 }

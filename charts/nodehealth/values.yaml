@@ -69,6 +69,7 @@ networkPolicy:
   webhookCIDRs: []
   diagnosticPodIsolation:
     enabled: true
+    ingress: []
     egress: []
 
 controller:
@@ -161,6 +162,7 @@ controller:
       certName: "tls.crt"
       keyName: "tls.key"
       secretName: ""
+      caBundle: ""
       certManager:
         enabled: false
         issuerRef:
@@ -205,7 +207,11 @@ stragglerDetector:
   prometheusURL: ""
   prometheusTimeout: "15s"
   prometheusCAFile: ""
+  prometheusCASecretName: ""
+  prometheusCAKey: "ca.crt"
   prometheusBearerTokenFile: ""
+  prometheusBearerTokenSecretName: ""
+  prometheusBearerTokenKey: "token"
   prometheusInsecureSkipVerify: false
   promNodeLabel: "Hostname"
   promRDMANodeLabel: "instance"

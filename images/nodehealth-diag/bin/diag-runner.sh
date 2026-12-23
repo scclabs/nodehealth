@@ -7,7 +7,7 @@ SUITE="${DIAG_SUITE:-gpu-deep-verify}"
 INJECT_SDC="${DIAG_INJECT_SDC:-false}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --suite) SUITE="$2"; shift 2 ;;
+    --suite) [[ $# -ge 2 ]] || { log_warn "Missing value for $1"; exit 1; }; SUITE="$2"; shift 2 ;;
     --inject-sdc) INJECT_SDC="true"; shift ;;
     *) log_warn "Ignoring unknown argument: $1"; shift ;;
   esac

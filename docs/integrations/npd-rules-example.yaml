@@ -32,6 +32,9 @@
 #   --config.custom-plugin-monitor=/config/gpu-throttled-custom-monitor.json
 #
 # Mount a writable emptyDir at /var/run/nodehealth-npd for sliding-window delta state files.
+# IMPORTANT: `check_gpu_zombie.sh` inspects host PIDs returned by `nvidia-smi` under /proc;
+# deploy node-problem-detector with `hostPID: true` (or mount host `/proc` and pass
+# `--proc-root /host/proc`) whenever enabling the GPUZombieProcess rule.
 # Reference implementations for the custom plugin scripts mounted at
 # /opt/nodehealth-plugins/ are provided in docs/integrations/npd-plugins/:
 #   - check_dcgm_health.sh

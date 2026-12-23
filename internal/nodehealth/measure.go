@@ -160,7 +160,7 @@ func FormatReportName(prefix, nodeName, suffix string) string {
 	if avail <= 0 {
 		out := headPrefix + tail
 		if len(out) > maxK8sNameLen {
-			return out[len(out)-maxK8sNameLen:]
+			out = out[len(out)-maxK8sNameLen:]
 		}
 		return strings.Trim(out, "-")
 	}
@@ -214,15 +214,31 @@ func MatchesAllowedImagePrefix(image string, prefixes []string) bool {
 		if p == "" || !strings.HasPrefix(image, p) {
 			continue
 		}
+		if len(image) == len(p) {
+			return true
+		}
 		last := p[len(p)-1]
 		if last == '/' || last == ':' || last == '@' {
 			return true
 		}
-		if len(image) == len(p) {
-			return true
+		// If the prefix already pins a specific tag (':' after the last '/'
+		// without an '@'), forbid appending '@sha256:...' or '/...' because
+		// container runtimes ignore the tag when a digest is appended.
+		lastSlash := strings.LastIndexByte(p, '/')
+		if lastColon := strings.LastIndexByte(p, ':'); lastColon > lastSlash && !strings.Contains(p[lastSlash+1:], "@") {
+			continue
 		}
 		next := image[len(p)]
-		if next == '/' || next == ':' || next == '@' {
+		switch next {
+		case '/', '@':
+			return true
+		case ':':
+			// For unqualified prefixes without '/', reject "prefix:port/repo"
+			// because OCI/containerd parses the first segment with ':' as a
+			// registry host:port rather than a repository tag.
+			if lastSlash < 0 && strings.ContainsRune(image[len(p)+1:], '/') {
+				continue
+			}
 			return true
 		}
 	}
@@ -464,7 +480,23 @@ func ParseAllDiagnosticMetrics(output string) []nhv1alpha1.DiagnosticMetric {
 		}
 	}
 	if len(metrics) > maxParsedMetrics {
-		metrics = append([]nhv1alpha1.DiagnosticMetric(nil), metrics[len(metrics)-maxParsedMetrics:]...)
+		// Deduplicate by metric name (preserving the latest value per distinct
+		// metric in last-seen order) before applying the etcd status cap so
+		// verbose repeated lines never evict earlier required benchmark metrics.
+		lastIdx := make(map[string]int, len(metrics))
+		for i, m := range metrics {
+			lastIdx[m.Name] = i
+		}
+		dedup := make([]nhv1alpha1.DiagnosticMetric, 0, len(lastIdx))
+		for i, m := range metrics {
+			if lastIdx[m.Name] == i {
+				dedup = append(dedup, m)
+			}
+		}
+		metrics = dedup
+		if len(metrics) > maxParsedMetrics {
+			metrics = append([]nhv1alpha1.DiagnosticMetric(nil), metrics[len(metrics)-maxParsedMetrics:]...)
+		}
 	}
 	return metrics
 }

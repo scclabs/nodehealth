@@ -73,6 +73,10 @@ const (
 	// on diagnostic Jobs so fault reports never attach to completed Patrol/Verify Jobs.
 	ReportActionAnnotation = "nodehealth.scclabs.dev/report-action"
 
+	// DiagnosticProfileAnnotation records the diagnostic profile name that created a Job
+	// so sibling reports with mismatched profiles never cross-attach or mis-evaluate metrics.
+	DiagnosticProfileAnnotation = "nodehealth.scclabs.dev/diagnostic-profile"
+
 	diagnosticContainerName = "diagnostic"
 	defaultDiagNamespace    = "nodehealth-system"
 	defaultDiagTimeoutSec   = int64(300)
@@ -205,6 +209,16 @@ type NodeReportReconciler struct {
 	// activeNodeJobs tracks the in-flight diagnostic Job (activeJobEntry) per
 	// node so concurrent reconcilers immediately reuse it even before informer sync.
 	activeNodeJobs sync.Map
+
+	// activePeerJobs tracks the in-flight Golden Peer responder Job per target
+	// node so concurrent sibling reports share a single standby peer lease.
+	activePeerJobs sync.Map
+}
+
+type activePeerJobEntry struct {
+	jobName    string
+	peerNode   string
+	reportName string
 }
 
 // Reconcile drives one NodeReport through aggregation, quarantine, diagnostic Job, and verdict.
@@ -254,6 +268,9 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	if action != nhv1alpha1.ActionVerify && IsExemptNode(&node) {
+		if err := r.cleanupAbortingActiveReport(ctx, &report, &node, !isNonFaultAction(action)); err != nil {
+			return ctrl.Result{}, err
+		}
 		msg := fmt.Sprintf("Node %s is exempt from automatic quarantine (%s=true)", node.Name, ExemptAnnotation)
 		r.event(&report, corev1.EventTypeNormal, "NodeExempted", msg)
 		return ctrl.Result{}, r.finishReport(ctx, &report, beforeStatus, nhv1alpha1.ReportPhaseCleared,
@@ -262,6 +279,9 @@ func (r *NodeReportReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	eff, inPool := r.Policies.ResolveForNode(&node)
 	if !inPool {
+		if err := r.cleanupAbortingActiveReport(ctx, &report, &node, !isNonFaultAction(action)); err != nil {
+			return ctrl.Result{}, err
+		}
 		msg := fmt.Sprintf("Node %s does not match configured pool selector; report ignored", node.Name)
 		return ctrl.Result{}, r.finishReport(ctx, &report, beforeStatus, nhv1alpha1.ReportPhaseCleared,
 			"OutOfPool", msg, now, false)
@@ -295,6 +315,9 @@ func (r *NodeReportReconciler) reconcileFaultReport(
 	// If the node already holds a permanent unhealthy taint, settle immediately
 	// rather than running a diagnostic Job and falsely reporting Cleared.
 	if HasTaint(node, r.unhealthyKey()) {
+		if err := r.cleanupAbortingActiveReport(ctx, report, node, true); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy,
 			"AlreadyUnhealthy", fmt.Sprintf("Node %s already holds permanent taint %s", node.Name, r.unhealthyKey()), now, true)
 	}
@@ -330,7 +353,11 @@ func (r *NodeReportReconciler) reconcileFaultReport(
 	}
 
 	// Step 1: Multi-task aggregation, window expiry, cooldown, and flapping checks for Suspected reports.
-	if severity == nhv1alpha1.SeveritySuspected && report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing {
+	// Skip preflight once this report already entered Diagnosing or bound a diagnostic Job
+	// (including L3 budget-blocked retries whose Job has already finished).
+	if severity == nhv1alpha1.SeveritySuspected &&
+		report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing &&
+		report.Status.DiagnosticJob == "" {
 		done, res, err := r.reconcileSuspectedPreflight(ctx, report, beforeStatus, node, eff, now)
 		if done || err != nil {
 			return res, err
@@ -390,7 +417,9 @@ func (r *NodeReportReconciler) hasBoundFinishedDiagnosticJob(
 	report *nhv1alpha1.NodeReport,
 	nodeName string,
 ) (bool, error) {
-	if report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing || report.Status.DiagnosticJob == "" {
+	if (report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing &&
+		report.Status.Phase != nhv1alpha1.ReportPhaseBlockedByBudget) ||
+		report.Status.DiagnosticJob == "" {
 		return false, nil
 	}
 	ns, name, ok := strings.Cut(report.Status.DiagnosticJob, "/")
@@ -404,7 +433,7 @@ func (r *NodeReportReconciler) hasBoundFinishedDiagnosticJob(
 		}
 		return false, err
 	}
-	if bound.Labels[ManagedByLabel] != ManagedByValue || !jobTargetsNode(&bound, nodeName) {
+	if bound.Labels[ManagedByLabel] != ManagedByValue || isGoldenPeerResponderJob(&bound) || !jobTargetsNode(&bound, nodeName) {
 		return false, nil
 	}
 	succeeded, failed := jobOutcome(&bound)
@@ -466,10 +495,26 @@ func (r *NodeReportReconciler) handleDeletion(ctx context.Context, report *nhv1a
 	return r.removeFinalizer(ctx, report)
 }
 
-func (r *NodeReportReconciler) cleanupActiveReportOnDeletion(ctx context.Context, report *nhv1alpha1.NodeReport) error {
-	unlock := r.lockNodeDiag(report.Spec.NodeName)
-	defer unlock()
-
+func (r *NodeReportReconciler) cleanupAbortingActiveReport(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	node *corev1.Node,
+	stripSuspected bool,
+) error {
+	if stripSuspected && node != nil && HasTaint(node, r.suspectedKey()) {
+		orig := node.DeepCopy()
+		if RemoveTaint(node, r.suspectedKey()) {
+			if !HasTaint(node, r.unhealthyKey()) {
+				ClearQuarantineAnnotations(node)
+			}
+			if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+				return err
+			}
+		}
+	}
+	if report.Status.DiagnosticJob == "" && report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing {
+		return nil
+	}
 	otherActive, err := r.hasOtherActiveDiagnosingReport(ctx, report.Spec.NodeName, report.Name, report.Status.DiagnosticJob)
 	if err != nil {
 		return err
@@ -477,21 +522,42 @@ func (r *NodeReportReconciler) cleanupActiveReportOnDeletion(ctx context.Context
 	if otherActive {
 		return nil
 	}
-	if report.Spec.Action != nhv1alpha1.ActionPatrol {
-		var node corev1.Node
-		if err := r.Get(ctx, types.NamespacedName{Name: report.Spec.NodeName}, &node); err == nil {
-			orig := node.DeepCopy()
-			if RemoveTaint(&node, r.suspectedKey()) {
-				if !HasTaint(&node, r.unhealthyKey()) {
-					ClearQuarantineAnnotations(&node)
-				}
-				if patchErr := patchNodeOptimistic(ctx, r.Client, orig, &node); patchErr != nil {
-					return patchErr
-				}
-			}
-		} else if !apierrors.IsNotFound(err) {
+	return r.deleteOwnedDiagnosticJob(ctx, report)
+}
+
+func (r *NodeReportReconciler) cleanupActiveReportOnDeletion(ctx context.Context, report *nhv1alpha1.NodeReport) error {
+	unlock := r.lockNodeDiag(report.Spec.NodeName)
+	defer unlock()
+
+	if !isNonFaultAction(report.Spec.Action) {
+		otherFault, err := r.hasOtherActiveFaultDiagnosingReport(ctx, report.Spec.NodeName, report.Name)
+		if err != nil {
 			return err
 		}
+		if !otherFault {
+			var node corev1.Node
+			if err := r.Get(ctx, types.NamespacedName{Name: report.Spec.NodeName}, &node); err == nil {
+				orig := node.DeepCopy()
+				if RemoveTaint(&node, r.suspectedKey()) {
+					if !HasTaint(&node, r.unhealthyKey()) {
+						ClearQuarantineAnnotations(&node)
+					}
+					if patchErr := patchNodeOptimistic(ctx, r.Client, orig, &node); patchErr != nil {
+						return patchErr
+					}
+				}
+			} else if !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+	}
+
+	otherActive, err := r.hasOtherActiveDiagnosingReport(ctx, report.Spec.NodeName, report.Name, report.Status.DiagnosticJob)
+	if err != nil {
+		return err
+	}
+	if otherActive {
+		return nil
 	}
 	return r.deleteOwnedDiagnosticJob(ctx, report)
 }
@@ -532,6 +598,24 @@ func (r *NodeReportReconciler) removeFinalizer(ctx context.Context, report *nhv1
 	return r.Update(ctx, report)
 }
 
+func (r *NodeReportReconciler) hasOtherActiveFaultDiagnosingReport(ctx context.Context, nodeName, excludeName string) (bool, error) {
+	items, err := r.listReportsForNode(ctx, nodeName)
+	if err != nil {
+		return false, err
+	}
+	for i := range items {
+		item := &items[i]
+		if item.Name == excludeName || !item.DeletionTimestamp.IsZero() ||
+			item.Status.Phase.IsTerminal() || isNonFaultAction(item.Spec.Action) {
+			continue
+		}
+		if item.Status.Phase == nhv1alpha1.ReportPhaseDiagnosing || item.Status.DiagnosticJob != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (r *NodeReportReconciler) hasOtherActiveDiagnosingReport(ctx context.Context, nodeName, excludeName, jobRef string) (bool, error) {
 	items, err := r.listReportsForNode(ctx, nodeName)
 	if err != nil {
@@ -542,7 +626,13 @@ func (r *NodeReportReconciler) hasOtherActiveDiagnosingReport(ctx context.Contex
 		if item.Name == excludeName || !item.DeletionTimestamp.IsZero() || item.Status.Phase.IsTerminal() {
 			continue
 		}
-		if item.Status.Phase == nhv1alpha1.ReportPhaseDiagnosing || (jobRef != "" && item.Status.DiagnosticJob == jobRef) {
+		if jobRef != "" {
+			if item.Status.DiagnosticJob == jobRef {
+				return true, nil
+			}
+			continue
+		}
+		if item.Status.Phase == nhv1alpha1.ReportPhaseDiagnosing {
 			return true, nil
 		}
 	}
@@ -563,7 +653,7 @@ func (r *NodeReportReconciler) ensureSuspectedTaint(ctx context.Context, node *c
 		if apierrors.IsConflict(err) {
 			var fresh corev1.Node
 			if getErr := r.Get(ctx, types.NamespacedName{Name: node.Name}, &fresh); getErr == nil {
-				if HasTaint(&fresh, r.unhealthyKey()) || HasTaint(&fresh, r.suspectedKey()) {
+				if HasTaint(&fresh, r.suspectedKey()) && !HasTaint(&fresh, r.unhealthyKey()) {
 					*node = fresh
 					return false, nil
 				}
@@ -780,7 +870,11 @@ func DiagnosticJobPredicate() predicate.Funcs {
 // sibling reports on the same node are intentionally excluded so they do not
 // race the owning report's settleSiblingReports and launch a duplicate Job.
 func (r *NodeReportReconciler) mapDiagnosticJobToReports(ctx context.Context, obj client.Object) []reconcile.Request {
-	nodeName := obj.GetAnnotations()[NodeNameAnnotation]
+	isPeerResponder := obj.GetLabels()[GoldenPeerRoleLabel] == goldenPeerRoleResponder
+	nodeName := obj.GetAnnotations()[GoldenPeerTargetNodeAnnotation]
+	if nodeName == "" {
+		nodeName = obj.GetAnnotations()[NodeNameAnnotation]
+	}
 	if nodeName != "" && !r.Shard.OwnsNode(nodeName) {
 		return nil
 	}
@@ -801,7 +895,11 @@ func (r *NodeReportReconciler) mapDiagnosticJobToReports(ctx context.Context, ob
 	if job, ok := obj.(*batchv1.Job); ok {
 		s, f := jobOutcome(job)
 		if !job.DeletionTimestamp.IsZero() || s || f {
-			r.clearActiveNodeJob(nodeName, jobRef)
+			if isPeerResponder {
+				r.clearActivePeerJob(nodeName, job.Name)
+			} else {
+				r.clearActiveNodeJob(nodeName, jobRef)
+			}
 		}
 	}
 	items, err := r.listReportsForNode(ctx, nodeName)
@@ -873,7 +971,10 @@ func (r *NodeReportReconciler) mapDiagnosticPodToReports(ctx context.Context, ob
 	if jobName == "" {
 		return nil
 	}
-	nodeName := pod.Annotations[NodeNameAnnotation]
+	nodeName := pod.Annotations[GoldenPeerTargetNodeAnnotation]
+	if nodeName == "" {
+		nodeName = pod.Annotations[NodeNameAnnotation]
+	}
 	if nodeName == "" {
 		nodeName = pod.Spec.NodeName
 	}

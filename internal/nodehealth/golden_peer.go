@@ -40,6 +40,10 @@ const (
 	// peer responder Job or NodeReport.
 	GoldenPeerNodeAnnotation = DefaultAnnotationPrefix + "golden-peer-node"
 
+	// GoldenPeerTargetNodeAnnotation records the target Node being diagnosed by a
+	// Golden Peer responder Job so watch events route back to the owning target NodeReport.
+	GoldenPeerTargetNodeAnnotation = DefaultAnnotationPrefix + "golden-peer-target-node"
+
 	// GoldenPeerRoleLabel marks Golden Peer responder Jobs so they are never
 	// confused with primary target diagnostic Jobs on the same Node.
 	GoldenPeerRoleLabel = DefaultAnnotationPrefix + "diagnostic-role"
@@ -92,10 +96,12 @@ func (r *NodeReportReconciler) buildGoldenPeerResponderJob(
 	job.Labels[NodeLabel] = SafeLabelValue(peerNode)
 	job.Annotations[NodeNameAnnotation] = peerNode
 	job.Annotations[GoldenPeerNodeAnnotation] = peerNode
+	job.Annotations[GoldenPeerTargetNodeAnnotation] = report.Spec.NodeName
 	job.Spec.Template.Labels[GoldenPeerRoleLabel] = goldenPeerRoleResponder
 	job.Spec.Template.Labels[NodeLabel] = SafeLabelValue(peerNode)
 	job.Spec.Template.Annotations[NodeNameAnnotation] = peerNode
 	job.Spec.Template.Annotations[GoldenPeerNodeAnnotation] = peerNode
+	job.Spec.Template.Annotations[GoldenPeerTargetNodeAnnotation] = report.Spec.NodeName
 	job.Spec.Template.Spec.Affinity = &corev1.Affinity{
 		NodeAffinity: &corev1.NodeAffinity{
 			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
@@ -131,6 +137,16 @@ func (r *NodeReportReconciler) prepareGoldenPeerProfile(
 	}
 
 	peerJobName := GoldenPeerJobName(report.Name)
+	peerOwnerReport := report.Name
+	fromActiveMap := false
+	if v, ok := r.activePeerJobs.Load(targetNode.Name); ok {
+		if entry, ok := v.(activePeerJobEntry); ok && entry.jobName != "" {
+			peerJobName = entry.jobName
+			peerOwnerReport = entry.reportName
+			fromActiveMap = true
+		}
+	}
+
 	var peerJob batchv1.Job
 	err := r.getJobDirectFallback(ctx, types.NamespacedName{Namespace: diagNS, Name: peerJobName}, &peerJob)
 	switch {
@@ -138,9 +154,17 @@ func (r *NodeReportReconciler) prepareGoldenPeerProfile(
 		peerNode := peerJob.Annotations[GoldenPeerNodeAnnotation]
 		succeeded, failed := jobOutcome(&peerJob)
 		if succeeded || failed {
-			_ = r.deleteGoldenPeerJob(ctx, diagNS, peerJobName, peerNode, report.Name)
+			r.clearActivePeerJob(targetNode.Name, peerJobName)
+			_ = r.deleteGoldenPeerJob(ctx, diagNS, peerJobName, peerNode, peerOwnerReport)
 			return r.goldenPeerFallback(ctx, report, targetNode, prof,
 				fmt.Sprintf("golden peer responder job %s/%s terminated prematurely on node %s", diagNS, peerJobName, peerNode))
+		}
+		if !fromActiveMap {
+			r.activePeerJobs.Store(targetNode.Name, activePeerJobEntry{
+				jobName:    peerJobName,
+				peerNode:   peerNode,
+				reportName: peerOwnerReport,
+			})
 		}
 		pods, podErr := r.listDiagnosticPodsForJob(ctx, diagNS, peerJobName)
 		if podErr != nil {
@@ -158,13 +182,20 @@ func (r *NodeReportReconciler) prepareGoldenPeerProfile(
 			startTimeout = 180
 		}
 		if !peerJob.CreationTimestamp.IsZero() && now.Sub(peerJob.CreationTimestamp.Time) >= time.Duration(startTimeout)*time.Second {
-			_ = r.deleteGoldenPeerJob(ctx, diagNS, peerJobName, peerNode, report.Name)
+			r.clearActivePeerJob(targetNode.Name, peerJobName)
+			_ = r.deleteGoldenPeerJob(ctx, diagNS, peerJobName, peerNode, peerOwnerReport)
 			return r.goldenPeerFallback(ctx, report, targetNode, prof,
 				fmt.Sprintf("golden peer responder job %s/%s did not become ready within %ds", diagNS, peerJobName, startTimeout))
 		}
 		return prof, true, nil, nil
 
-	case !apierrors.IsNotFound(err):
+	case apierrors.IsNotFound(err):
+		if fromActiveMap {
+			r.clearActivePeerJob(targetNode.Name, peerJobName)
+			peerJobName = GoldenPeerJobName(report.Name)
+		}
+
+	default:
 		return prof, false, nil, err
 	}
 
@@ -183,6 +214,11 @@ func (r *NodeReportReconciler) prepareGoldenPeerProfile(
 		r.GoldenPeerPool.ReleaseGoldenPeer(peerNode, report.Name)
 		return prof, false, nil, createErr
 	}
+	r.activePeerJobs.Store(targetNode.Name, activePeerJobEntry{
+		jobName:    peerJobName,
+		peerNode:   peerNode,
+		reportName: report.Name,
+	})
 	log.FromContext(ctx).Info("Launched Golden Peer responder Job on standby Node",
 		"node", targetNode.Name, "peerNode", peerNode, "report", report.Name, "peerJob", diagNS+"/"+peerJobName)
 	return prof, true, nil, nil
@@ -225,14 +261,42 @@ func withGoldenPeerEnv(prof DiagnosticProfileConfig, peerNode, peerPodIP string)
 	return cloned
 }
 
+func (r *NodeReportReconciler) clearActivePeerJob(nodeName, jobName string) {
+	if nodeName == "" {
+		return
+	}
+	if v, ok := r.activePeerJobs.Load(nodeName); ok {
+		if entry, ok := v.(activePeerJobEntry); ok && (jobName == "" || entry.jobName == jobName) {
+			r.activePeerJobs.CompareAndDelete(nodeName, v)
+		}
+	}
+}
+
 func (r *NodeReportReconciler) cleanupGoldenPeerJob(ctx context.Context, report *nhv1alpha1.NodeReport) {
 	if report == nil || report.Name == "" {
 		return
 	}
 	diagNS := r.diagnosticNamespace()
+	if v, ok := r.activePeerJobs.Load(report.Spec.NodeName); ok {
+		if entry, ok := v.(activePeerJobEntry); ok && entry.jobName != "" {
+			r.clearActivePeerJob(report.Spec.NodeName, entry.jobName)
+			_ = r.deleteGoldenPeerJob(ctx, diagNS, entry.jobName, entry.peerNode, entry.reportName)
+			return
+		}
+	}
+	// Fast path: skip any API/cache lookup when GoldenPeer pooling is not enabled
+	// or when this report never entered Diagnosing/bound a diagnostic Job.
+	if r.GoldenPeerPool == nil ||
+		(report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing &&
+			report.Status.Phase != nhv1alpha1.ReportPhaseBlockedByBudget &&
+			report.Status.DiagnosticJob == "") {
+		return
+	}
 	peerJobName := GoldenPeerJobName(report.Name)
 	var peerJob batchv1.Job
-	if err := r.getJobDirectFallback(ctx, types.NamespacedName{Namespace: diagNS, Name: peerJobName}, &peerJob); err != nil {
+	// Query informer cache only on cold fallback (never fire uncached APIReader
+	// GETs on every terminal report when GoldenPeer was not used).
+	if err := r.Get(ctx, types.NamespacedName{Namespace: diagNS, Name: peerJobName}, &peerJob); err != nil {
 		return
 	}
 	if !isGoldenPeerResponderJob(&peerJob) {

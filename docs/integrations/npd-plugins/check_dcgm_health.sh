@@ -27,7 +27,7 @@ while [[ $# -gt 0 ]]; do
     --check-fabric-manager) CHECK_FABRIC_MANAGER=true; shift ;;
     --check-peermem) CHECK_PEERMEM=true; shift ;;
     --check-pcie-acs) CHECK_PCIE_ACS=true; shift ;;
-    --host) DCGM_HOST="$2"; shift 2 ;;
+    --host) [[ $# -ge 2 ]] || emit_fail "Missing value for $1"; DCGM_HOST="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
@@ -57,14 +57,18 @@ if command -v dcgmi >/dev/null 2>&1 && [[ "${DCGM_PLUGIN_SKIP_DCGMI:-false}" != 
   fi
 fi
 
-# 2. Query ECC uncorrectable errors, row remap failures/pending, and PCIe link state via nvidia-smi.
+# 2. Query ECC uncorrectable errors, row remap failures/pending, PCIe link state, and GPU utilization via nvidia-smi.
 FAILURES=()
 QUERY_FIELDS="index,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max,ecc.errors.uncorrected.volatile.total,remapped_rows.failure"
 if [[ "${FAIL_REMAP_PENDING}" == "true" ]]; then
   QUERY_FIELDS="${QUERY_FIELDS},remapped_rows.pending"
 fi
+if [[ "${FAIL_PCIE}" == "true" ]]; then
+  QUERY_FIELDS="${QUERY_FIELDS},utilization.gpu"
+fi
 
-while IFS=',' read -r idx cur_gen max_gen cur_w max_w ecc_unc remap_fail remap_pend; do
+CHECKED_GPUS=0
+while IFS=',' read -r idx cur_gen max_gen cur_w max_w ecc_unc remap_fail col8 col9; do
   idx=$(tr -d ' ' <<<"${idx}")
   cur_gen=$(tr -d ' ' <<<"${cur_gen}")
   max_gen=$(tr -d ' ' <<<"${max_gen}")
@@ -72,8 +76,15 @@ while IFS=',' read -r idx cur_gen max_gen cur_w max_w ecc_unc remap_fail remap_p
   max_w=$(tr -d ' ' <<<"${max_w}")
   ecc_unc=$(tr -d ' ' <<<"${ecc_unc}")
   remap_fail=$(tr -d ' ' <<<"${remap_fail}")
-  remap_pend=$(tr -d ' ' <<<"${remap_pend:-}")
+  if [[ "${FAIL_REMAP_PENDING}" == "true" ]]; then
+    remap_pend=$(tr -d ' ' <<<"${col8:-}")
+    gpu_util=$(tr -d ' ' <<<"${col9:-}")
+  else
+    remap_pend=""
+    gpu_util=$(tr -d ' ' <<<"${col8:-}")
+  fi
   [[ -n "${idx}" ]] || continue
+  CHECKED_GPUS=$((CHECKED_GPUS + 1))
 
   if [[ "${FAIL_ECC_REMAP}" == "true" ]]; then
     if [[ "${ecc_unc}" =~ ^[0-9]+$ && "${ecc_unc}" -gt 0 ]]; then
@@ -91,14 +102,22 @@ while IFS=',' read -r idx cur_gen max_gen cur_w max_w ecc_unc remap_fail remap_p
   fi
 
   if [[ "${FAIL_PCIE}" == "true" ]]; then
+    # PCIe dynamic power management (ASPM/P8) downclocks link generation on idle GPUs;
+    # only flag pcie_gen degradation when GPU is loaded (util >= 30) or util is unavailable.
     if [[ "${cur_gen}" =~ ^[0-9]+$ && "${max_gen}" =~ ^[0-9]+$ && "${max_gen}" -gt 0 && "${cur_gen}" -lt "${max_gen}" ]]; then
-      FAILURES+=("gpu${idx}:pcie_gen=${cur_gen}/${max_gen}")
+      if [[ ! "${gpu_util}" =~ ^[0-9]+$ || "${gpu_util}" -ge 30 ]]; then
+        FAILURES+=("gpu${idx}:pcie_gen=${cur_gen}/${max_gen}")
+      fi
     fi
     if [[ "${cur_w}" =~ ^[0-9]+$ && "${max_w}" =~ ^[0-9]+$ && "${max_w}" -gt 0 && "${cur_w}" -lt "${max_w}" ]]; then
       FAILURES+=("gpu${idx}:pcie_width=x${cur_w}/x${max_w}")
     fi
   fi
 done < <(nvidia-smi --query-gpu="${QUERY_FIELDS}" --format=csv,noheader,nounits 2>/dev/null)
+
+if (( CHECKED_GPUS == 0 )); then
+  emit_fail "nvidia-smi telemetry query returned 0 GPU rows"
+fi
 
 # 3. Check NVLink status when requested.
 if [[ "${FAIL_NVLINK}" == "true" ]]; then
@@ -113,7 +132,8 @@ fi
 if [[ "${CHECK_FABRIC_MANAGER}" == "true" ]]; then
   FM_CHECK_CMD="${DCGM_FABRIC_MANAGER_CHECK_CMD:-}"
   if [[ -n "${FM_CHECK_CMD}" ]]; then
-    if ! eval "${FM_CHECK_CMD}" >/dev/null 2>&1; then
+    read -r -a fm_cmd <<< "${FM_CHECK_CMD}"
+    if ! "${fm_cmd[@]}" >/dev/null 2>&1; then
       FAILURES+=("fabric_manager=inactive")
     fi
   elif [[ -e /dev/nvidia-nvswitch0 || -e /dev/nvidia-nvswitchctl ]]; then
@@ -133,7 +153,7 @@ fi
 # 5. Optional nvidia_peermem / GPUDirect RDMA kernel module check.
 if [[ "${CHECK_PEERMEM}" == "true" ]]; then
   PROC_MODULES="${DCGM_PROC_MODULES:-/proc/modules}"
-  if [[ -r "${PROC_MODULES}" ]] && ! grep -qE '^(nvidia_peermem|nv_peer_mem|ib_uverbs)\b' "${PROC_MODULES}"; then
+  if [[ -r "${PROC_MODULES}" ]] && ! grep -qE '^(nvidia_peermem|nv_peer_mem)\b' "${PROC_MODULES}"; then
     FAILURES+=("gpudirect_peermem=missing")
   fi
 fi

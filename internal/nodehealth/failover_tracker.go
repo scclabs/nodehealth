@@ -167,7 +167,7 @@ func (t *NodeVictimTracker) ObservePod(pod *corev1.Pod) {
 		nodeName = ""
 	}
 	isDiagnostic := pod.Labels[ManagedByLabel] == ManagedByValue
-	isDaemon := IsDaemonSetPod(pod)
+	isDaemon := IsDaemonSetPod(pod) || IsStaticOrMirrorPod(pod)
 
 	// Lock-free/RLock fast-path for steady-state non-terminal Pod status updates
 	// where node assignment, resource units, and failover eligibility are unchanged.
@@ -247,8 +247,10 @@ func (t *NodeVictimTracker) ObservePod(pod *corev1.Pod) {
 					delete(pods, pod.UID)
 					if len(pods) == 0 {
 						delete(t.activeTargetPods, nodeName)
+						delete(t.lastVictimByNode, nodeName)
+					} else {
+						t.recomputeWinnerLocked(nodeName)
 					}
-					t.recomputeWinnerLocked(nodeName)
 				}
 			}
 		}
@@ -415,13 +417,27 @@ func (t *NodeVictimTracker) ensureFailedOwnerLocked(nodeName string, pod *corev1
 	if len(t.activeTargetPods[nodeName]) > 0 {
 		return
 	}
-	if cur, exists := t.lastVictimByNode[nodeName]; exists && cur.OwnerID != "" &&
-		(cur.DepartedAt.IsZero() || now.Sub(cur.DepartedAt) <= t.retentionWindow) {
-		return
-	}
 	createdAt := pod.CreationTimestamp.Time
 	if createdAt.IsZero() {
 		createdAt = now
+	}
+	if cur, exists := t.lastVictimByNode[nodeName]; exists && cur.OwnerID != "" {
+		if cur.DepartedAt.IsZero() {
+			return
+		}
+		if now.Sub(cur.DepartedAt) <= t.retentionWindow {
+			// Deterministically prefer higher target resource units, tie-breaking by
+			// earlier creation timestamp then lexicographical OwnerID (matching
+			// PrimaryVictimEntryFromPods) so restart ingestion order is stable.
+			if units < cur.TargetUnits {
+				return
+			}
+			if units == cur.TargetUnits {
+				if createdAt.After(cur.EarliestAt) || (createdAt.Equal(cur.EarliestAt) && ownerID >= cur.OwnerID) {
+					return
+				}
+			}
+		}
 	}
 	var prio int32
 	hasPrio := false
@@ -560,7 +576,10 @@ func PrimaryVictimEntryFromPods(pods []corev1.Pod, targetResources, stableOwnerL
 	byOwner := make(map[string]agg)
 	for i := range pods {
 		p := &pods[i]
-		if p.Status.Phase == corev1.PodSucceeded || p.Labels[ManagedByLabel] == ManagedByValue || IsDaemonSetPod(p) {
+		if p.Status.Phase == corev1.PodSucceeded ||
+			p.Labels[ManagedByLabel] == ManagedByValue ||
+			IsDaemonSetPod(p) ||
+			IsStaticOrMirrorPod(p) {
 			continue
 		}
 		units := PodTargetResourceUnits(p, targetResources)

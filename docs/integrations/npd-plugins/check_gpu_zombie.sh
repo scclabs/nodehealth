@@ -14,8 +14,8 @@ PROC_ROOT="${GPU_ZOMBIE_PROC_ROOT:-/proc}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --min-mem-mib) MIN_MEM_MIB="$2"; shift 2 ;;
-    --proc-root) PROC_ROOT="$2"; shift 2 ;;
+    --min-mem-mib) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; MIN_MEM_MIB="$2"; shift 2 ;;
+    --proc-root) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; PROC_ROOT="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
@@ -51,8 +51,9 @@ while IFS=',' read -r pid mem; do
     ZOMBIES+=("pid=${pid}:missing_proc(${mem}MiB)")
     continue
   fi
-  # /proc/<pid>/stat format: "<pid> (<comm>) <state> ..."
-  state=$(awk -F') ' '{print substr($2, 1, 1)}' "${stat_file}" 2>/dev/null || true)
+  # /proc/<pid>/stat format: "<pid> (<comm>) <state> ..."; split on the LAST ") " via $NF
+  # so process names containing ") " do not corrupt state parsing.
+  state=$(awk -F') ' '{print substr($NF, 1, 1)}' "${stat_file}" 2>/dev/null || true)
   if [[ "${state}" == "D" || "${state}" == "Z" ]]; then
     ZOMBIES+=("pid=${pid}:state=${state}(${mem}MiB)")
   fi

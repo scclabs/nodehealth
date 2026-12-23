@@ -6,9 +6,9 @@ dst="charts/nodehealth/templates/rbac.yaml"
 
 # Split ClusterRole rules (first document) and Role rules (second document) from controller-gen output.
 cluster_rules="$(awk '
-  /^kind: ClusterRole$/ { in_cluster=1; in_role=0; next }
-  /^kind: Role$/        { in_cluster=0; in_role=1; next }
-  /^---$/               { in_cluster=0; in_role=0; next }
+  /^kind: ClusterRole$/ { in_cluster=1; in_role=0; show=0; next }
+  /^kind: Role$/        { in_cluster=0; in_role=1; show=0; next }
+  /^---$/               { in_cluster=0; in_role=0; show=0; next }
   in_cluster && /^rules:/ { show=1; next }
   in_cluster && show    { print "  " $0 }
 ' "$src")"
@@ -20,6 +20,10 @@ ns_rules="$(awk '
   in_role && /^rules:/  { show=1; next }
   in_role && show       { print "  " $0 }
 ' "$src")"
+
+rbac_tmp="$(mktemp)"
+metrics_tmp="$(mktemp)"
+trap 'rm -f "${rbac_tmp}" "${metrics_tmp}"' EXIT
 
 {
   cat <<'EOF'
@@ -102,8 +106,8 @@ subjects:
     namespace: {{ .Release.Namespace }}
 {{- end }}
 EOF
-} > "${dst}.tmp"
-mv "${dst}.tmp" "$dst"
+} > "${rbac_tmp}"
+mv "${rbac_tmp}" "$dst"
 
 metrics_src="config/rbac/metrics_auth_role.yaml"
 metrics_dst="charts/nodehealth/templates/metrics-auth-rbac.yaml"
@@ -135,5 +139,5 @@ subjects:
     namespace: {{ .Release.Namespace }}
 {{- end }}
 EOF
-} > "${metrics_dst}.tmp"
-mv "${metrics_dst}.tmp" "$metrics_dst"
+} > "${metrics_tmp}"
+mv "${metrics_tmp}" "$metrics_dst"

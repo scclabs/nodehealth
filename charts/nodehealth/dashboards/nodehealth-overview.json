@@ -45,11 +45,11 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
       "targets": [
         {
-          "expr": "sum by (pool) (nodehealth_pool_quarantined_nodes) / clamp_min(nodehealth_pool_budget_limit, 1)",
+          "expr": "sum without (state) (nodehealth_pool_quarantined_nodes) / clamp_min(nodehealth_pool_budget_limit, 1)",
           "legendFormat": "{{pool}} total"
         },
         {
-          "expr": "nodehealth_pool_quarantined_nodes{state=\"suspected\"} / clamp_min(nodehealth_pool_suspected_budget_limit, 1)",
+          "expr": "sum without (state) (nodehealth_pool_quarantined_nodes{state=\"suspected\"}) / clamp_min(nodehealth_pool_suspected_budget_limit, 1)",
           "legendFormat": "{{pool}} suspected"
         }
       ]

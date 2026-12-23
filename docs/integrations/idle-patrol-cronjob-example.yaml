@@ -73,7 +73,9 @@ spec:
               type: RuntimeDefault
           containers:
             - name: trigger-patrol
-              image: registry.k8s.io/kubectl:v1.32.5
+              # Replace with an internal image containing kubectl + POSIX /bin/sh (e.g. Alpine/Debian + kubectl);
+              # note that distroless registry.k8s.io/kubectl lacks /bin/sh and coreutils.
+              image: alpine/k8s:1.32.5
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -93,23 +95,25 @@ spec:
                 - -ec
                 - |
                   NOW=$(date -u +%s)
-                  CUTOFF_ISO=$(date -u -d "@$((NOW - STALE_HOURS * 3600))" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || \
-                    date -u -r "$((NOW - STALE_HOURS * 3600))" +%Y-%m-%dT%H:%M:%SZ)
+                  CUTOFF_EPOCH=$((NOW - STALE_HOURS * 3600))
+                  CUTOFF_ISO=$(date -u -d "@${CUTOFF_EPOCH}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || \
+                    date -u -D %s -d "${CUTOFF_EPOCH}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || \
+                    date -u -r "${CUTOFF_EPOCH}" +%Y-%m-%dT%H:%M:%SZ)
 
-                  # Collect nodes currently running or pending pods that request GPUs.
+                  # Collect nodes currently running or pending pods that request GPUs (including initContainers).
                   BUSY_NODES=$(kubectl get pods -A \
                     --field-selector=status.phase!=Succeeded,status.phase!=Failed \
-                    -o jsonpath="{range .items[*]}{.spec.nodeName}{'\t'}{range .spec.containers[*]}{.resources.requests['${GPU_RESOURCE}']} {.resources.limits['${GPU_RESOURCE}']} {end}{'\n'}{end}" \
-                    | awk '$1 != "" && NF > 1 {print $1}' | sort -u)
+                    -o jsonpath="{range .items[*]}{.spec.nodeName}{'\t'}{range .spec.containers[*]}{.resources.requests['${GPU_RESOURCE}']} {.resources.limits['${GPU_RESOURCE}']} {end}{range .spec.initContainers[*]}{.resources.requests['${GPU_RESOURCE}']} {.resources.limits['${GPU_RESOURCE}']} {end}{'\n'}{end}" \
+                    | awk -F'\t' '$1 != "" && $2 ~ /[1-9]/ {print $1}' | sort -u)
 
                   # Collect nodes with an already-active Patrol NodeReport.
                   ACTIVE_PATROL=$(kubectl get nodereports \
-                    -o jsonpath="{range .items[?(@.spec.action=='Patrol')]}{.spec.nodeName}{'\t'}{.status.phase}{'\n'}{end}" \
-                    | awk '$2 == "" || $2 == "Pending" || $2 == "Diagnosing" || $2 == "BlockedByBudget" {print $1}' | sort -u)
+                    -o jsonpath="{range .items[?(@.spec.action=='Patrol')]}{.spec.nodeName}{'|'}{.status.phase}{'\n'}{end}" \
+                    | awk -F'|' '$1 != "" && ($2 == "" || $2 == "Pending" || $2 == "Diagnosing" || $2 == "BlockedByBudget") {print $1}' | sort -u)
 
-                  # List GPU pool nodes with taint keys, exempt flag, and last-patrolled-at timestamp.
+                  # List GPU pool nodes with '|' delimiter (POSIX read never collapses non-whitespace IFS delimiters).
                   NODE_ROWS=$(kubectl get nodes -l "${POOL_SELECTOR}" \
-                    -o jsonpath="{range .items[*]}{.metadata.name}{'\t'}{.metadata.annotations['nodehealth.scclabs.dev/exempt']}{'\t'}{.metadata.annotations['nodehealth.scclabs.dev/last-patrolled-at']}{'\t'}{range .spec.taints[*]}{.key},{end}{'\n'}{end}")
+                    -o jsonpath="{range .items[*]}{.metadata.name}{'|'}{.metadata.annotations['nodehealth.scclabs.dev/exempt']}{'|'}{.metadata.annotations['nodehealth.scclabs.dev/last-patrolled-at']}{'|'}{range .spec.taints[*]}{.key},{end}{'\n'}{end}")
 
                   POOL_COUNT=$(printf '%s\n' "${NODE_ROWS}" | awk 'NF > 0 {c++} END {print c+0}')
                   if [ "${POOL_COUNT}" -eq 0 ]; then
@@ -126,7 +130,7 @@ spec:
                   fi
 
                   FILED=0
-                  printf '%s\n' "${NODE_ROWS}" | while IFS=$(printf '\t') read -r NODE EXEMPT LAST_PATROL TAINTS; do
+                  printf '%s\n' "${NODE_ROWS}" | while IFS='|' read -r NODE EXEMPT LAST_PATROL TAINTS; do
                     [ -n "${NODE}" ] || continue
                     [ "${FILED}" -lt "${LIMIT}" ] || break
 

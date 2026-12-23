@@ -6,7 +6,7 @@ source "${SCRIPT_DIR}/lib_metrics.sh"
 TARGET_DIR="${DIAG_STORAGE_PATH:-}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dir) TARGET_DIR="$2"; shift 2 ;;
+    --dir) [[ $# -ge 2 ]] || { log_warn "Missing value for $1"; exit 1; }; TARGET_DIR="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
@@ -26,7 +26,8 @@ if [[ -z "${FIO_BIN}" ]]; then
   exit 0
 fi
 
-TEST_FILE="${TARGET_DIR}/nodehealth-fio-$$.dat"
+HOST_TAG=$(hostname 2>/dev/null | tr -cd 'a-zA-Z0-9._-' | cut -c1-32)
+TEST_FILE=$(mktemp "${TARGET_DIR}/.nodehealth-fio-${HOST_TAG:-node}-XXXXXX")
 cleanup() {
   rm -f "${TEST_FILE}" /tmp/fio_seqwrite.json /tmp/fio_seqwrite.err /tmp/fio_randread.json /tmp/fio_randread.err 2>/dev/null || true
 }

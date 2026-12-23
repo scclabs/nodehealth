@@ -17,6 +17,7 @@ limitations under the License.
 package nodehealth
 
 import (
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -60,27 +61,30 @@ func truncateNodeConditionMsg(msg string) string {
 	return msg[:maxCachedNodeCondMsgLen]
 }
 
-// compactExtendedAllocatable retains only extended device resources (keys
-// containing "/" such as nvidia.com/gpu, amd.com/gpu, rdma/hca) so
-// ExpectedAllocatable capacity-drift checks operate from the informer cache
-// without retaining standard cpu/memory/ephemeral-storage/hugepages entries.
+// compactExtendedAllocatable retains extended device resources (keys containing
+// "/" such as nvidia.com/gpu, amd.com/gpu, rdma/hca) in deterministic key order
+// so ExpectedAllocatable capacity-drift checks operate reliably from the
+// informer cache without retaining standard cpu/memory/ephemeral-storage entries.
 func compactExtendedAllocatable(alloc corev1.ResourceList) corev1.ResourceList {
 	if len(alloc) == 0 {
 		return nil
 	}
-	var kept corev1.ResourceList
-	for k, v := range alloc {
-		name := string(k)
-		if !strings.Contains(name, "/") {
-			continue
+	var keys []corev1.ResourceName
+	for k := range alloc {
+		if strings.Contains(string(k), "/") {
+			keys = append(keys, k)
 		}
-		if kept == nil {
-			kept = make(corev1.ResourceList, min(len(alloc), 4))
-		}
-		kept[k] = v
-		if len(kept) >= maxCachedExtendedResKeys {
-			break
-		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	if len(keys) > maxCachedExtendedResKeys {
+		slices.Sort(keys)
+		keys = keys[:maxCachedExtendedResKeys]
+	}
+	kept := make(corev1.ResourceList, len(keys))
+	for _, k := range keys {
+		kept[k] = alloc[k]
 	}
 	return kept
 }
@@ -268,7 +272,7 @@ func compactPodConditions(conds []corev1.PodCondition) []corev1.PodCondition {
 	var out []corev1.PodCondition
 	for i := range conds {
 		c := &conds[i]
-		if c.Type != corev1.PodScheduled && c.Type != corev1.PodInitialized {
+		if c.Type != corev1.PodScheduled && c.Type != corev1.PodInitialized && c.Type != corev1.DisruptionTarget {
 			continue
 		}
 		out = append(out, corev1.PodCondition{
@@ -327,6 +331,12 @@ func NewShardAwareFailoverPodTransform(
 	shard ShardConfig,
 	stableOwnerLabelKeys, targetResources []string,
 ) func(any) (any, error) {
+	if len(stableOwnerLabelKeys) == 0 {
+		stableOwnerLabelKeys = DefaultFailoverStableOwnerLabelKeys()
+	}
+	if len(targetResources) == 0 {
+		targetResources = DefaultFailoverTargetResources()
+	}
 	keptLabelKeys := make(map[string]struct{}, len(stableOwnerLabelKeys)+2)
 	keptLabelKeys[FailoverEligibleLabel] = struct{}{}
 	keptLabelKeys[ManagedByLabel] = struct{}{}

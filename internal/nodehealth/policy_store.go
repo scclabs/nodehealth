@@ -148,15 +148,6 @@ func (s *PolicyStore) loadAndDeleteOwner(name string) (ownerCacheEntry, bool) {
 	return entry, ok
 }
 
-func (s *PolicyStore) clearOwners() {
-	for i := range s.ownerShards {
-		sh := &s.ownerShards[i]
-		sh.mu.Lock()
-		clear(sh.m)
-		sh.mu.Unlock()
-	}
-}
-
 func (s *PolicyStore) replaceAllOwners(next [ownerCacheShards]map[string]ownerCacheEntry) {
 	for i := range s.ownerShards {
 		m := next[i]
@@ -287,14 +278,12 @@ func (s *PolicyStore) CountDomainPoolNodes(policyName, labelKey, labelVal string
 		return 0
 	}
 	snap := s.loadSnap()
-	var sel labels.Selector
-	if policyName == "" {
-		sel = s.defaults.Budget.PoolSelector
-	} else if cp, ok := snap.byName[policyName]; ok {
-		sel = cp.selector
-	} else {
-		return 0
+	if policyName != "" {
+		if _, ok := snap.byName[policyName]; !ok {
+			return 0
+		}
 	}
+	defaultSel := s.defaults.Budget.PoolSelector
 	objs := (*storePtr).List()
 	count := 0
 	for _, obj := range objs {
@@ -305,7 +294,17 @@ func (s *PolicyStore) CountDomainPoolNodes(policyName, labelKey, labelVal string
 		if node.Labels[labelKey] != labelVal {
 			continue
 		}
-		if sel == nil || sel.Matches(labels.Set(node.Labels)) {
+		owner, _ := matchPolicySnapshotWithIndex(snap, node.Labels)
+		if policyName == "" {
+			if owner != nil {
+				continue
+			}
+			if defaultSel == nil || defaultSel.Matches(labels.Set(node.Labels)) {
+				count++
+			}
+			continue
+		}
+		if owner != nil && owner.name == policyName {
 			count++
 		}
 	}
@@ -428,10 +427,10 @@ func (s *PolicyStore) UpsertPolicyChanged(pol *nhv1alpha1.NodeHealthPolicy) (boo
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	existing := s.byName[pol.Name]
 	if existing != nil && pol.Generation > 0 && existing.generation == pol.Generation {
+		s.mu.Unlock()
 		return false, nil
 	}
 
@@ -439,6 +438,7 @@ func (s *PolicyStore) UpsertPolicyChanged(pol *nhv1alpha1.NodeHealthPolicy) (boo
 	if err != nil {
 		s.invalidPolicies[pol.Name] = struct{}{}
 		s.invalidPolicyCount.Store(int64(len(s.invalidPolicies)))
+		s.mu.Unlock()
 		return false, err
 	}
 
@@ -452,6 +452,11 @@ func (s *PolicyStore) UpsertPolicyChanged(pol *nhv1alpha1.NodeHealthPolicy) (boo
 		s.policyVersion.Add(1)
 	}
 	s.statsVersion.Add(1)
+	s.mu.Unlock()
+
+	if needsReindex {
+		s.ReindexFromStore()
+	}
 	return needsReindex, nil
 }
 
@@ -459,22 +464,22 @@ func (s *PolicyStore) UpsertPolicyChanged(pol *nhv1alpha1.NodeHealthPolicy) (boo
 // policy snapshot.
 func (s *PolicyStore) DeletePolicy(name string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	if _, wasInvalid := s.invalidPolicies[name]; wasInvalid {
 		delete(s.invalidPolicies, name)
 		s.invalidPolicyCount.Store(int64(len(s.invalidPolicies)))
 	}
 	if _, exists := s.byName[name]; !exists {
+		s.mu.Unlock()
 		return
 	}
 	delete(s.byName, name)
-	if len(s.byName) == 0 {
-		s.clearOwners()
-	}
-	s.policyVersion.Add(1)
 	s.publishSnapshotLocked()
+	s.policyVersion.Add(1)
 	s.statsVersion.Add(1)
+	s.mu.Unlock()
+
+	s.ReindexFromStore()
 }
 
 // ReindexFromStore re-evaluates pool membership directly from the attached
@@ -818,14 +823,16 @@ func (s *PolicyStore) OwnedNodeNames(policyName string) []string {
 		return nil
 	}
 	cur := cp.tracker.NodeNames()
-	if len(cp.prevNodes) == 0 {
+	prevPtr := cp.prevNodes.Load()
+	if prevPtr == nil || len(*prevPtr) == 0 {
 		return cur
 	}
-	seen := make(map[string]struct{}, len(cur)+len(cp.prevNodes))
+	prev := *prevPtr
+	seen := make(map[string]struct{}, len(cur)+len(prev))
 	for _, name := range cur {
 		seen[name] = struct{}{}
 	}
-	for _, name := range cp.prevNodes {
+	for _, name := range prev {
 		seen[name] = struct{}{}
 	}
 	names := make([]string, 0, len(seen))
@@ -833,6 +840,14 @@ func (s *PolicyStore) OwnedNodeNames(policyName string) []string {
 		names = append(names, name)
 	}
 	return names
+}
+
+// ClearPrevNodes drops the temporary pre-reindex node snapshot retained for
+// selector-narrowing requeue fan-out once requeue handling completes.
+func (s *PolicyStore) ClearPrevNodes(policyName string) {
+	if cp, ok := s.loadSnap().byName[policyName]; ok {
+		cp.prevNodes.Store(nil)
+	}
 }
 
 // AllTrackedNodeNames returns the union of every tracker's node names and the
@@ -952,7 +967,11 @@ func (s *PolicyStore) PoolSnapshots() []metrics.PoolSnapshot {
 		}}
 	}
 	out := make([]metrics.PoolSnapshot, 0, len(snap.policies)+1)
+	hasDefaultNamedPolicy := false
 	for _, cp := range snap.policies {
+		if cp.name == defaultPoolLabel {
+			hasDefaultNamedPolicy = true
+		}
 		total, limit := cp.tracker.PoolCapacity()
 		suspectedLimit, _ := cp.tracker.SuspectedBudgetCapacity()
 		unhealthy, suspected := cp.tracker.QuarantinedNodeCounts()
@@ -969,8 +988,12 @@ func (s *PolicyStore) PoolSnapshots() []metrics.PoolSnapshot {
 		total, limit := s.defaultTracker.PoolCapacity()
 		suspectedLimit, _ := s.defaultTracker.SuspectedBudgetCapacity()
 		unhealthy, suspected := s.defaultTracker.QuarantinedNodeCounts()
+		fallbackLabel := defaultPoolLabel
+		if hasDefaultNamedPolicy {
+			fallbackLabel = "_default"
+		}
 		out = append(out, metrics.PoolSnapshot{
-			Pool:                 defaultPoolLabel,
+			Pool:                 fallbackLabel,
 			TotalNodes:           total,
 			BudgetLimit:          limit,
 			SuspectedBudgetLimit: suspectedLimit,

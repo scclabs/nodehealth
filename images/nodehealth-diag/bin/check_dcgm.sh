@@ -6,7 +6,7 @@ source "${SCRIPT_DIR}/lib_metrics.sh"
 LEVEL="2"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --level) LEVEL="$2"; shift 2 ;;
+    --level) [[ $# -ge 2 ]] || { log_warn "Missing value for $1"; exit 1; }; LEVEL="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
@@ -28,9 +28,11 @@ run_nvidia_smi_fallback() {
     return 0
   fi
   # Check basic health: ECC uncorrectable errors (if supported), pending row remaps, PCIe width/gen > 0.
-  local bad=0 line idx pcie_gen pcie_width ecc_unc remap_fail
+  local bad=0 checked=0 idx pcie_gen pcie_width ecc_unc remap_fail
   while IFS=',' read -r idx pcie_gen pcie_width ecc_unc remap_fail; do
     idx=$(echo "${idx}" | tr -d ' ')
+    [[ -n "${idx}" ]] || continue
+    checked=$((checked + 1))
     pcie_gen=$(echo "${pcie_gen}" | tr -d ' ')
     pcie_width=$(echo "${pcie_width}" | tr -d ' ')
     ecc_unc=$(echo "${ecc_unc}" | tr -d ' ')
@@ -53,7 +55,10 @@ run_nvidia_smi_fallback() {
     fi
   done < <(nvidia-smi --query-gpu=index,pcie.link.gen.current,pcie.link.width.current,ecc.errors.uncorrected.volatile.total,remapped_rows.failure --format=csv,noheader,nounits 2>/dev/null)
 
-  if [[ "${bad}" -eq 0 ]]; then
+  if [[ "${checked}" -eq 0 ]]; then
+    log_warn "nvidia-smi fallback returned 0 GPU health rows"
+    emit_metric "dcgm_diag_pass" 0 "bool"
+  elif [[ "${bad}" -eq 0 ]]; then
     log_info "DCGM fallback (nvidia-smi health check) passed gpus=${actual}"
     emit_metric "dcgm_diag_pass" 1 "bool"
   else
@@ -61,8 +66,19 @@ run_nvidia_smi_fallback() {
   fi
 }
 
-if [[ "${DCGM_MODE}" == "nvidia-smi-fallback" ]] || ! command -v dcgmi >/dev/null 2>&1; then
+if [[ "${DCGM_MODE}" == "nvidia-smi-fallback" ]]; then
   log_info "Running nvidia-smi health check (DCGM_MODE=${DCGM_MODE})"
+  run_nvidia_smi_fallback
+  exit 0
+fi
+
+if ! command -v dcgmi >/dev/null 2>&1; then
+  if [[ "${DCGM_MODE}" == "strict" ]]; then
+    log_warn "dcgmi binary missing in DCGM_MODE=strict; failing closed"
+    emit_metric "dcgm_diag_pass" 0 "bool"
+    exit 0
+  fi
+  log_info "dcgmi unavailable; running nvidia-smi health check (DCGM_MODE=${DCGM_MODE})"
   run_nvidia_smi_fallback
   exit 0
 fi
@@ -72,7 +88,8 @@ LOCAL_PID=""
 if [[ -n "${DCGM_REMOTE_HOSTENGINE_INFO:-}" ]]; then
   HOST_ARGS=(--host "${DCGM_REMOTE_HOSTENGINE_INFO}")
 elif command -v nv-hostengine >/dev/null 2>&1; then
-  nv-hostengine --port 5556 --home-dir /tmp/dcgm >/tmp/dcgm-hostengine.log 2>&1 &
+  mkdir -p /tmp/dcgm
+  nv-hostengine -n -b 127.0.0.1 --port 5556 --home-dir /tmp/dcgm --pid /tmp/dcgm/nv-hostengine.pid >/tmp/dcgm-hostengine.log 2>&1 &
   LOCAL_PID=$!
   trap '[[ -n "${LOCAL_PID}" ]] && kill "${LOCAL_PID}" 2>/dev/null || true' EXIT
   sleep 2
@@ -98,10 +115,11 @@ OUT="/tmp/dcgm_diag.json"
 ERR="/tmp/dcgm_diag.err"
 if dcgmi diag "${HOST_ARGS[@]}" -r "${DIAG_SPEC}" -j >"${OUT}" 2>"${ERR}"; then
   FAILED_CNT=$(jq '[.. | objects | select(has("status")) | .status | select(. == "Fail")] | length' "${OUT}" 2>/dev/null || echo "1")
-  if [[ "${FAILED_CNT}" == "0" ]]; then
+  PASS_CNT=$(jq '[.. | objects | select(has("status")) | .status | select(. == "Pass")] | length' "${OUT}" 2>/dev/null || echo "0")
+  if [[ "${FAILED_CNT}" == "0" && "${PASS_CNT}" =~ ^[0-9]+$ && "${PASS_CNT}" -gt 0 ]]; then
     emit_metric "dcgm_diag_pass" 1 "bool"
   else
-    log_warn "DCGM diagnostic reported ${FAILED_CNT} failed check(s)"
+    log_warn "DCGM diagnostic failed or had no passing checks (failed=${FAILED_CNT} passed=${PASS_CNT})"
     emit_metric "dcgm_diag_pass" 0 "bool"
   fi
 else

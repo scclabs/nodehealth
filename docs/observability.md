@@ -48,11 +48,11 @@
 | `nodehealth_budget_blocks_total` | Counter | — | 因触达爆炸半径预算上限而被拦截的隔离尝试总数 |
 | `nodehealth_budget_blocks_by_layer_total` | Counter | `layer,scope` | 按触发层级（`L1`/`L2`/`L3`）与熔断范围（`total`/`suspected`）拆分的预算拦截总数 |
 | `nodehealth_domain_correlation_blocks_total` | Counter | `domain_label,reason` | 因同拓扑域并发爆发同类故障而被域级关联熔断拦截的隔离尝试总数 |
-| `nodehealth_remediation_actions_total` | Counter | `action,result` | 解耦式分级自愈状态机动作计数（`requested`/`succeeded`/`timeout`/`verify_failed`/`exhausted`/`dry_run`） |
+| `nodehealth_remediation_actions_total` | Counter | `action,result` | 解耦式分级自愈状态机动作计数（`requested`/`succeeded`/`timeout`/`recovery_timeout`/`verify_failed`/`exhausted`/`dry_run`） |
 | `nodehealth_quarantine_actions_total` | Counter | `layer,action,reason,dry_run` | 按层级、动作、原因与演练标记统计的隔离动作总数 |
 | `nodehealth_diagnostics_total` | Counter | `verdict="cleared\|confirmed_unhealthy\|inconclusive\|patrol_passed\|patrol_busy"` | 已完成的主动诊断与空闲巡检判决总数 |
 | `nodehealth_diagnostic_profile_results_total` | Counter | `pool,profile,verdict,reason` | 按节点池、诊断套件（Profile）、判决与有界失败原因拆分的诊断结果总数 |
-| `nodehealth_diagnostic_inconclusive_total` | Counter | `reason="pending_timeout\|image_pull_failed\|container_start_failed\|unschedulable\|job_create_rejected\|not_executed"` | 压测未能运行并收口为 `Inconclusive` 转人工的按原因分类计数 |
+| `nodehealth_diagnostic_inconclusive_total` | Counter | `reason="pending_timeout\|image_pull_failed\|container_start_failed\|unschedulable\|job_create_rejected\|not_executed\|no_golden_peer\|oom_killed\|logs_unavailable"` | 压测未能运行、容器 OOM、日志不可用或无可用 Golden Peer 并收口为 `Inconclusive` 转人工的按原因分类计数 |
 | `nodehealth_diagnostic_duration_seconds` | Histogram | `verdict="cleared\|confirmed_unhealthy\|inconclusive\|patrol_passed"` | 主动诊断与空闲巡检 `Job` 耗时分布（秒） |
 | `nodehealth_diagnostic_profile_duration_seconds` | Histogram | `pool,profile,verdict` | 按节点池、诊断套件（Profile）与判决拆分的诊断 `Job` 耗时分布（秒，可用于计算均值与 P95） |
 | `nodehealth_reports_gc_total` | Counter | `phase` | 被终态 TTL 自动回收删除的 `NodeReport` 总数 |
@@ -62,12 +62,12 @@
 | `nodehealth_event_bridge_events_total` | Counter | `result,reason` | `SuspectedNodeFault` 事件桥接器处理结果计数（`created\|deduplicated\|skipped\|error`） |
 | `nodehealth_standby_nodes` | Gauge | `gpu_type,topology` | 按机型与拓扑域统计的当前健康可用热备节点数 |
 | `nodehealth_reserved_nodes` | Gauge | `gpu_type,topology` | 按机型与拓扑域统计的当前处于定向补位留机状态的备机数 |
-| `nodehealth_failover_allocations_total` | Counter | `result` | 确诊故障节点触发备机定向分配结果计数（`allocated\|no_standby\|no_victim\|conflict_exhausted`） |
+| `nodehealth_failover_allocations_total` | Counter | `result` | 确诊故障节点触发备机定向分配结果计数（`allocated\|no_standby\|no_victim\|below_priority\|conflict_exhausted`） |
 | `nodehealth_failover_reservations_total` | Counter | `outcome` | 备机定向留机租约核销结果计数（`claimed\|expired\|aborted`） |
 | `nodehealth_failover_claim_seconds` | Histogram | `gpu_type` | 备机定向留机到故障 Workload 成功绑定认领的耗时分布（秒） |
 | `nodehealth_webhook_events_total` | Counter | `event,result` | Webhook 告警事件投递结果计数 |
 | `nodehealth_webhook_dropped_total` | Counter | `event` | 因异步队列饱和而被丢弃的 Webhook 事件计数 |
-| `nodehealth_l1_condition_actions_total` | Counter | `condition,action,result` | L1 分级条件规则触发结果计数（`action` 区分 `unhealthy` 与 `suspected`，`result` 区分 `applied`/`report_created`/`budget_blocked`/`cooldown`/`flapping`/`dry_run`） |
+| `nodehealth_l1_condition_actions_total` | Counter | `condition,action,result` | L1 分级条件规则触发结果计数（`action` 区分 `unhealthy` 与 `suspected`，`result` 区分 `applied`/`report_created`/`budget_blocked`/`domain_suppressed`/`cooldown`/`flapping`/`dry_run`） |
 | `nodehealth_straggler_evaluations_total` | Counter | `result` | `nodehealth-straggler` 同侪离群评估周期结果计数（`ok`/`skipped_small_group`/`skipped_low_util`/`skipped_majority`/`prom_error`/`list_error`） |
 | `nodehealth_straggler_detections_total` | Counter | `dimension,result` | `nodehealth-straggler` 按维度（`sm_clock`/`intra_node_sm_skew`/`rdma_bw`/`rdma_err`/`gpu_util`/`tensor_active`）与处置结果（`dry_run`/`reported`/`deduplicated`/`cooldown`/`rate_limited`）统计的慢节点检出计数 |
 | `nodehealth_straggler_peer_groups_active` | Gauge | — | `nodehealth-straggler` 当前活跃的同侪比较分组数量 |

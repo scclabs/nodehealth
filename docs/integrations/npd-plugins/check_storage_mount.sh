@@ -16,10 +16,10 @@ TARGET=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
+    --timeout) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; TIMEOUT_SEC="$2"; shift 2 ;;
     --skip-mountpoint-check) REQUIRE_MOUNTPOINT="false"; shift ;;
     --latency-probe) LATENCY_PROBE="true"; shift ;;
-    --max-latency-ms) MAX_LATENCY_MS="$2"; shift 2 ;;
+    --max-latency-ms) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; MAX_LATENCY_MS="$2"; shift 2 ;;
     *) TARGET="$1"; shift ;;
   esac
 done
@@ -76,8 +76,12 @@ if ! run_bounded ls -1 "${TARGET}" >/dev/null 2>&1; then
 fi
 
 if [[ "${LATENCY_PROBE}" == "true" ]]; then
-  PROBE_FILE="${TARGET}/.nodehealth-io-probe-$$"
-  trap 'rm -f "${PROBE_FILE}" 2>/dev/null || true' EXIT
+  HOST_TAG=$(hostname 2>/dev/null | tr -cd 'a-zA-Z0-9._-' | cut -c1-32)
+  PROBE_FILE=$(run_bounded mktemp "${TARGET}/.nodehealth-io-probe-${HOST_TAG:-node}-XXXXXX" 2>/dev/null || true)
+  if [[ -z "${PROBE_FILE}" ]]; then
+    emit_fail "Storage write probe failed to create temp file (${TIMEOUT_SEC}s): ${TARGET}"
+  fi
+  trap 'run_bounded rm -f "${PROBE_FILE}" 2>/dev/null || true' EXIT
   START_MS=$(now_ms)
   if [[ -n "${MOCK_STORAGE_PROBE_DELAY_MS:-}" && "${MOCK_STORAGE_PROBE_DELAY_MS}" =~ ^[0-9]+$ ]]; then
     if command -v python3 >/dev/null 2>&1; then

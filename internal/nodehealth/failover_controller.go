@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -136,9 +137,6 @@ func extractLabelValues(nodeLabels map[string]string, keys []string) []string {
 
 func matchLabelValueSlices(wantVals, candVals []string) bool {
 	for i, want := range wantVals {
-		if want == "" {
-			continue
-		}
 		if i >= len(candVals) || candVals[i] != want {
 			return false
 		}
@@ -584,8 +582,9 @@ type StandbyFailoverReconciler struct {
 	MaxConcurrentReconciles    int
 	Now                        func() time.Time
 
-	allocGuardMu sync.Mutex
-	allocGuard   map[string]time.Time
+	allocGuardMu      sync.Mutex
+	allocGuard        map[string]time.Time
+	noStandbyNotified map[string]time.Time
 }
 
 var _ StandbyRefillChecker = (*StandbyFailoverReconciler)(nil)
@@ -652,7 +651,48 @@ func (r *StandbyFailoverReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if HasTaint(&node, r.unhealthyKey()) {
 		return r.reconcileUnhealthyNode(ctx, &node)
 	}
+	if !HasTaint(&node, r.suspectedKey()) {
+		if err := r.clearStaleFailoverAnnotations(ctx, &node); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	return ctrl.Result{}, nil
+}
+
+func (r *StandbyFailoverReconciler) clearStaleFailoverAnnotations(ctx context.Context, node *corev1.Node) error {
+	if node == nil || r.isDryRun(node) {
+		return nil
+	}
+	if node.Annotations[FailoverVictimAnnotation] == "" &&
+		node.Annotations[FailoverVictimPriorityAnnotation] == "" &&
+		node.Annotations[FailoverAllocatedAnnotation] == "" {
+		return nil
+	}
+	orig := node.DeepCopy()
+	delete(node.Annotations, FailoverVictimAnnotation)
+	delete(node.Annotations, FailoverVictimPriorityAnnotation)
+	delete(node.Annotations, FailoverAllocatedAnnotation)
+	return patchNodeOptimistic(ctx, r.Client, orig, node)
+}
+
+func (r *StandbyFailoverReconciler) shouldEmitNoStandbyAlert(badNodeRef string, now time.Time) bool {
+	r.allocGuardMu.Lock()
+	defer r.allocGuardMu.Unlock()
+	if r.noStandbyNotified == nil {
+		r.noStandbyNotified = make(map[string]time.Time)
+	}
+	if len(r.noStandbyNotified) >= 256 {
+		for k, exp := range r.noStandbyNotified {
+			if !now.Before(exp) {
+				delete(r.noStandbyNotified, k)
+			}
+		}
+	}
+	if exp, ok := r.noStandbyNotified[badNodeRef]; ok && now.Before(exp) {
+		return false
+	}
+	r.noStandbyNotified[badNodeRef] = now.Add(r.reservationTTL())
+	return true
 }
 
 func (r *StandbyFailoverReconciler) reconcileReservedNode(ctx context.Context, node *corev1.Node) (ctrl.Result, error) {
@@ -804,13 +844,13 @@ func (r *StandbyFailoverReconciler) tryReserveStandbyCandidate(
 			}
 			return ctrl.Result{}, err
 		}
-		r.recordRecentAllocation(badNodeRef, now)
 		if r.NodeIndex != nil {
 			r.NodeIndex.UpdateNode(&cand)
 		}
 		if err := r.markBadNodeAllocated(ctx, badNode, faultToken, cand.Name, victimID); err != nil {
 			return ctrl.Result{}, err
 		}
+		r.recordRecentAllocation(badNodeRef, now)
 		metrics.FailoverAllocationsTotal.WithLabelValues("allocated").Inc()
 		logger.Info("Reserved standby Node for workload failover",
 			"node", badNode.Name, "spareNode", cand.Name, "victimID", victimID, "reservedUntil", until)
@@ -863,6 +903,7 @@ func (r *StandbyFailoverReconciler) reconcileUnhealthyNode(ctx context.Context, 
 			if err := r.markBadNodeAllocated(ctx, badNode, faultToken, spareName, existingOwnerID); err != nil {
 				return ctrl.Result{}, err
 			}
+			r.recordRecentAllocation(badNodeRef, now)
 		}
 		return ctrl.Result{}, nil
 	}
@@ -906,30 +947,41 @@ func (r *StandbyFailoverReconciler) reconcileUnhealthyNode(ctx context.Context, 
 	}
 
 	candidateNames := r.selectStandbyCandidateNames(badNode, allNodes)
-	if len(candidateNames) == 0 {
-		metrics.FailoverAllocationsTotal.WithLabelValues("no_standby").Inc()
-		msg := fmt.Sprintf("no matching healthy standby node available for workload %s", victimID)
-		logger.Info("No matching standby Node available for unhealthy Node",
-			"node", badNode.Name, "victimID", victimID)
-		r.event(badNode, corev1.EventTypeWarning, "StandbyUnavailable", msg)
-		r.notify(notify.EventPayload{
-			Event:     notify.EventStandbyUnavailable,
-			Timestamp: now.UTC(),
-			Policy:    policyName,
-			Node:      badNode.Name,
-			Layer:     "L3",
-			Reason:    "StandbyUnavailable",
-			Message:   msg,
-		})
-		return ctrl.Result{RequeueAfter: failoverNoStandbyRequeue}, nil
-	}
-
 	if dryRun {
+		if len(candidateNames) == 0 {
+			logger.Info("Dry-run: no matching standby Node available for unhealthy Node",
+				"node", badNode.Name, "victimID", victimID)
+			return ctrl.Result{}, nil
+		}
 		logger.Info("Dry-run: would reserve standby Node for unhealthy Node",
 			"node", badNode.Name, "spareNode", candidateNames[0], "victimID", victimID)
 		r.event(badNode, corev1.EventTypeNormal, "DryRunStandbyReserved",
 			fmt.Sprintf("dry-run: would reserve standby node %s for workload %s", candidateNames[0], victimID))
 		return ctrl.Result{}, nil
+	}
+
+	if len(candidateNames) == 0 {
+		metrics.FailoverAllocationsTotal.WithLabelValues("no_standby").Inc()
+		msg := fmt.Sprintf("no matching healthy standby node available for workload %s", victimID)
+		logger.Info("No matching standby Node available for unhealthy Node",
+			"node", badNode.Name, "victimID", victimID)
+		if r.shouldEmitNoStandbyAlert(badNodeRef, now) {
+			r.event(badNode, corev1.EventTypeWarning, "StandbyUnavailable", msg)
+			r.notify(notify.EventPayload{
+				Event:     notify.EventStandbyUnavailable,
+				Timestamp: now.UTC(),
+				Policy:    policyName,
+				Node:      badNode.Name,
+				Layer:     "L3",
+				Reason:    "StandbyUnavailable",
+				Message:   msg,
+			})
+		}
+		if _, hasQAt := parseNodeTimeAnnotation(badNode, QuarantinedAtAnnotation); !hasQAt {
+			// Manual taints have no QuarantinedAtAnnotation; do not requeue forever.
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{RequeueAfter: failoverNoStandbyRequeue}, nil
 	}
 
 	return r.tryReserveStandbyCandidate(ctx, badNode, candidateNames, faultToken, badNodeRef, victimID, now)
@@ -1084,23 +1136,87 @@ func (r *StandbyFailoverReconciler) effectiveMinWorkloadPriority(policyMin *int3
 	return r.MinWorkloadPriority
 }
 
+func parseNodeInt32Annotation(node *corev1.Node, key string) (int32, bool) {
+	if node == nil {
+		return 0, false
+	}
+	raw := strings.TrimSpace(node.Annotations[key])
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return int32(v), true
+}
+
 func (r *StandbyFailoverReconciler) resolveVictimEntry(ctx context.Context, badNode *corev1.Node, now time.Time) (NodeVictimEntry, error) {
+	annPrio, hasAnnPrio := parseNodeInt32Annotation(badNode, FailoverVictimPriorityAnnotation)
 	if r.VictimTracker != nil {
 		if entry, ok := r.VictimTracker.VictimDetailForNode(badNode.Name, now); ok && entry.OwnerID != "" {
 			if annID := strings.TrimSpace(badNode.Annotations[FailoverVictimAnnotation]); annID != "" && annID != entry.OwnerID {
-				return NodeVictimEntry{OwnerID: annID}, nil
+				return r.enrichVictimPriorityFromNodePods(ctx, badNode.Name, NodeVictimEntry{
+					OwnerID:     annID,
+					Priority:    annPrio,
+					HasPriority: hasAnnPrio,
+				})
+			}
+			if !entry.HasPriority && hasAnnPrio {
+				entry.Priority = annPrio
+				entry.HasPriority = true
 			}
 			return entry, nil
 		}
 	}
 	if id := strings.TrimSpace(badNode.Annotations[FailoverVictimAnnotation]); id != "" {
-		return NodeVictimEntry{OwnerID: id}, nil
+		return r.enrichVictimPriorityFromNodePods(ctx, badNode.Name, NodeVictimEntry{
+			OwnerID:     id,
+			Priority:    annPrio,
+			HasPriority: hasAnnPrio,
+		})
 	}
 	onNode, err := r.listPodsOnNode(ctx, badNode.Name)
 	if err != nil {
 		return NodeVictimEntry{}, err
 	}
 	return PrimaryVictimEntryFromPods(onNode, r.targetResources(), r.stableOwnerLabelKeys()), nil
+}
+
+func (r *StandbyFailoverReconciler) enrichVictimPriorityFromNodePods(
+	ctx context.Context,
+	nodeName string,
+	entry NodeVictimEntry,
+) (NodeVictimEntry, error) {
+	if entry.HasPriority || entry.OwnerID == "" {
+		return entry, nil
+	}
+	onNode, err := r.listPodsOnNode(ctx, nodeName)
+	if err != nil {
+		return entry, nil
+	}
+	targetRes := r.targetResources()
+	stableKeys := r.stableOwnerLabelKeys()
+	for i := range onNode {
+		p := &onNode[i]
+		if p.Status.Phase == corev1.PodSucceeded ||
+			p.Labels[ManagedByLabel] == ManagedByValue ||
+			IsDaemonSetPod(p) ||
+			IsStaticOrMirrorPod(p) ||
+			p.Spec.Priority == nil {
+			continue
+		}
+		if PodTargetResourceUnits(p, targetRes) <= 0 {
+			continue
+		}
+		if DeriveFailoverID(p, stableKeys) == entry.OwnerID {
+			if !entry.HasPriority || *p.Spec.Priority > entry.Priority {
+				entry.Priority = *p.Spec.Priority
+				entry.HasPriority = true
+			}
+		}
+	}
+	return entry, nil
 }
 
 func (r *StandbyFailoverReconciler) isReservationClaimed(ctx context.Context, nodeName, ownerID string) (bool, error) {
@@ -1121,7 +1237,8 @@ func (r *StandbyFailoverReconciler) isReservationClaimed(ctx context.Context, no
 		if p.Status.Phase == corev1.PodSucceeded ||
 			p.Status.Phase == corev1.PodFailed ||
 			p.Labels[ManagedByLabel] == ManagedByValue ||
-			IsDaemonSetPod(p) {
+			IsDaemonSetPod(p) ||
+			IsStaticOrMirrorPod(p) {
 			continue
 		}
 		if PodTargetResourceUnits(p, targetRes) <= 0 {
@@ -1287,6 +1404,12 @@ func (r *StandbyFailoverReconciler) NodePredicate() predicate.Funcs {
 					oldN.Annotations[QuarantinedAtAnnotation] != newN.Annotations[QuarantinedAtAnnotation] ||
 					oldN.Annotations[FailoverVictimAnnotation] != newN.Annotations[FailoverVictimAnnotation]
 			}
+			// Trigger stale failover annotation cleanup when a Node is manually untainted.
+			if !HasTaint(newN, susKey) && (HasTaint(oldN, unhKey) || HasTaint(oldN, susKey)) {
+				return newN.Annotations[FailoverVictimAnnotation] != "" ||
+					newN.Annotations[FailoverVictimPriorityAnnotation] != "" ||
+					newN.Annotations[FailoverAllocatedAnnotation] != ""
+			}
 			return false
 		},
 		DeleteFunc:  func(event.DeleteEvent) bool { return false },
@@ -1434,11 +1557,7 @@ func matchesRequiredLabels(refNode, cand *corev1.Node, keys []string) bool {
 		if k == "" {
 			continue
 		}
-		want, hasWant := refNode.Labels[k]
-		if !hasWant || want == "" {
-			continue
-		}
-		if cand.Labels[k] != want {
+		if cand.Labels[k] != refNode.Labels[k] {
 			return false
 		}
 	}

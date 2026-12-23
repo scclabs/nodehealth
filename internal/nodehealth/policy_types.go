@@ -18,7 +18,9 @@ package nodehealth
 
 import (
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -176,6 +178,7 @@ type ResolvedPolicy struct {
 	DrainEnabled                bool
 	DrainTimeout                time.Duration
 	DrainPreGracePeriod         time.Duration
+	DrainPreGraceSet            bool
 	DrainSkipNamespaces         []string
 	Budget                      QuarantineBudget
 	DomainCorrelation           DomainCorrelationConfig
@@ -192,6 +195,24 @@ type ResolvedPolicy struct {
 	FailoverMinWorkloadPriority *int32
 	DefaultProfile              DiagnosticProfileConfig
 	Profiles                    []DiagnosticProfileConfig
+}
+
+// SelectDiagnosticProfileByName returns the named profile if found in Profiles
+// or matching DefaultProfile.Name; otherwise it falls back to
+// SelectDiagnosticProfile(reason).
+func (p ResolvedPolicy) SelectDiagnosticProfileByName(profileName, reason string) DiagnosticProfileConfig {
+	name := strings.TrimSpace(profileName)
+	if name != "" {
+		for _, prof := range p.Profiles {
+			if prof.Name == name {
+				return prof
+			}
+		}
+		if p.DefaultProfile.Name == name {
+			return p.DefaultProfile
+		}
+	}
+	return p.SelectDiagnosticProfile(reason)
 }
 
 // SelectDiagnosticProfile returns the first profile whose MatchReasons contains
@@ -221,7 +242,7 @@ type compiledPolicy struct {
 	selectorKey string
 	selector    labels.Selector
 	tracker     *PoolTracker
-	prevNodes   []string
+	prevNodes   atomic.Pointer[[]string]
 	resolved    ResolvedPolicy
 }
 

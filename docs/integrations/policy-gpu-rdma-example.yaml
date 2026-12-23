@@ -187,6 +187,9 @@ spec:
         memoryLimit: "32Gi"
         shmSize: "8Gi"
         tmpSizeLimit: "1Gi"
+        # To enable storage fio verification for StorageSlowIO, set storageTestPath
+        # (permitted by --allowed-diagnostic-hostpath-prefixes) and uncomment the storage metricRules below:
+        # storageTestPath: "/mnt/training-shared/.nodehealth-diag"
         env:
           DCGM_MODE: "strict"
         timeoutSeconds: 600
@@ -292,6 +295,9 @@ spec:
         hostNetwork: true
         shmSize: "8Gi"
         tmpSizeLimit: "1Gi"
+        # To enable storage fio verification for StorageSlowIO, set storageTestPath
+        # (permitted by --allowed-diagnostic-hostpath-prefixes) and uncomment the storage metricRules below:
+        # storageTestPath: "/mnt/training-shared/.nodehealth-diag"
         env:
           DCGM_MODE: "strict"
           RDMA_TEST_MODE: "loopback"
@@ -347,6 +353,13 @@ spec:
           - name: host_mem_bw_gbps
             operator: gte
             threshold: "160"
+          # Uncomment when storageTestPath is configured above:
+          # - name: storage_seq_write_mbps
+          #   operator: gte
+          #   threshold: "500"
+          # - name: storage_randread_p99_ms
+          #   operator: lte
+          #   threshold: "20"
 
       # 5. Full onboarding / post-repair acceptance suite (12-20 min, incl. STREAM).
       - name: onboarding-full-verify
@@ -366,6 +379,9 @@ spec:
         hostNetwork: true
         shmSize: "16Gi"
         tmpSizeLimit: "2Gi"
+        # To enable storage fio verification for PreflightStorageFault, set storageTestPath
+        # (permitted by --allowed-diagnostic-hostpath-prefixes) and uncomment the storage metricRules below:
+        # storageTestPath: "/mnt/training-shared/.nodehealth-diag"
         env:
           DCGM_MODE: "strict"
           RDMA_TEST_MODE: "loopback"
@@ -414,3 +430,10 @@ spec:
           - name: host_mem_bw_gbps
             operator: gte
             threshold: "160"
+          # Uncomment when storageTestPath is configured above:
+          # - name: storage_seq_write_mbps
+          #   operator: gte
+          #   threshold: "500"
+          # - name: storage_randread_p99_ms
+          #   operator: lte
+          #   threshold: "20"

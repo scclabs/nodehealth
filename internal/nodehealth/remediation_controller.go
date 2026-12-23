@@ -68,7 +68,10 @@ const (
 // external remediation agents or BMC/CAPI operators.
 type NodeRemediationReconciler struct {
 	client.Client
-	Recorder recorder.EventRecorder
+	// APIReader optionally reads directly from the API server to confirm NotFound
+	// on newly created Verify NodeReports before advancing the remediation ladder.
+	APIReader client.Reader
+	Recorder  recorder.EventRecorder
 
 	Policies *PolicyStore
 	Shard    ShardConfig
@@ -80,8 +83,10 @@ type NodeRemediationReconciler struct {
 	MaxConcurrentReconciles int
 	Now                     func() time.Time
 
-	mu           sync.Mutex
-	activeByPool map[string]map[string]time.Time
+	mu                sync.Mutex
+	activeByPool      map[string]map[string]time.Time
+	slotsSeeded       bool
+	recordedSucceeded map[string]string
 }
 
 var _ metrics.RemediationStatsProvider = (*NodeRemediationReconciler)(nil)
@@ -211,6 +216,7 @@ func (r *NodeRemediationReconciler) requestStep(
 		return r.markExhausted(ctx, node, eff, fmt.Sprintf("max attempts reached (%d/%d within %s)",
 			recent, rem.MaxAttemptsPerWindow, rem.Window), now)
 	}
+	r.seedSlotsOnce(ctx, now)
 	if !r.acquireSlot(poolKey, node.Name, rem.MaxConcurrent) {
 		log.FromContext(ctx).Info("Deferring Node remediation due to concurrency limit",
 			"node", node.Name, "pool", poolKey, "maxConcurrent", rem.MaxConcurrent)
@@ -267,7 +273,17 @@ func (r *NodeRemediationReconciler) reconcileInFlightStep(
 	step := eff.Remediation.Steps[stepIdx]
 	reqAt, hasReqAt := parseNodeTimeAnnotation(node, RemediationRequestedAtAnnotation)
 	if !hasReqAt {
-		return ctrl.Result{RequeueAfter: remediationPollRequeue}, nil
+		// Backfill missing/malformed timestamp so the step timeout always makes
+		// forward progress instead of holding the pool concurrency slot forever.
+		orig := node.DeepCopy()
+		if node.Annotations == nil {
+			node.Annotations = make(map[string]string, 1)
+		}
+		node.Annotations[RemediationRequestedAtAnnotation] = now.Format(time.RFC3339)
+		if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: min(step.Timeout, remediationPollRequeue)}, nil
 	}
 	elapsed := now.Sub(reqAt)
 	if elapsed >= step.Timeout {
@@ -302,18 +318,32 @@ func (r *NodeRemediationReconciler) reconcileStepSucceeded(
 	}
 	if !isNodeReady(node) || condActive {
 		reqAt, hasReqAt := parseNodeTimeAnnotation(node, RemediationRequestedAtAnnotation)
+		if !hasReqAt {
+			orig := node.DeepCopy()
+			if node.Annotations == nil {
+				node.Annotations = make(map[string]string, 1)
+			}
+			node.Annotations[RemediationRequestedAtAnnotation] = now.Format(time.RFC3339)
+			if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: remediationPollRequeue}, nil
+		}
 		stepTimeout := defaultRemediationStepTimeout
 		if stepIdx >= 0 && stepIdx < len(eff.Remediation.Steps) {
 			stepTimeout = eff.Remediation.Steps[stepIdx].Timeout
 		}
-		if hasReqAt && now.Sub(reqAt) >= stepTimeout*2 {
+		if now.Sub(reqAt) >= stepTimeout*2 {
 			metrics.RecordRemediationAction(action, "recovery_timeout")
 			return r.advanceOrExhaust(ctx, node, eff, poolKey, "node_not_recovered_after_remediation", now)
 		}
 		return ctrl.Result{RequeueAfter: remediationPollRequeue}, nil
 	}
 
-	metrics.RecordRemediationAction(action, "succeeded")
+	succeededToken := strconv.Itoa(stepIdx) + "|" + node.Annotations[RemediationRequestedAtAnnotation]
+	if r.markSucceededMetricOnce(node.Name, succeededToken) {
+		metrics.RecordRemediationAction(action, "succeeded")
+	}
 	if !eff.Remediation.TriggerVerifyAfterRemediation {
 		r.releaseSlot(node.Name)
 		return ctrl.Result{}, nil
@@ -372,10 +402,15 @@ func (r *NodeRemediationReconciler) reconcileVerifying(
 	}
 	var rep nhv1alpha1.NodeReport
 	if err := r.Get(ctx, types.NamespacedName{Name: verifyName}, &rep); err != nil {
-		if apierrors.IsNotFound(err) {
-			return r.advanceOrExhaust(ctx, node, eff, poolKey, "verify_report_deleted", now)
+		if apierrors.IsNotFound(err) && r.APIReader != nil {
+			err = r.APIReader.Get(ctx, types.NamespacedName{Name: verifyName}, &rep)
 		}
-		return ctrl.Result{}, err
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return r.advanceOrExhaust(ctx, node, eff, poolKey, "verify_report_deleted", now)
+			}
+			return ctrl.Result{}, err
+		}
 	}
 	if !rep.Status.Phase.IsTerminal() {
 		r.refreshSlot(poolKey, node.Name)
@@ -512,6 +547,65 @@ func parseStepIndex(raw string) int {
 	return v
 }
 
+func (r *NodeRemediationReconciler) markSucceededMetricOnce(nodeName, token string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.recordedSucceeded == nil {
+		r.recordedSucceeded = make(map[string]string)
+	}
+	if r.recordedSucceeded[nodeName] == token {
+		return false
+	}
+	r.recordedSucceeded[nodeName] = token
+	return true
+}
+
+func (r *NodeRemediationReconciler) seedSlotsOnce(ctx context.Context, now time.Time) {
+	r.mu.Lock()
+	already := r.slotsSeeded
+	r.mu.Unlock()
+	if already || r.Client == nil || r.Policies == nil {
+		return
+	}
+	var nodeList corev1.NodeList
+	if err := r.List(ctx, &nodeList); err != nil {
+		return
+	}
+	unhKey := r.unhealthyKey()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.slotsSeeded {
+		return
+	}
+	if r.activeByPool == nil {
+		r.activeByPool = make(map[string]map[string]time.Time)
+	}
+	for i := range nodeList.Items {
+		n := &nodeList.Items[i]
+		if !r.Shard.OwnsNode(n.Name) || !HasTaint(n, unhKey) {
+			continue
+		}
+		switch n.Annotations[RemediationStateAnnotation] {
+		case RemediationStateRequested, RemediationStateInProgress, RemediationStateSucceeded, RemediationStateVerifying:
+			eff, matched := r.Policies.ResolveForNode(n)
+			if !matched {
+				continue
+			}
+			pk := eff.PolicyName
+			if pk == "" {
+				pk = defaultPoolLabel
+			}
+			if r.activeByPool[pk] == nil {
+				r.activeByPool[pk] = make(map[string]time.Time)
+			}
+			if _, exists := r.activeByPool[pk][n.Name]; !exists {
+				r.activeByPool[pk][n.Name] = now
+			}
+		}
+	}
+	r.slotsSeeded = true
+}
+
 func (r *NodeRemediationReconciler) acquireSlot(poolKey, nodeName string, maxConc int) bool {
 	if maxConc <= 0 {
 		maxConc = defaultRemediationMaxConcurrent
@@ -559,6 +653,7 @@ func (r *NodeRemediationReconciler) refreshSlot(poolKey, nodeName string) {
 func (r *NodeRemediationReconciler) releaseSlot(nodeName string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	delete(r.recordedSucceeded, nodeName)
 	for pool, nodes := range r.activeByPool {
 		delete(nodes, nodeName)
 		if len(nodes) == 0 {
@@ -622,7 +717,8 @@ func (r *NodeRemediationReconciler) EventPredicate() predicate.Funcs {
 			newHas := HasTaint(newNode, unhealthyKey)
 			if !oldHas && !newHas {
 				return newNode.Annotations[RemediationStateAnnotation] != "" ||
-					newNode.Annotations[RemediationActionAnnotation] != ""
+					newNode.Annotations[RemediationActionAnnotation] != "" ||
+					newNode.Annotations[RepairRequiredAnnotation] != ""
 			}
 			if oldHas != newHas {
 				return true
@@ -630,6 +726,8 @@ func (r *NodeRemediationReconciler) EventPredicate() predicate.Funcs {
 			if oldNode.Annotations[RemediationStateAnnotation] != newNode.Annotations[RemediationStateAnnotation] ||
 				oldNode.Annotations[DrainStateAnnotation] != newNode.Annotations[DrainStateAnnotation] ||
 				oldNode.Annotations[ExemptAnnotation] != newNode.Annotations[ExemptAnnotation] ||
+				oldNode.Annotations[RepairRequiredAnnotation] != newNode.Annotations[RepairRequiredAnnotation] ||
+				oldNode.Annotations[QuarantineReasonAnnotation] != newNode.Annotations[QuarantineReasonAnnotation] ||
 				isNodeReady(oldNode) != isNodeReady(newNode) ||
 				!r.Policies.RelevantConditionsEqual(oldNode.Status.Conditions, newNode.Status.Conditions) {
 				return true

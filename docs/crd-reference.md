@@ -129,8 +129,9 @@ spec:
 | `dryRun` | 单池灰度演练开关（为 `true` 时该池仅记录事件/指标不打污点也不建诊断 `Job`；全局 `--dry-run=true` 始终优先不可被覆盖为 `false`） |
 | `drain` | 单池安全驱逐覆盖：`enabled`（开启需受全局 `--enable-drain=true` 安全上限保护）、`timeout`、`preDrainGracePeriod`（驱逐前紧急 Checkpoint 宽限时长）、`skipNamespaces` |
 | `budget` | 独立 `QuarantineBudget`：`maxUnhealthyPercent`（`0`-`100`，`0` 表示严格 `0%`，配合 `minAllowed: 0` 可冻结自动隔离）、`minAllowed`（`>=0`），可选疑似子上限 `maxSuspectedPercent`（`0`-`100`）与 `maxSuspectedMin`（`>=0`），以及可选拓扑域关联熔断 `domainCorrelation` |
-| `expectedAllocatable` | 可选 GPU/RDMA 容量漂移守卫：要求 `Ready` 节点的 `status.allocatable` 满足 `resources` 最小数量基线（如 `{"nvidia.com/gpu": "8"}`），持续低于基线超过 `holdDuration`（默认 `2m`）后按 `action`（`QuarantineUnhealthy` 默认 | `QuarantineSuspected`）处置 |
+| `expectedAllocatable` | 可选 GPU/RDMA 容量漂移守卫：要求 `Ready` 节点的 `status.allocatable` 满足 `resources` 最小数量基线（如 `{"nvidia.com/gpu": "8"}`，仅支持含 `/` 的扩展设备资源），持续低于基线超过 `holdDuration`（默认 `2m`）后按 `action`（`QuarantineUnhealthy` 默认 \| `QuarantineSuspected`）处置 |
 | `remediation` | 可选解耦式分级自愈编排配置（开启需受全局 `--enable-remediation=true` 安全上限保护）：`enabled`、`steps`（有序 `action` 与 `timeout`）、`matchReasons`、`requireDrained`、`maxConcurrent`、`maxAttemptsPerWindow`、`window`、`triggerVerifyAfterRemediation` |
+| `failover` | 可选节点池级备机补位与修好回池配置：`standbyTargetPerTopology`（修好自动回填目标备机数）与 `minWorkloadPriority`（抢占备机的最小 Workload Pod 优先级门槛） |
 | `aggregation` | L2 聚合参数：`minDistinctTasks`（`>=1`）、`window`（必须 `> 0`）、`requireDistinctNamespaces`（可选布尔值，默认 `false`；为 `true` 时，携带 `evidence-source=tenant-pod` 或事件桥接生成的报告按 `taskRef` 命名空间前缀去重计数）与 `trustedSources`（最多 16 项可信基础设施 `NodeReport.spec.source` 白名单，如 `nodehealth-l1-condition`、`nodehealth-straggler`；命中且未携带租户/事件桥接标记的 `Suspected` 报告单条即触发 L2 疑似封锁并跳过 `minDistinctTasks`） |
 | `cooldown` | 防震荡参数：`diagnosticCooldown`（`>=0`）、`flappingWindow`（`>=0`）、`maxDiagnosticsPerWindow`（`>=0`） |
 | `diagnostics` | 诊断套件配置：`defaultProfile`（CRD CEL 准入校验必须存在于 `profiles` 中）与 `profiles`（最多 32 个 `DiagnosticProfile`，`name` 全局唯一） |
@@ -215,7 +216,6 @@ spec:
 
 | 字段 | 说明 |
 | --- | --- |
-| `failover` | 节点池级备机补位与修好回池配置（可选） |
 | `standbyTargetPerTopology` | 节点经 `Verify` 验收通过摘除永久污点后，同机型+同拓扑域维持的目标热备节点数（含在途 `reserved` 节点，`0`~`100`，`0` 关闭自动回填） |
 | `minWorkloadPriority` | 可选最小 Workload Pod `priority` 门槛：低于该优先级的故障作业不抢占稀缺热备节点 |
 

@@ -6,7 +6,7 @@ source "${SCRIPT_DIR}/lib_metrics.sh"
 MODE="quick"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --mode) MODE="$2"; shift 2 ;;
+    --mode) [[ $# -ge 2 ]] || { log_warn "Missing value for $1"; exit 1; }; MODE="$2"; shift 2 ;;
     *) shift ;;
   esac
 done

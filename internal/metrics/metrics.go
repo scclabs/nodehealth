@@ -176,8 +176,13 @@ func RecordDomainCorrelationBlock(domainLabel, reason string) {
 
 // RecordRemediationAction increments RemediationActionsTotal for decoupled auto-remediation steps.
 func RecordRemediationAction(action, result string) {
-	if strings.TrimSpace(action) == "" {
+	switch strings.TrimSpace(action) {
+	case "GPUReset", "RestartRuntime", "NodeReboot":
+		action = strings.TrimSpace(action)
+	case "", "none":
 		action = "none"
+	default:
+		action = ReasonOther
 	}
 	RemediationActionsTotal.WithLabelValues(action, result).Inc()
 }
@@ -685,7 +690,13 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(budgetLimitDesc, prometheus.GaugeValue, float64(budgetLimit))
 		}
 		if breakdown, ok := c.NodeStats.(PoolBreakdownProvider); ok {
-			for _, ps := range breakdown.PoolSnapshots() {
+			snaps := breakdown.PoolSnapshots()
+			seenPools := make(map[string]struct{}, len(snaps))
+			for _, ps := range snaps {
+				if _, dup := seenPools[ps.Pool]; dup {
+					continue
+				}
+				seenPools[ps.Pool] = struct{}{}
 				ch <- prometheus.MustNewConstMetric(poolSizeDesc, prometheus.GaugeValue, float64(ps.TotalNodes), ps.Pool)
 				ch <- prometheus.MustNewConstMetric(poolBudgetLimitDesc, prometheus.GaugeValue, float64(ps.BudgetLimit), ps.Pool)
 				ch <- prometheus.MustNewConstMetric(

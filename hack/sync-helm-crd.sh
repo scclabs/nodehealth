@@ -5,15 +5,16 @@ crd_dir="config/crd/bases"
 dst="charts/nodehealth/templates/crd.yaml"
 
 shopt -s nullglob
-crd_files=()
-while IFS= read -r f; do
-  crd_files+=("$f")
-done < <(LC_ALL=C ls -1 "${crd_dir}"/*.yaml)
+LC_ALL=C
+crd_files=("${crd_dir}"/*.yaml)
 
 if [ "${#crd_files[@]}" -eq 0 ]; then
   echo "No CRD files found in ${crd_dir}" >&2
   exit 1
 fi
+
+tmp_file="$(mktemp)"
+trap 'rm -f "${tmp_file}"' EXIT
 
 {
   echo '{{- if .Values.crds.install }}'
@@ -51,5 +52,5 @@ EOF
     sed -n '/^spec:/,$p' "$src"
   done
   echo '{{- end }}'
-} > "${dst}.tmp"
-mv "${dst}.tmp" "$dst"
+} > "${tmp_file}"
+mv "${tmp_file}" "$dst"

@@ -97,9 +97,13 @@ func run(
 ) error {
 	root := flag.NewFlagSet("kubectl-nodehealth", flag.ContinueOnError)
 	root.SetOutput(stderr)
+	root.Usage = func() { printUsage(stdout) }
 	kubeconfig := root.String("kubeconfig", "", "Path to kubeconfig file.")
 	kubeContext := root.String("context", "", "Kubeconfig context name.")
 	if err := root.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	rest := root.Args()
@@ -201,7 +205,13 @@ func runStatus(ctx context.Context, cl client.Client, args []string, stdout, std
 	standbyKey := fs.String("standby-taint-key", nodehealth.DefaultStandbyTaintKey, "Standby taint key.")
 	reservedKey := fs.String("reserved-taint-key", nodehealth.DefaultReservedTaintKey, "Reserved standby taint key.")
 	if err := parseInterspersedFlags(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: kubectl nodehealth status [flags]")
 	}
 	rawSelector := strings.TrimSpace(*selectorStr)
 	if rawSelector == "" {
@@ -429,10 +439,17 @@ func runActionDiagnostic(
 	watch := fs.Bool("watch", false, fmt.Sprintf("Wait until the %s NodeReport reaches a terminal phase.", actionLabel))
 	timeout := fs.Duration("timeout", 10*time.Minute, "Maximum wait time when --watch is enabled.")
 	if err := parseInterspersedFlags(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if fs.NArg() != 1 {
 		return fmt.Errorf("usage: kubectl nodehealth %s [flags] <node-name>", cmdName)
+	}
+	trimmedReason := strings.TrimSpace(*reason)
+	if trimmedReason == "" {
+		return errors.New("--reason must not be empty")
 	}
 	nodeName := fs.Arg(0)
 	if errs := validation.IsDNS1123Subdomain(nodeName); len(errs) > 0 {
@@ -446,7 +463,7 @@ func runActionDiagnostic(
 		Spec: nhv1alpha1.NodeReportSpec{
 			NodeName: nodeName,
 			Action:   action,
-			Reason:   strings.TrimSpace(*reason),
+			Reason:   trimmedReason,
 			Source:   strings.TrimSpace(*source),
 		},
 	}
@@ -477,10 +494,23 @@ func runRetry(
 	watch := fs.Bool("watch", false, "Wait until the retry NodeReport reaches a terminal phase.")
 	timeout := fs.Duration("timeout", 10*time.Minute, "Maximum wait time when --watch is enabled.")
 	if err := parseInterspersedFlags(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if fs.NArg() != 1 {
 		return errors.New("usage: kubectl nodehealth retry [flags] <node-name>")
+	}
+	reasonExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "reason" {
+			reasonExplicit = true
+		}
+	})
+	trimmedReason := strings.TrimSpace(*reason)
+	if reasonExplicit && trimmedReason == "" {
+		return errors.New("--reason must not be empty")
 	}
 	nodeName := fs.Arg(0)
 	if errs := validation.IsDNS1123Subdomain(nodeName); len(errs) > 0 {
@@ -503,6 +533,16 @@ func runRetry(
 			nodeName, *suspectedKey, nodeName)
 	}
 
+	effectiveReason := trimmedReason
+	if !reasonExplicit {
+		if origReason := strings.TrimSpace(node.Annotations[nodehealth.QuarantineReasonAnnotation]); origReason != "" {
+			effectiveReason = origReason
+		}
+	}
+	if effectiveReason == "" {
+		effectiveReason = "ManualRetry"
+	}
+
 	orig := node.DeepCopy()
 	if nodehealth.ClearManualInterventionAnnotation(&node) {
 		if err := cl.Patch(ctx, &node, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
@@ -520,7 +560,7 @@ func runRetry(
 			Action:         nhv1alpha1.ActionReport,
 			Severity:       nhv1alpha1.SeverityConfirmed,
 			SkipDiagnostic: false,
-			Reason:         strings.TrimSpace(*reason),
+			Reason:         effectiveReason,
 			Source:         strings.TrimSpace(*source),
 		},
 	}
@@ -582,6 +622,9 @@ func runExempt(ctx context.Context, cl client.Client, args []string, stdout, std
 	fs.SetOutput(stderr)
 	remove := fs.Bool("remove", false, "Remove the exemption annotation instead of adding it.")
 	if err := parseInterspersedFlags(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if fs.NArg() != 1 {
@@ -641,6 +684,9 @@ func runReport(
 	evidence := fs.String("evidence", "", "Optional diagnostic evidence.")
 	skipDiag := fs.Bool("skip-diagnostic", false, "Skip active diagnostics when severity is Confirmed.")
 	if err := parseInterspersedFlags(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if fs.NArg() != 1 || strings.TrimSpace(*reason) == "" {
@@ -694,9 +740,11 @@ func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
 
 	flagArgs := make([]string, 0, len(args))
 	posArgs := make([]string, 0, 2)
+	sawDashDash := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
+			sawDashDash = true
 			posArgs = append(posArgs, args[i+1:]...)
 			break
 		}
@@ -716,6 +764,9 @@ func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
 		}
 	}
 
+	if sawDashDash {
+		flagArgs = append(flagArgs, "--")
+	}
 	reordered := append(flagArgs, posArgs...)
 	return fs.Parse(reordered)
 }

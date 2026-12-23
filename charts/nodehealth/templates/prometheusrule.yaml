@@ -111,7 +111,7 @@ spec:
             summary: NodeHealth has no matching standby node for failover replacement
             description: One or more confirmed unhealthy nodes could not reserve a matching standby replacement node in the last 15 minutes.
         - alert: NodeHealthSlowNodeSpike
-          expr: increase(nodehealth_l1_condition_actions_total{action="suspected",result="report_created"}[15m]) + increase(nodehealth_straggler_detections_total{result="reported"}[15m]) >= 3
+          expr: (sum(increase(nodehealth_l1_condition_actions_total{action="suspected",result="report_created"}[15m])) or vector(0)) + (sum(increase(nodehealth_straggler_detections_total{result="reported"}[15m])) or vector(0)) >= 3
           for: 5m
           labels:
             severity: warning

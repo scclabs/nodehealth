@@ -32,6 +32,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -426,6 +427,7 @@ func setupControllers(
 	if cfg.enableRemediation {
 		remRec := &nodehealth.NodeRemediationReconciler{
 			Client:                  mgr.GetClient(),
+			APIReader:               mgr.GetAPIReader(),
 			Policies:                policyStore,
 			Shard:                   shard,
 			UnhealthyTaintKey:       cfg.unhealthyTaintKey,
@@ -528,6 +530,14 @@ func main() {
 		uid := cfg.diagnosticRunAsUser
 		diagRunAsUser = &uid
 	}
+	defaultTmpSizeLimit := nodehealth.DefaultTmpSizeLimit
+	if maxTmp := strings.TrimSpace(cfg.diagnosticMaxTmpSizeLimit); maxTmp != "" && maxTmp != "0" {
+		if maxQty, err := resource.ParseQuantity(maxTmp); err == nil && maxQty.Sign() > 0 {
+			if defQty, err := resource.ParseQuantity(defaultTmpSizeLimit); err == nil && maxQty.Cmp(defQty) < 0 {
+				defaultTmpSizeLimit = maxTmp
+			}
+		}
+	}
 	defaultPolicy := nodehealth.ResolvedPolicy{
 		UnhealthyConditions:         parsed.condRules,
 		ConditionHoldDuration:       cfg.conditionHoldDuration,
@@ -554,7 +564,7 @@ func main() {
 			RuntimeClassName:      strings.TrimSpace(cfg.diagnosticRuntimeClassName),
 			CPULimit:              cfg.diagnosticCPULimit,
 			MemoryLimit:           cfg.diagnosticMemoryLimit,
-			TmpSizeLimit:          nodehealth.DefaultTmpSizeLimit,
+			TmpSizeLimit:          defaultTmpSizeLimit,
 			ShmSize:               cfg.diagnosticShmSize,
 			ExtraResources:        parsed.extraRes,
 			AllowIPCLock:          cfg.diagnosticAllowIPCLock,

@@ -98,7 +98,12 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+  {{- if and .Values.networkPolicy.diagnosticPodIsolation .Values.networkPolicy.diagnosticPodIsolation.ingress }}
+  ingress:
+    {{- toYaml .Values.networkPolicy.diagnosticPodIsolation.ingress | nindent 4 }}
+  {{- else }}
   ingress: []
+  {{- end }}
   {{- if and .Values.networkPolicy.diagnosticPodIsolation .Values.networkPolicy.diagnosticPodIsolation.egress }}
   egress:
     {{- toYaml .Values.networkPolicy.diagnosticPodIsolation.egress | nindent 4 }}

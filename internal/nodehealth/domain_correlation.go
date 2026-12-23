@@ -40,6 +40,7 @@ type domainBucketKey struct {
 
 type domainBucket struct {
 	seen         map[string]time.Time
+	window       time.Duration
 	trippedUntil time.Time
 	notifiedAt   time.Time
 	lastActivity time.Time
@@ -108,81 +109,102 @@ func (t *DomainCorrelationTracker) CheckAndRecord(
 		t.buckets = make(map[domainBucketKey]*domainBucket)
 	}
 	if len(t.buckets) >= maxDomainCorrelationBuckets {
-		t.pruneExpiredLocked(now, window)
+		t.pruneExpiredLocked(now)
 	}
 
 	var suppressedDecision DomainCorrelationDecision
 	for _, labelKey := range cfg.TopologyLabels {
-		labelVal := strings.TrimSpace(node.Labels[labelKey])
-		if labelVal == "" {
-			continue
-		}
-		bk := domainBucketKey{
-			policy:     policyName,
-			labelKey:   labelKey,
-			labelValue: labelVal,
-			faultKey:   faultKey,
-		}
-		b := t.buckets[bk]
-		if b == nil {
-			b = &domainBucket{
-				seen: make(map[string]time.Time, 4),
-			}
-			t.buckets[bk] = b
-		}
-		b.lastActivity = now
-
-		cutoff := now.Add(-window)
-		for n, ts := range b.seen {
-			if ts.Before(cutoff) {
-				delete(b.seen, n)
-			}
-		}
-		b.seen[node.Name] = now
-
-		alreadyTripped := !b.trippedUntil.IsZero() && now.Before(b.trippedUntil)
-		affectedCount := len(b.seen)
-		trippedNow := alreadyTripped
-
-		if !trippedNow && cfg.MinAffectedNodes >= 2 && affectedCount >= cfg.MinAffectedNodes {
-			trippedNow = true
-		}
-		if !trippedNow && cfg.MaxDomainPercent > 0 && affectedCount >= 2 && countDomainNodes != nil {
-			domainTotal := countDomainNodes(policyName, labelKey, labelVal)
-			if domainTotal > 0 && affectedCount*100 >= domainTotal*cfg.MaxDomainPercent {
-				trippedNow = true
-			}
-		}
-
-		if !trippedNow {
-			continue
-		}
-
-		// Extend suppression window while correlated faults keep arriving.
-		b.trippedUntil = now.Add(cooldown)
-		newlyTripped := b.notifiedAt.IsZero() || now.Sub(b.notifiedAt) >= cooldown
-		if newlyTripped {
-			b.notifiedAt = now
-		}
-
-		if !suppressedDecision.Suppressed {
-			nodes := collectSortedNodeNames(b.seen, maxDomainAffectedNodesList)
-			rem := max(b.trippedUntil.Sub(now), time.Second)
-			suppressedDecision = DomainCorrelationDecision{
-				Suppressed:        true,
-				NewlyTripped:      newlyTripped,
-				DomainLabel:       labelKey,
-				DomainValue:       labelVal,
-				AffectedNodes:     nodes,
-				CooldownRemaining: rem,
-				Message: fmt.Sprintf(
-					"correlated domain fault detected on %s=%s for %s (%d nodes within %s: %s); suppressing quarantine for %s",
-					labelKey, labelVal, faultKey, affectedCount, window, strings.Join(nodes, ","), cooldown),
-			}
+		dec := t.evaluateDomainBucketLocked(policyName, cfg, node, labelKey, faultKey, window, cooldown, countDomainNodes, now)
+		if dec.Suppressed && !suppressedDecision.Suppressed {
+			suppressedDecision = dec
 		}
 	}
 
 	return suppressedDecision
+}
+
+func (t *DomainCorrelationTracker) evaluateDomainBucketLocked(
+	policyName string,
+	cfg DomainCorrelationConfig,
+	node *corev1.Node,
+	labelKey, faultKey string,
+	window, cooldown time.Duration,
+	countDomainNodes func(policyName, labelKey, labelVal string) int,
+	now time.Time,
+) DomainCorrelationDecision {
+	labelVal := strings.TrimSpace(node.Labels[labelKey])
+	if labelVal == "" {
+		return DomainCorrelationDecision{}
+	}
+	bk := domainBucketKey{
+		policy:     policyName,
+		labelKey:   labelKey,
+		labelValue: labelVal,
+		faultKey:   faultKey,
+	}
+	b := t.buckets[bk]
+	if b == nil {
+		if len(t.buckets) >= maxDomainCorrelationBuckets && !t.evictOldestUntrippedLocked(now) {
+			return DomainCorrelationDecision{}
+		}
+		b = &domainBucket{
+			seen:   make(map[string]time.Time, 4),
+			window: window,
+		}
+		t.buckets[bk] = b
+	}
+	b.window = window
+	b.lastActivity = now
+
+	cutoff := now.Add(-window)
+	for n, ts := range b.seen {
+		if ts.Before(cutoff) {
+			delete(b.seen, n)
+		}
+	}
+	b.seen[node.Name] = now
+
+	alreadyTripped := !b.trippedUntil.IsZero() && now.Before(b.trippedUntil)
+	if !alreadyTripped && !b.trippedUntil.IsZero() {
+		b.trippedUntil = time.Time{}
+	}
+	affectedCount := len(b.seen)
+	thresholdMet := cfg.MinAffectedNodes >= 2 && affectedCount >= cfg.MinAffectedNodes
+	if !thresholdMet && cfg.MaxDomainPercent > 0 && affectedCount >= 2 && countDomainNodes != nil {
+		domainTotal := countDomainNodes(policyName, labelKey, labelVal)
+		if domainTotal > 0 && affectedCount*100 >= domainTotal*cfg.MaxDomainPercent {
+			thresholdMet = true
+		}
+	}
+	if !thresholdMet && !alreadyTripped {
+		return DomainCorrelationDecision{}
+	}
+
+	// Extend suppression window only when the correlated fault threshold is
+	// still actively met; otherwise let the existing cooldown expire naturally
+	// so a single remaining bad node does not self-perpetuate suppression.
+	newlyTripped := false
+	if thresholdMet {
+		b.trippedUntil = now.Add(cooldown)
+		if b.notifiedAt.IsZero() || now.Sub(b.notifiedAt) >= cooldown {
+			b.notifiedAt = now
+			newlyTripped = true
+		}
+	}
+
+	nodes := collectSortedNodeNames(b.seen, maxDomainAffectedNodesList)
+	rem := max(b.trippedUntil.Sub(now), time.Second)
+	return DomainCorrelationDecision{
+		Suppressed:        true,
+		NewlyTripped:      newlyTripped,
+		DomainLabel:       labelKey,
+		DomainValue:       labelVal,
+		AffectedNodes:     nodes,
+		CooldownRemaining: rem,
+		Message: fmt.Sprintf(
+			"correlated domain fault detected on %s=%s for %s (%d nodes within %s: %s); suppressing quarantine for %s",
+			labelKey, labelVal, faultKey, affectedCount, window, strings.Join(nodes, ","), cooldown),
+	}
 }
 
 // ForgetNode removes nodeName from active domain correlation buckets (e.g. on Node deletion).
@@ -190,25 +212,53 @@ func (t *DomainCorrelationTracker) ForgetNode(nodeName string) {
 	if t == nil || nodeName == "" {
 		return
 	}
+	now := time.Now()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for bk, b := range t.buckets {
 		delete(b.seen, nodeName)
+		if !b.trippedUntil.IsZero() && !now.Before(b.trippedUntil) {
+			b.trippedUntil = time.Time{}
+		}
 		if len(b.seen) == 0 && b.trippedUntil.IsZero() {
 			delete(t.buckets, bk)
 		}
 	}
 }
 
-func (t *DomainCorrelationTracker) pruneExpiredLocked(now time.Time, defaultWin time.Duration) {
+func (t *DomainCorrelationTracker) pruneExpiredLocked(now time.Time) {
 	for bk, b := range t.buckets {
 		if !b.trippedUntil.IsZero() && now.Before(b.trippedUntil) {
 			continue
 		}
-		if now.Sub(b.lastActivity) > defaultWin {
+		win := b.window
+		if win <= 0 {
+			win = defaultDomainCorrelationWindow
+		}
+		if now.Sub(b.lastActivity) > win {
 			delete(t.buckets, bk)
 		}
 	}
+}
+
+func (t *DomainCorrelationTracker) evictOldestUntrippedLocked(now time.Time) bool {
+	var victimKey domainBucketKey
+	var oldest time.Time
+	found := false
+	for bk, b := range t.buckets {
+		if !b.trippedUntil.IsZero() && now.Before(b.trippedUntil) {
+			continue
+		}
+		if !found || b.lastActivity.Before(oldest) {
+			victimKey = bk
+			oldest = b.lastActivity
+			found = true
+		}
+	}
+	if found {
+		delete(t.buckets, victimKey)
+	}
+	return found
 }
 
 func collectSortedNodeNames(seen map[string]time.Time, limit int) []string {

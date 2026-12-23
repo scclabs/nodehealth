@@ -562,4 +562,56 @@ func TestKubectlPluginStandbyRetryGuardAndExemptValidation(t *testing.T) {
 	if err := run(context.Background(), []string{cmdExempt, "INVALID_NODE!"}, f, &out, &errBuf, nowFn); err == nil {
 		t.Fatal("expected exempt to reject invalid node name")
 	}
+
+	// H17/L4: --help exits cleanly (nil error), status rejects unexpected positional args,
+	// and retry inherits QuarantineReasonAnnotation while rejecting empty explicit --reason before mutating Node.
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"--help"}, f, &out, &errBuf, nowFn); err != nil {
+		t.Fatalf("expected --help to return nil error, got: %v", err)
+	}
+	if err := run(context.Background(), []string{cmdStatus, "unexpected-node"}, f, &out, &errBuf, nowFn); err == nil {
+		t.Fatal("expected status to reject unexpected positional arguments")
+	}
+	const retryInheritNode = "gpu-retry-inherit"
+	susNode := &corev1.Node{
+		Name: retryInheritNode,
+		Annotations: map[string]string{
+			nodehealth.ManualInterventionAnnotation: "DiagnosticImagePullFailed",
+			nodehealth.QuarantineReasonAnnotation:   "RDMADegraded",
+		},
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{
+				Key:    nodehealth.DefaultSuspectedTaintKey,
+				Value:  "true",
+				Effect: corev1.TaintEffectNoSchedule,
+			}},
+		},
+	}
+	retryInheritClient := fake.NewClientBuilder().WithScheme(buildScheme()).WithObjects(susNode).Build()
+	retryInheritFactory := func(_, _ string) (client.Client, error) { return retryInheritClient, nil }
+	if err := run(context.Background(), []string{cmdRetry, retryInheritNode, "--reason", "  "},
+		retryInheritFactory, &out, &errBuf, nowFn); err == nil {
+		t.Fatal("expected retry to reject empty explicit --reason")
+	}
+	var unchanged corev1.Node
+	if err := retryInheritClient.Get(
+		context.Background(), types.NamespacedName{Name: retryInheritNode}, &unchanged,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if !nodehealth.NeedsManualIntervention(&unchanged) {
+		t.Fatal("empty --reason must fail BEFORE clearing ManualInterventionAnnotation")
+	}
+	if err := run(context.Background(), []string{cmdRetry, retryInheritNode},
+		retryInheritFactory, &out, &errBuf, nowFn); err != nil {
+		t.Fatalf("expected retry with inherited reason to succeed, got: %v", err)
+	}
+	var inheritReps nhv1alpha1.NodeReportList
+	if err := retryInheritClient.List(context.Background(), &inheritReps); err != nil {
+		t.Fatal(err)
+	}
+	if len(inheritReps.Items) != 1 || inheritReps.Items[0].Spec.Reason != "RDMADegraded" {
+		t.Fatalf("expected retry to inherit QuarantineReasonAnnotation=RDMADegraded, got %+v", inheritReps.Items)
+	}
 }

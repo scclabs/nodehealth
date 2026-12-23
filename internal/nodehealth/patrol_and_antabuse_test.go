@@ -1109,15 +1109,22 @@ func TestRequireDistinctNamespacesAggregation(t *testing.T) {
 			Annotations: map[string]string{EvidenceSourceAnnotation: evidenceSourceTenantPod},
 			Spec:        nhv1alpha1.NodeReportSpec{TaskRef: "orphan-job"},
 		}
-		emptyNS := &nhv1alpha1.NodeReport{
-			Annotations: map[string]string{SourceEventAnnotation: "default/ev-1"},
+		emptyNSTenant := &nhv1alpha1.NodeReport{
+			Annotations: map[string]string{EvidenceSourceAnnotation: evidenceSourceTenantPod},
 			Spec:        nhv1alpha1.NodeReportSpec{TaskRef: "/orphan-job"},
+		}
+		eventSpoofed := &nhv1alpha1.NodeReport{
+			Annotations: map[string]string{SourceEventAnnotation: "team-a/ev-1"},
+			Spec:        nhv1alpha1.NodeReportSpec{TaskRef: "forged-ns/job"},
 		}
 		if got := taskAggregationKey(noSlash, true); got != unspecifiedTaskBucket {
 			t.Fatalf("slashless tenant taskRef key = %q, want %q", got, unspecifiedTaskBucket)
 		}
-		if got := taskAggregationKey(emptyNS, true); got != unspecifiedTaskBucket {
-			t.Fatalf("empty-ns event taskRef key = %q, want %q", got, unspecifiedTaskBucket)
+		if got := taskAggregationKey(emptyNSTenant, true); got != unspecifiedTaskBucket {
+			t.Fatalf("empty-ns tenant taskRef key = %q, want %q", got, unspecifiedTaskBucket)
+		}
+		if got := taskAggregationKey(eventSpoofed, true); got != "team-a" {
+			t.Fatalf("event-bridged report must bind to SourceEventAnnotation namespace, got %q want team-a", got)
 		}
 	})
 }

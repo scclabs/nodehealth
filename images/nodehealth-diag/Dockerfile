@@ -97,8 +97,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        fi \
     && if [ "${INSTALL_DCGM}" = "true" ]; then \
          (apt-get install -y --no-install-recommends datacenter-gpu-manager \
-          || apt-get install -y --no-install-recommends datacenter-gpu-manager-4-cuda12 \
-          || true); \
+          || apt-get install -y --no-install-recommends datacenter-gpu-manager-4-cuda12); \
        fi \
     && rm -rf /var/lib/apt/lists/*
 

@@ -23,6 +23,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -33,11 +34,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/scclabs/nodehealth/internal/notify"
 )
 
 const (
 	defaultPromTimeout      = 15 * time.Second
 	maxPromResponseBytes    = 16 << 20 // 16 MiB cap to protect controller memory
+	maxPromErrBodyExcerpt   = 512
 	promStatusSuccess       = "success"
 	promResultTypeVector    = "vector"
 	promDefaultNodeLabel    = "Hostname"
@@ -122,6 +126,9 @@ func NewPromClient(cfg PromClientConfig) (*PromClient, error) {
 		httpClient: &http.Client{
 			Timeout:   timeout,
 			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}, nil
 }
@@ -170,16 +177,26 @@ func (c *PromClient) QueryByNode(
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			return nil, fmt.Errorf("query prometheus %s: %w", notify.SanitizeURLForLog(urlErr.URL), urlErr.Err)
+		}
 		return nil, fmt.Errorf("query prometheus: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPromResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPromResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read prometheus response: %w", err)
 	}
+	if len(body) > maxPromResponseBytes {
+		return nil, fmt.Errorf("prometheus response exceeded max size %d bytes", maxPromResponseBytes)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("prometheus HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		excerpt := strings.TrimSpace(string(body))
+		if len(excerpt) > maxPromErrBodyExcerpt {
+			excerpt = excerpt[:maxPromErrBodyExcerpt] + "...(truncated)"
+		}
+		return nil, fmt.Errorf("prometheus HTTP %d: %s", resp.StatusCode, excerpt)
 	}
 
 	var parsed promQueryResponse

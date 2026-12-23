@@ -66,10 +66,14 @@ spec:
             - --dry-run={{ ternary $sd.dryRun true (hasKey $sd "dryRun") }}
             - {{ printf "--prometheus-url=%s" $promURL | quote }}
             - --prometheus-timeout={{ default "15s" $sd.prometheusTimeout }}
-            {{- if $sd.prometheusCAFile }}
+            {{- if $sd.prometheusCASecretName }}
+            - {{ printf "--prometheus-ca-file=/etc/nodehealth/straggler/ca/%s" (default "ca.crt" $sd.prometheusCAKey) | quote }}
+            {{- else if $sd.prometheusCAFile }}
             - {{ printf "--prometheus-ca-file=%s" $sd.prometheusCAFile | quote }}
             {{- end }}
-            {{- if $sd.prometheusBearerTokenFile }}
+            {{- if $sd.prometheusBearerTokenSecretName }}
+            - {{ printf "--prometheus-bearer-token-file=/etc/nodehealth/straggler/token/%s" (default "token" $sd.prometheusBearerTokenKey) | quote }}
+            {{- else if $sd.prometheusBearerTokenFile }}
             - {{ printf "--prometheus-bearer-token-file=%s" $sd.prometheusBearerTokenFile | quote }}
             {{- end }}
             - --prometheus-insecure-skip-verify={{ default false $sd.prometheusInsecureSkipVerify }}
@@ -92,10 +96,10 @@ spec:
             - --tensor-active-ratio={{ ternary $sd.tensorActiveRatio 0.50 (hasKey $sd "tensorActiveRatio") }}
             - --tensor-active-min-peer={{ ternary $sd.tensorActiveMinPeer 0.20 (hasKey $sd "tensorActiveMinPeer") }}
             - --mad-z-score={{ ternary $sd.madZScore 3.5 (hasKey $sd "madZScore") }}
-            - --target-resources={{ default "nvidia.com/gpu,amd.com/gpu,huawei.com/Ascend910" $fo.targetResources }}
-            - --stable-owner-labels={{ default "training.scclabs.dev/task,jobset.sigs.k8s.io/jobset-name,leaderworkerset.sigs.k8s.io/name,ray.io/cluster,training.kubeflow.org/job-name" $fo.stableOwnerLabels }}
-            - --role-labels={{ default "training.scclabs.dev/role,jobset.sigs.k8s.io/replicatedjob-name,ray.io/node-type" $sd.roleLabels }}
-            - --gpu-model-label={{ default "nvidia.com/gpu.product" $sd.gpuModelLabel }}
+            - --target-resources={{ ternary $fo.targetResources "nvidia.com/gpu,amd.com/gpu,huawei.com/Ascend910" (hasKey $fo "targetResources") }}
+            - --stable-owner-labels={{ ternary $fo.stableOwnerLabels "training.scclabs.dev/task,jobset.sigs.k8s.io/jobset-name,leaderworkerset.sigs.k8s.io/name,ray.io/cluster,training.kubeflow.org/job-name" (hasKey $fo "stableOwnerLabels") }}
+            - --role-labels={{ ternary $sd.roleLabels "training.scclabs.dev/role,jobset.sigs.k8s.io/replicatedjob-name,ray.io/node-type" (hasKey $sd "roleLabels") }}
+            - --gpu-model-label={{ ternary $sd.gpuModelLabel "nvidia.com/gpu.product" (hasKey $sd "gpuModelLabel") }}
             - --unhealthy-taint-key={{ .Values.controller.unhealthyTaintKey }}
             - --suspected-taint-key={{ .Values.controller.suspectedTaintKey }}
             - --allow-control-plane={{ default false .Values.controller.allowControlPlane }}
@@ -127,6 +131,34 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+          {{- if or $sd.prometheusCASecretName $sd.prometheusBearerTokenSecretName }}
+          volumeMounts:
+            {{- if $sd.prometheusCASecretName }}
+            - name: prometheus-ca
+              mountPath: /etc/nodehealth/straggler/ca
+              readOnly: true
+            {{- end }}
+            {{- if $sd.prometheusBearerTokenSecretName }}
+            - name: prometheus-token
+              mountPath: /etc/nodehealth/straggler/token
+              readOnly: true
+            {{- end }}
+          {{- end }}
+      {{- if or $sd.prometheusCASecretName $sd.prometheusBearerTokenSecretName }}
+      volumes:
+        {{- if $sd.prometheusCASecretName }}
+        - name: prometheus-ca
+          secret:
+            secretName: {{ $sd.prometheusCASecretName }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if $sd.prometheusBearerTokenSecretName }}
+        - name: prometheus-token
+          secret:
+            secretName: {{ $sd.prometheusBearerTokenSecretName }}
+            defaultMode: 0440
+        {{- end }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

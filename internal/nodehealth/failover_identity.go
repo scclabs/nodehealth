@@ -42,6 +42,11 @@ const (
 	// on a NodeReport or quarantined Node so failover survives fast Pod deletion and restarts.
 	FailoverVictimAnnotation = DefaultAnnotationPrefix + "failover-victim"
 
+	// FailoverVictimPriorityAnnotation records the snapshotted primary workload Pod
+	// Priority alongside FailoverVictimAnnotation so MinWorkloadPriority enforcement
+	// survives Pod exit and controller restarts.
+	FailoverVictimPriorityAnnotation = DefaultAnnotationPrefix + "failover-victim-priority"
+
 	// FailoverAllocatedAnnotation records the idempotent standby allocation outcome
 	// on a quarantined Node (<faultToken>:<spareNode|none>).
 	FailoverAllocatedAnnotation = DefaultAnnotationPrefix + "failover-allocated"
@@ -122,9 +127,27 @@ func ShortFailoverHash(raw string) string {
 
 // DeriveFailoverID derives a deterministic, stable 16-char workload identity from native Pod metadata.
 // Both the Pod mutating webhook and standby failover controller invoke this exact function.
-// Returns "" for pods that must not trigger failover (nil, opt-out, DaemonSet, or orphan bare pods).
-func DeriveFailoverID(pod *corev1.Pod, stableLabelKeys []string) string {
+// IsStaticOrMirrorPod reports whether pod is a kubelet static/mirror pod
+// (annotated with kubernetes.io/config.mirror or owned by a Node controller).
+func IsStaticOrMirrorPod(pod *corev1.Pod) bool {
 	if pod == nil {
+		return false
+	}
+	if _, ok := pod.Annotations[mirrorPodAnnotation]; ok {
+		return true
+	}
+	for i := range pod.OwnerReferences {
+		ref := &pod.OwnerReferences[i]
+		if ref.Controller != nil && *ref.Controller && ref.Kind == kindNode {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns "" for pods that must not trigger failover (nil, opt-out, DaemonSet, static/mirror, or orphan bare pods).
+func DeriveFailoverID(pod *corev1.Pod, stableLabelKeys []string) string {
+	if pod == nil || IsStaticOrMirrorPod(pod) {
 		return ""
 	}
 	if strings.EqualFold(strings.TrimSpace(pod.Labels[FailoverEligibleLabel]), "false") {
@@ -194,8 +217,17 @@ func DeriveFailoverIDFromTaskRefWithKind(taskRef, kind string, stableLabelKeys [
 }
 
 func labelKeyForWorkloadKind(kind string, keys []string) string {
+	trimmedKind := strings.ToLower(strings.TrimSpace(kind))
+	if trimmedKind == "" {
+		for _, k := range keys {
+			if trimmed := strings.TrimSpace(k); trimmed != "" {
+				return trimmed
+			}
+		}
+		return ""
+	}
 	var preferred string
-	switch strings.ToLower(strings.TrimSpace(kind)) {
+	switch trimmedKind {
 	case "jobset":
 		preferred = DefaultJobSetNameLabelKey
 	case "leaderworkerset":
@@ -206,14 +238,14 @@ func labelKeyForWorkloadKind(kind string, keys []string) string {
 		preferred = "training.kubeflow.org/job-name"
 	case "traintask":
 		preferred = DefaultTrainTaskLabelKey
+	default:
+		// Non-label workload kinds (e.g. Pod, Job, Deployment, ReplicaSet, StatefulSet)
+		// cannot match a stable label key on recovering Pods; return "" instead of
+		// synthesizing an unclaimable training.scclabs.dev/task hash.
+		return ""
 	}
-	if preferred != "" && slices.Contains(keys, preferred) {
+	if slices.Contains(keys, preferred) {
 		return preferred
-	}
-	for _, k := range keys {
-		if trimmed := strings.TrimSpace(k); trimmed != "" {
-			return trimmed
-		}
 	}
 	return ""
 }

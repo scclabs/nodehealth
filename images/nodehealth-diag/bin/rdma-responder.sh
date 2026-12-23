@@ -16,8 +16,8 @@ READY_FILE="${RDMA_RESPONDER_READY_FILE:-/tmp/rdma-responder.ready}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --port-base) PORT_BASE="$2"; shift 2 ;;
-    --slots) RDMA_RESPONDER_SLOTS="$2"; shift 2 ;;
+    --port-base) [[ $# -ge 2 ]] || { log_warn "Missing value for $1"; exit 1; }; PORT_BASE="$2"; shift 2 ;;
+    --slots) [[ $# -ge 2 ]] || { log_warn "Missing value for $1"; exit 1; }; RDMA_RESPONDER_SLOTS="$2"; shift 2 ;;
     --once) RESPONDER_ONCE="true"; shift ;;
     *) log_warn "Ignoring unknown rdma-responder arg: $1"; shift ;;
   esac
@@ -78,14 +78,20 @@ supervise_listener() {
     use_cuda="true"
   fi
 
+  local bpid=""
+  trap '[[ -n "${bpid}" ]] && kill "${bpid}" 2>/dev/null || true; exit 0' INT TERM
+
   while [[ "${STOPPING}" -eq 0 ]]; do
     local -a run_args=("${base_args[@]}")
     if [[ "${use_cuda}" == "true" ]]; then
       run_args+=("--use_cuda=${gpu_idx}")
     fi
     log_info "Starting RDMA responder kind=${kind} hca=${hca} port=${port} cuda=${use_cuda} gpu=${gpu_idx}"
-    "${bin}" "${run_args[@]}" >/dev/null 2>&1
-    local rc=$?
+    "${bin}" "${run_args[@]}" >/dev/null 2>&1 &
+    bpid=$!
+    local rc=0
+    wait "${bpid}" || rc=$?
+    bpid=""
     if [[ "${RESPONDER_ONCE}" == "true" ]]; then
       return "${rc}"
     fi

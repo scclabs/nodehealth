@@ -46,20 +46,31 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 	now time.Time,
 ) (ctrl.Result, error) {
 	action := report.Spec.Action
-	isVerify := action == nhv1alpha1.ActionVerify
-	passed, metric, allMetrics, evalMsg, evalErr := r.evaluateDiagnosticOutput(ctx, job.Namespace, job.Name, prof, action)
+	evalProf := eff.SelectDiagnosticProfileByName(job.Annotations[DiagnosticProfileAnnotation], report.Spec.Reason)
+	if evalProf.Name == "" && prof.Name != "" {
+		evalProf = prof
+	}
+	passed, logsUnavailable, metric, allMetrics, evalMsg, evalErr := r.evaluateDiagnosticOutput(ctx, job.Namespace, job.Name, evalProf, action)
 	if evalErr != nil {
 		return ctrl.Result{}, evalErr
+	}
+	if logsUnavailable != "" {
+		return r.finishDiagnosticInconclusive(ctx, report, beforeStatus, node, eff, evalProf.Name, job, diagnosticNotExecutedResult{
+			Matched:         true,
+			ConditionReason: ReasonDiagnosticLogsUnavailable,
+			MetricReason:    metricReasonLogsUnavailable,
+			Detail:          logsUnavailable,
+		}, false, now)
 	}
 	report.Status.Metric = metric //nolint:staticcheck // Backward-compatible v1alpha1 mirror of Metrics[last].
 	report.Status.Metrics = allMetrics
 
 	recordOutcome := func(verdict, reason string) {
 		dur, hasDur := jobDurationSeconds(job, now)
-		metrics.RecordDiagnosticOutcome(eff.PolicyName, prof.Name, verdict, reason, dur, hasDur)
+		metrics.RecordDiagnosticOutcome(eff.PolicyName, evalProf.Name, verdict, reason, dur, hasDur)
 	}
 	failMetricReason := "threshold_failed"
-	if len(prof.MetricRules) > 0 {
+	if len(evalProf.MetricRules) > 0 {
 		failMetricReason = "metric_rule_failed"
 	}
 
@@ -73,69 +84,12 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 
 	if action == nhv1alpha1.ActionPatrol {
 		return r.applyPatrolDiagnosticVerdict(
-			ctx, report, beforeStatus, node, job, eff, prof.Name, passed, failMetricReason, metric, allMetrics, evalMsg, recordOutcome, now)
+			ctx, report, beforeStatus, node, job, eff, evalProf.Name, passed, failMetricReason, metric, allMetrics, evalMsg, recordOutcome, now)
 	}
 
-	if isVerify {
-		if passed {
-			refillStandby := false
-			if r.StandbyRefill != nil && eff.StandbyTargetPerTopology > 0 {
-				var refillErr error
-				refillStandby, refillErr = r.StandbyRefill.ShouldRefillStandby(ctx, node, eff.StandbyTargetPerTopology)
-				if refillErr != nil {
-					return ctrl.Result{}, refillErr
-				}
-			}
-			orig := node.DeepCopy()
-			RemoveTaint(node, r.unhealthyKey())
-			RemoveTaint(node, r.suspectedKey())
-			ClearQuarantineAnnotations(node)
-			RecordDiagnosticClear(node, now, eff.FlappingWindow, max(eff.MaxDiagnosticsPerWindow, 10))
-			if refillStandby {
-				EnsureTaint(node, r.standbyKey(), TaintValueTrue)
-			}
-			if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
-				if refillStandby && r.StandbyRefill != nil {
-					r.StandbyRefill.ReleaseStandbyRefill(node.Name)
-				}
-				return ctrl.Result{}, err
-			}
-			if refillStandby {
-				log.FromContext(ctx).Info("Refilled verified Node into standby pool",
-					"node", node.Name, "policy", eff.PolicyName, "standbyTarget", eff.StandbyTargetPerTopology)
-				r.event(report, corev1.EventTypeNormal, "StandbyNodeRefilled",
-					fmt.Sprintf("verified node %s returned to standby pool (%s=true)", node.Name, r.standbyKey()))
-			}
-			metrics.RecordQuarantineAction("L3", "clear_taint", report.Spec.Reason, false)
-			recordOutcome("cleared", "passed")
-			r.notify(notify.EventPayload{
-				Event:     notify.EventNodeRecovered,
-				Timestamp: now.UTC(),
-				Policy:    eff.PolicyName,
-				Node:      node.Name,
-				Layer:     "L3",
-				Reason:    report.Spec.Reason,
-				Report:    report.Name,
-				Metric:    metric,
-				Metrics:   allMetrics,
-				Message:   evalMsg,
-			})
-			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "VerifiedCleared", evalMsg, now, false)
-		}
-		recordOutcome("confirmed_unhealthy", failMetricReason)
-		r.notify(notify.EventPayload{
-			Event:     notify.EventDiagnosticFailed,
-			Timestamp: now.UTC(),
-			Policy:    eff.PolicyName,
-			Node:      node.Name,
-			Layer:     "L3",
-			Reason:    report.Spec.Reason,
-			Report:    report.Name,
-			Metric:    metric,
-			Metrics:   allMetrics,
-			Message:   evalMsg,
-		})
-		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "ThresholdFailed", evalMsg, now, false)
+	if action == nhv1alpha1.ActionVerify {
+		return r.applyVerifyDiagnosticVerdict(
+			ctx, report, beforeStatus, node, eff, passed, failMetricReason, metric, allMetrics, evalMsg, recordOutcome, now)
 	}
 
 	if passed && !HasTaint(node, r.unhealthyKey()) {
@@ -185,6 +139,18 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "AlreadyUnhealthy", msg, now, true)
 	}
 
+	if HasTaint(node, r.unhealthyKey()) {
+		orig := node.DeepCopy()
+		if RemoveTaint(node, r.suspectedKey()) {
+			if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		recordOutcome("confirmed_unhealthy", "already_unhealthy")
+		msg := fmt.Sprintf("Diagnostic failed, and node %s already holds permanent taint %s", node.Name, r.unhealthyKey())
+		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "AlreadyUnhealthy", msg, now, true)
+	}
+
 	ok, scope, budgetReason, err := eff.Budget.canQuarantineWithScope(node, QuarantineTierUnhealthy)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -213,6 +179,96 @@ func (r *NodeReportReconciler) applyDiagnosticVerdict(
 		Message:   evalMsg,
 	})
 	return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "ThresholdFailed", evalMsg, now, true)
+}
+
+func (r *NodeReportReconciler) applyVerifyDiagnosticVerdict(
+	ctx context.Context,
+	report *nhv1alpha1.NodeReport,
+	beforeStatus *nhv1alpha1.NodeReportStatus,
+	node *corev1.Node,
+	eff ResolvedPolicy,
+	passed bool,
+	failMetricReason string,
+	metric *nhv1alpha1.DiagnosticMetric,
+	allMetrics []nhv1alpha1.DiagnosticMetric,
+	evalMsg string,
+	recordOutcome func(verdict, reason string),
+	now time.Time,
+) (ctrl.Result, error) {
+	if !passed {
+		recordOutcome("confirmed_unhealthy", failMetricReason)
+		r.notify(notify.EventPayload{
+			Event:     notify.EventDiagnosticFailed,
+			Timestamp: now.UTC(),
+			Policy:    eff.PolicyName,
+			Node:      node.Name,
+			Layer:     "L3",
+			Reason:    report.Spec.Reason,
+			Report:    report.Name,
+			Metric:    metric,
+			Metrics:   allMetrics,
+			Message:   evalMsg,
+		})
+		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "ThresholdFailed", evalMsg, now, false)
+	}
+	if len(eff.UnhealthyConditions) > 0 {
+		if rule, ok := MatchesUnhealthyCondition(node, eff.UnhealthyConditions); ok {
+			msg := fmt.Sprintf("Node %s still matches unhealthy condition %s=%s; refusing verification uncordon",
+				node.Name, rule.Type, rule.UnhealthyStatus)
+			recordOutcome("confirmed_unhealthy", "unhealthy_condition_active")
+			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy,
+				"UnhealthyConditionActive", msg, now, false)
+		}
+	}
+	if deficitMsg, deficit := checkExpectedAllocatableDeficit(node, eff.ExpectedAllocatable); deficit {
+		msg := fmt.Sprintf("Node %s still has %s; refusing verification uncordon", node.Name, deficitMsg)
+		recordOutcome("confirmed_unhealthy", "capacity_deficit_active")
+		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy,
+			"CapacityDeficitActive", msg, now, false)
+	}
+	refillStandby := false
+	if r.StandbyRefill != nil && eff.StandbyTargetPerTopology > 0 {
+		var refillErr error
+		refillStandby, refillErr = r.StandbyRefill.ShouldRefillStandby(ctx, node, eff.StandbyTargetPerTopology)
+		if refillErr != nil {
+			return ctrl.Result{}, refillErr
+		}
+	}
+	orig := node.DeepCopy()
+	RemoveTaint(node, r.unhealthyKey())
+	RemoveTaint(node, r.suspectedKey())
+	ClearQuarantineAnnotations(node)
+	RecordDiagnosticClear(node, now, eff.FlappingWindow, max(eff.MaxDiagnosticsPerWindow, 10))
+	if refillStandby {
+		EnsureTaint(node, r.standbyKey(), TaintValueTrue)
+	}
+	if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+		if refillStandby && r.StandbyRefill != nil {
+			r.StandbyRefill.ReleaseStandbyRefill(node.Name)
+		}
+		return ctrl.Result{}, err
+	}
+	if refillStandby {
+		log.FromContext(ctx).Info("Refilled verified Node into standby pool",
+			"node", node.Name, "policy", eff.PolicyName, "standbyTarget", eff.StandbyTargetPerTopology)
+		r.event(report, corev1.EventTypeNormal, "StandbyNodeRefilled",
+			fmt.Sprintf("verified node %s returned to standby pool (%s=true)", node.Name, r.standbyKey()))
+	}
+	metrics.RecordQuarantineAction("L3", "clear_taint", report.Spec.Reason, false)
+	recordOutcome("cleared", "passed")
+	r.notify(notify.EventPayload{
+		Event:     notify.EventNodeRecovered,
+		Timestamp: now.UTC(),
+		Policy:    eff.PolicyName,
+		Node:      node.Name,
+		Layer:     "L3",
+		Reason:    report.Spec.Reason,
+		Report:    report.Name,
+		Metric:    metric,
+		Metrics:   allMetrics,
+		Message:   evalMsg,
+	})
+	return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "VerifiedCleared", evalMsg, now, false)
 }
 
 func (r *NodeReportReconciler) applyPatrolDiagnosticVerdict(
@@ -289,22 +345,33 @@ func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 	namespace, jobName string,
 	prof DiagnosticProfileConfig,
 	action nhv1alpha1.NodeReportAction,
-) (bool, *nhv1alpha1.DiagnosticMetric, []nhv1alpha1.DiagnosticMetric, string, error) {
+) (bool, string, *nhv1alpha1.DiagnosticMetric, []nhv1alpha1.DiagnosticMetric, string, error) {
 	needMetrics := len(prof.MetricRules) > 0 || prof.MinMetricValue > 0
 	var parsed *nhv1alpha1.DiagnosticMetric
 	var allMetrics []nhv1alpha1.DiagnosticMetric
-	if r.LogReader != nil {
+	if r.LogReader == nil {
+		if needMetrics {
+			return false, "diagnostic log reader is unavailable to verify required metrics", nil, nil, "", nil
+		}
+	} else {
 		pods, listErr := r.listDiagnosticPodsForJob(ctx, namespace, jobName)
 		if listErr != nil {
 			if needMetrics {
-				return false, nil, nil, "", listErr
+				return false, "", nil, nil, "", listErr
 			}
-		} else if len(pods) > 0 {
+		} else if len(pods) == 0 {
+			if needMetrics {
+				return false, fmt.Sprintf("no diagnostic pod found for succeeded job %s/%s to verify required metrics", namespace, jobName), nil, nil, "", nil
+			}
+		} else {
 			podName := selectDiagnosticPod(pods)
 			raw, logErr := r.LogReader(ctx, namespace, podName, diagnosticContainerName)
 			if logErr != nil {
-				if needMetrics && !apierrors.IsNotFound(logErr) {
-					return false, nil, nil, "", logErr
+				if needMetrics {
+					if apierrors.IsNotFound(logErr) {
+						return false, fmt.Sprintf("diagnostic pod %s/%s logs were already garbage-collected before metric verification", namespace, podName), nil, nil, "", nil
+					}
+					return false, "", nil, nil, "", logErr
 				}
 			} else if raw != "" {
 				allMetrics = ParseAllDiagnosticMetrics(raw)
@@ -324,21 +391,21 @@ func (r *NodeReportReconciler) evaluateDiagnosticOutput(
 	}
 	if len(prof.MetricRules) > 0 {
 		passed, msg := evaluateMetricRules(allMetrics, prof.MetricRules, clearDesc)
-		return passed, parsed, allMetrics, msg, nil
+		return passed, "", parsed, allMetrics, msg, nil
 	}
 	if prof.MinMetricValue <= 0 {
-		return true, parsed, allMetrics, fmt.Sprintf("Diagnostic job passed; %s", clearDesc), nil
+		return true, "", parsed, allMetrics, fmt.Sprintf("Diagnostic job passed; %s", clearDesc), nil
 	}
 	opSymbol := MetricOperatorSymbol(prof.MetricOperator)
 	if parsed == nil {
-		return false, nil, allMetrics, fmt.Sprintf("Diagnostic job produced no parseable metric (required %s %.2f)", opSymbol, prof.MinMetricValue), nil
+		return false, "", nil, allMetrics, fmt.Sprintf("Diagnostic job produced no parseable metric (required %s %.2f)", opSymbol, prof.MinMetricValue), nil
 	}
 	val, ok := ParseFloat(parsed.Value)
 	if !ok || !CompareMetric(val, prof.MinMetricValue, prof.MetricOperator) {
-		return false, parsed, allMetrics, fmt.Sprintf("Diagnostic metric %s=%s %s failed threshold (%s %.2f); node quarantined",
+		return false, "", parsed, allMetrics, fmt.Sprintf("Diagnostic metric %s=%s %s failed threshold (%s %.2f); node quarantined",
 			parsed.Name, parsed.Value, parsed.Unit, opSymbol, prof.MinMetricValue), nil
 	}
-	return true, parsed, allMetrics, fmt.Sprintf("Diagnostic metric %s=%s %s met threshold (%s %.2f); %s",
+	return true, "", parsed, allMetrics, fmt.Sprintf("Diagnostic metric %s=%s %s met threshold (%s %.2f); %s",
 		parsed.Name, parsed.Value, parsed.Unit, opSymbol, prof.MinMetricValue, clearDesc), nil
 }
 
@@ -443,21 +510,33 @@ func (r *NodeReportReconciler) listDiagnosticPodsForJobFresh(
 			podJobNameLabel: jobName,
 		},
 	); err != nil {
-		return pods, nil
+		return nil, err
 	}
 	return direct.Items, nil
 }
 
+func diagnosticPodPhaseRank(phase corev1.PodPhase) int {
+	switch phase {
+	case corev1.PodSucceeded:
+		return 3
+	case corev1.PodFailed:
+		return 2
+	case corev1.PodRunning:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func selectDiagnosticPod(pods []corev1.Pod) string {
 	best := &pods[0]
-	for i := range pods {
+	bestRank := diagnosticPodPhaseRank(best.Status.Phase)
+	for i := 1; i < len(pods); i++ {
 		p := &pods[i]
-		if p.Status.Phase == corev1.PodSucceeded && best.Status.Phase != corev1.PodSucceeded {
+		rank := diagnosticPodPhaseRank(p.Status.Phase)
+		if rank > bestRank || (rank == bestRank && p.CreationTimestamp.After(best.CreationTimestamp.Time)) {
 			best = p
-			continue
-		}
-		if p.Status.Phase == best.Status.Phase && p.CreationTimestamp.After(best.CreationTimestamp.Time) {
-			best = p
+			bestRank = rank
 		}
 	}
 	return best.Name
