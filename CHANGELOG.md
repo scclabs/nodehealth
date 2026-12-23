@@ -3,6 +3,34 @@
 All notable changes to `nodehealth` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [v0.7.0] - 2026-12-23
+
+### Highlights
+- **Tiered Slow-Node Detection & Peer Straggler Detector (`nodehealth-straggler`)** (#28, #29):
+  - Added structured `spec.conditionRules` on `NodeHealthPolicy` supporting `Hard` (immediate L1 unhealthy quarantine) and `Soft` (suspected + automatic L2/L3 active diagnostic verification) actions with per-rule `holdDuration`, `diagnosticProfile`, and `reportReason`.
+  - Added `spec.aggregation.trustedSources` allowing trusted system detectors (such as `straggler-detector`) to trigger immediate L2/L3 verification without requiring multiple independent reporters.
+  - Shipped standalone `nodehealth-straggler` sidecar/deployment (with Helm templates, RBAC, ServiceMonitor, NetworkPolicy, PrometheusRules, and Grafana panels) comparing intra-job GPU/RDMA peers via Prometheus (`AggMin`/`AggMax` SM clock, intra-node SM clock skew for 1–3 node jobs, DCGM tensor active hang detection, and RoCEv2 RDMA error counters) to file `NodeReport`s automatically.
+  - Added NPD slow-node plugins (`check_gpu_throttled.sh`, upgraded `check_rdma_degraded.sh`, `check_storage_mount.sh`) and `nodehealth-diag` slow-node checks.
+- **P0/P1 AI GPU Cluster Fault-Handling Enhancements** (#29):
+  - **3-Tier Xid Classification & Richer Probes**: Separated fatal/resettable/application Xids (removing application-level Xid 31 from fatal L1), upgraded NPD/diag checks (`remapped_rows.pending`, Fabric Manager/IMEX, `nvidia_peermem`, PCIe ACS, zombie GPU memory holders), and preserved abnormal `NodeCondition` messages in cache transforms.
+  - **Topology-Domain Correlated Failure Circuit Breaker (`spec.budget.domainCorrelation`)**: `DomainCorrelationTracker` suppresses cascading quarantines during ToR/Leaf/Rack/CDU correlated bursts with deduplicated `DomainFaultDetected` webhooks/events and `nodehealth_domain_correlation_blocks_total` metrics.
+  - **ExpectedAllocatable Capacity Drift Guard (`spec.expectedAllocatable`)**: Automatically quarantines nodes whose allocatable GPU/RDMA resources drift below pool expectations while preserving zero-bloat extended resource retention in `TransformNodeForCache`.
+  - **Zero-Privilege Decoupled Tiered Auto-Remediation (`spec.remediation`)**: Added `NodeRemediationReconciler` (opt-in via `--enable-remediation`) orchestrating `GPUReset` → `RestartRuntime` → `NodeReboot` ladders with automatic post-remediation `Verify` and `repair-required=true` / `NodeRepairRequired` RMA escalation.
+  - **Golden-Peer 2-Node Joint RDMA Diagnostics (`peerMode: GoldenPeer`)**: Borrows idle standby nodes via `FailoverNodeIndex` to run paired RDMA responder Jobs with automatic responder Job and lease cleanup plus `peerFallbackMode` handling.
+  - **Pre-Drain Grace Window & Priority-Aware Standby Failover**: Added `DrainSpec.preDrainGracePeriod` (`NodeDrainPending` webhook/event, `skip-pre-drain` annotation) and `FailoverSpec.minWorkloadPriority` gating standby reservations to high-priority training workloads.
+- **Deep Code Audit Hardening & Diagnostic Lifecycle Fixes** (#30, #32):
+  - Resolved 39 verified security, concurrency, and reliability findings across controllers, straggler detector, webhook notifier, Helm chart, and scripts: immediate `PolicyStore` reindex & `DeletePolicy` publish ordering, `AutoClearHealthy` guards for L2/L3/RMA/onboarding taints, non-self-extending `DomainCorrelation` cooldown & bucket caps, Straggler `NodeReport` uncached client eliminating RBAC watch 403s, Webhook IPv6 zone/mapped/proxy SSRF hardening, ref-counted `PoolTracker` reservations, GoldenPeer sibling sharing & watch routing, `DiagnosticLogsUnavailable` inconclusive settlement, and Drain/Remediation restart slot hydration.
+  - Fixed same-second `NodeReport` attachment collision onto previously settled diagnostic Jobs.
+  - Added `NodeAbortPredicate` watch and serialized `cleanupAbortingActiveReport` with `lockNodeDiag` plus UID-guarded `activeNodeJobs`/Job-name fallback so mid-diagnosis Node exemption, Node deletion, sibling aborts, or `Status().Update` 409 conflicts never leak orphan diagnostic or GoldenPeer Jobs.
+- **Full-Stack Automated E2E Test Suite & Documentation Overhaul** (#31, #32):
+  - Added hermetic `//go:build e2e` suite (`make test-e2e` and GitHub Actions `e2e` job) executing real `-race` binaries (`nodehealth`, `nodehealth-straggler`, `kubectl-nodehealth`) against `envtest` with a fault-injecting HTTPS proxy, real TLS `MutatingWebhookConfiguration`, and mock Webhook/Prometheus servers covering positive lifecycle flows, invalid inputs, concurrency races, dependency outages, SIGKILL recovery, HA leader failover, and zero-orphan cleanup.
+  - Cleaned up historical design plans and expanded deployment documentation (`docs/deployment.md`).
+
+### Breaking / Tightened Behaviors
+- No CRD schema breaking changes (all new `NodeHealthPolicy` fields are optional and backward-compatible).
+- `AutoClearHealthy` strictly preserves L2/L3, `repair-required=true`, and onboarding taints instead of clearing them when L1 conditions recover.
+- `EventBridgeReconciler` enforces stricter namespace binding and recent-entry compaction.
+
 ## [v0.6.0] - 2026-12-22
 
 ### Highlights
