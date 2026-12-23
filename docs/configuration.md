@@ -45,7 +45,8 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 | `nodehealth.scclabs.dev/remediation-verify-report` | Node | 自愈后自动创建的 `action: Verify` `NodeReport` 名称 |
 | `nodehealth.scclabs.dev/repair-required: "true"` | Node | 自动自愈阶梯已耗尽且验证仍失败，需要人工硬件检修/RMA |
 | `nodehealth.scclabs.dev/no-drain: "true"` | Pod | 安全驱逐时跳过该 Pod |
-| `nodehealth.scclabs.dev/failover-victim` | Node / NodeReport | 备机定向补位记录的故障主 Workload 身份短哈希，防 Pod 快速退出或重启后丢失 |
+| `nodehealth.scclabs.dev/failover-victim` | Node / NodeReport | 备机定向补位记录的故障主 Workload 身份短哈希，防 Pod 快速退出或重启后丢失（仅在 `--enable-failover=true` 时写入） |
+| `nodehealth.scclabs.dev/failover-victim-priority` | Node | 备机定向补位记录的故障主 Workload 优先级快照，用于热备抢占/优先级门槛校验（仅在 `--enable-failover=true` 时写入，解封时自动清理） |
 | `nodehealth.scclabs.dev/failover-allocated` | Node | 故障节点的备机分配幂等结果（`<faultToken>:<spareNode\|none>`），解封时自动清理 |
 | `nodehealth.scclabs.dev/reserved-until` | Node | 备机定向留机租约截止 RFC3339 时间戳，超时自动归还热备池 |
 | `nodehealth.scclabs.dev/reserved-at` | Node | 备机定向留机开始 RFC3339 时间戳（用于观测认领延迟） |

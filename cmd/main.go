@@ -355,6 +355,7 @@ func setupControllers(
 		DiagnosticNamespace:     cfg.diagnosticNamespace,
 		ExtraTolerationKeys:     splitList(cfg.extraTolerationKeys),
 		StableOwnerLabelKeys:    stableOwnerLabels,
+		EnableFailover:          cfg.enableFailover,
 		VictimTracker:           victimTracker,
 		StandbyRefill:           standbyRefill,
 		DomainTracker:           domainTracker,
@@ -391,6 +392,7 @@ func setupControllers(
 			MaxEventAge:             cfg.eventBridgeMaxAge,
 			MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
 			UseNodeIndex:            true,
+			EnableFailover:          cfg.enableFailover,
 			VictimTracker:           victimTracker,
 			StableOwnerLabelKeys:    stableOwnerLabels,
 		}).SetupWithManager(mgr); err != nil {

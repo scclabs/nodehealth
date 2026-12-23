@@ -146,6 +146,10 @@ type EventBridgeReconciler struct {
 	// Callers should set this to true when NodeNameIndexField is registered on the Manager.
 	UseNodeIndex bool
 
+	// EnableFailover enables writing failover-victim annotations onto bridged
+	// NodeReports (also implicitly enabled when VictimTracker is non-nil).
+	EnableFailover bool
+
 	// VictimTracker optionally snapshots the active or recently departed primary
 	// workload failover ID onto bridged NodeReports at event ingestion time.
 	VictimTracker *NodeVictimTracker
@@ -434,8 +438,12 @@ func (r *EventBridgeReconciler) now() time.Time {
 	return time.Now()
 }
 
+func (r *EventBridgeReconciler) failoverEnabled() bool {
+	return r.EnableFailover || r.VictimTracker != nil
+}
+
 func (r *EventBridgeReconciler) snapshotFailoverVictim(report *nhv1alpha1.NodeReport, nodeName, regardingKind string) {
-	if report == nil {
+	if report == nil || !r.failoverEnabled() {
 		return
 	}
 	var victimID string

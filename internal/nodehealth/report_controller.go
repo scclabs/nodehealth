@@ -160,6 +160,10 @@ type NodeReportReconciler struct {
 	ExtraTolerationKeys  []string
 	StableOwnerLabelKeys []string
 
+	// EnableFailover enables writing failover-victim annotations onto escalated
+	// Nodes (also implicitly enabled when VictimTracker is non-nil).
+	EnableFailover bool
+
 	// VictimTracker optionally snapshots the affected primary workload failover ID
 	// onto fault NodeReports and escalated Nodes.
 	VictimTracker *NodeVictimTracker
@@ -718,6 +722,10 @@ func (r *NodeReportReconciler) escalateNode(ctx context.Context, node *corev1.No
 	return r.escalateNodeWithVictim(ctx, node, reason, source, "", now)
 }
 
+func (r *NodeReportReconciler) failoverEnabled() bool {
+	return r.EnableFailover || r.VictimTracker != nil
+}
+
 func (r *NodeReportReconciler) escalateNodeWithVictim(
 	ctx context.Context,
 	node *corev1.Node,
@@ -729,7 +737,7 @@ func (r *NodeReportReconciler) escalateNodeWithVictim(
 	added := EnsureTaint(node, r.unhealthyKey(), TaintValueTrue)
 	annChanged := SetQuarantineAnnotations(node, reason, source, now)
 	clearedManual := ClearManualInterventionAnnotation(node)
-	if victimID != "" && strings.TrimSpace(node.Annotations[FailoverVictimAnnotation]) == "" {
+	if r.failoverEnabled() && victimID != "" && strings.TrimSpace(node.Annotations[FailoverVictimAnnotation]) == "" {
 		if node.Annotations == nil {
 			node.Annotations = make(map[string]string, 1)
 		}
@@ -743,6 +751,9 @@ func (r *NodeReportReconciler) escalateNodeWithVictim(
 }
 
 func (r *NodeReportReconciler) resolveReportVictimID(report *nhv1alpha1.NodeReport, node *corev1.Node, now time.Time) string {
+	if !r.failoverEnabled() {
+		return ""
+	}
 	if report != nil {
 		if id := strings.TrimSpace(report.Annotations[FailoverVictimAnnotation]); id != "" {
 			return id
