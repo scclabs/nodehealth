@@ -1,30 +1,21 @@
 # Production NodeHealthPolicy example for an 8xGPU + RDMA training pool
-# integrating Layer 1 (scclabs/nodehealth) with Layer 2 (scclabs/training) and
-# the multi-dimensional nodehealth-diag benchmark suite (DCGM, nvbandwidth,
-# BF16 GEMM + SDC, nccl-tests, perftest GPUDirect RDMA, STREAM, optional fio).
+# using the multi-dimensional nodehealth-diag benchmark suite (DCGM, nvbandwidth,
+# BF16/FP8 GEMM + SDC, nccl-tests, perftest GPUDirect RDMA, STREAM, optional fio).
 #
-# Recommended NodeHealth Helm settings for multi-tenant GPU/RDMA clusters:
-#   controller:
-#     eventBridge:
-#       enabled: true
-#       allowedControllers: "training"
-#       allowedKinds: "TrainTask"
-#       maxAge: "30m"
-#     diagnosticCPULimit: "8"
-#     diagnosticMemoryLimit: "16Gi"
-#     diagnosticMaxCPULimit: "32"
-#     diagnosticMaxMemoryLimit: "64Gi"
-#     diagnosticMaxShmSize: "16Gi"
-#     diagnosticAllowIPCLock: true
-#     diagnosticHostNetwork: true
-#     allowedDiagnosticImagePrefixes: "registry.example.com/scclabs/nodehealth-diag"
-#     # Optional: enable only if onboarding-full-verify uses storageTestPath (fio)
-#     # allowedDiagnosticHostPathPrefixes: "/mnt/training-shared"
+# Pair this manifest with docs/integrations/values-gpu-production-example.yaml
+# (which pre-configures the matching diagnostic resource ceilings, RuntimeClass,
+# IPC_LOCK, hostNetwork, and allowedDiagnosticImagePrefixes).
 #
-# Recommended scclabs/training Helm alignment (NEVER include node-suspected):
-#   controller:
-#     unhealthyNodeConditions: "GPUXidError=True,RDMALinkDown=True,GPUHealthy=False"
-#     unhealthyNodeTaints: "scclabs.dev/node-unhealthy"
+# IMPORTANT:
+#   1. Replace `nodeSelector.matchLabels` to match your actual GPU node labels.
+#   2. Replace `ghcr.io/scclabs/nodehealth-diag:0.6.0` with your internal mirror
+#      image if running in an air-gapped cluster.
+#   3. For initial rollout, set `spec.dryRun: true` and calibrate `metricRules`
+#      thresholds against healthy nodes (see docs/deployment.md).
+#
+# Optional workload-operator alignment (NEVER include node-suspected):
+#   unhealthyNodeConditions: "GPUXidError=True,RDMALinkDown=True,GPUHealthy=False"
+#   unhealthyNodeTaints: "scclabs.dev/node-unhealthy"
 ---
 apiVersion: nodehealth.scclabs.dev/v1alpha1
 kind: NodeHealthPolicy
@@ -130,7 +121,7 @@ spec:
       - name: idle-patrol
         matchReasons:
           - IdlePatrol
-        image: registry.example.com/scclabs/nodehealth-diag:v1.0.0
+        image: ghcr.io/scclabs/nodehealth-diag:0.6.0
         command: ["/opt/diag/bin/diag-runner.sh"]
         args: ["--suite", "idle-patrol"]
         gpuCount: 8
@@ -179,7 +170,7 @@ spec:
           - PreflightHardwareFault
           - SuspectedHardwareOrCommFault
           - ScheduledVerify
-        image: registry.example.com/scclabs/nodehealth-diag:v1.0.0
+        image: ghcr.io/scclabs/nodehealth-diag:0.6.0
         command: ["/opt/diag/bin/diag-runner.sh"]
         args: ["--suite", "gpu-deep-verify"]
         gpuCount: 8
@@ -234,7 +225,7 @@ spec:
         matchReasons:
           - PreflightCommFault
           - NCCLTimeout
-        image: registry.example.com/scclabs/nodehealth-diag:v1.0.0
+        image: ghcr.io/scclabs/nodehealth-diag:0.6.0
         command: ["/opt/diag/bin/diag-runner.sh"]
         args: ["--suite", "rdma-fabric-check"]
         peerMode: GoldenPeer
@@ -283,7 +274,7 @@ spec:
           - GPUThrottled
           - RDMADegraded
           - StorageSlowIO
-        image: registry.example.com/scclabs/nodehealth-diag:v1.0.0
+        image: ghcr.io/scclabs/nodehealth-diag:0.6.0
         command: ["/opt/diag/bin/diag-runner.sh"]
         args: ["--suite", "slow-node-verify"]
         gpuCount: 8
@@ -367,7 +358,7 @@ spec:
           - OnboardingVerify
           - PostRepairVerify
           - PreflightStorageFault
-        image: registry.example.com/scclabs/nodehealth-diag:v1.0.0
+        image: ghcr.io/scclabs/nodehealth-diag:0.6.0
         command: ["/opt/diag/bin/diag-runner.sh"]
         args: ["--suite", "onboarding-full-verify"]
         gpuCount: 8

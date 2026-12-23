@@ -74,6 +74,7 @@
 
 ## 相关文档
 
+- [部署指南](deployment.md)
 - [配置与运维指南](configuration.md)
 - [安全与隔离架构](security.md)
 - [Helm Chart 部署与参数参考](../charts/nodehealth/README.md)

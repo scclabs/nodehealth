@@ -1,7 +1,14 @@
 NodeHealth has been deployed to namespace {{ .Release.Namespace }}.
 
-Check controller status:
+Check controller and policy status:
   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+  kubectl get nodehealthpolicies
+{{- if .Values.controller.dryRun }}
+
+NOTE: Dry-Run (Shadow Mode) is enabled (controller.dryRun=true). NodeHealth evaluates rules
+and emits logs, Events, and metrics without modifying Node taints, creating diagnostic Jobs,
+or draining Pods.
+{{- end }}
 {{- if and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.serviceMonitor .Values.metrics.serviceMonitor.enabled (not .Values.metrics.serviceMonitor.tlsConfig) }}
 
 WARNING: metrics.serviceMonitor.enabled=true with metrics.secure=true and empty metrics.serviceMonitor.tlsConfig
@@ -20,4 +27,8 @@ NOTE: Standby Failover is enabled (standby taint: {{ .Values.controller.failover
 
 WARNING: controller.failover.webhook.enabled=true without certManager.enabled or secretName uses a Helm-managed
 self-signed certificate. For production clusters, enable cert-manager or provide an externally managed TLS secret.
+{{- end }}
+{{- if and .Values.stragglerDetector .Values.stragglerDetector.enabled }}
+
+NOTE: Runtime Straggler Detector is enabled (dryRun={{ ternary .Values.stragglerDetector.dryRun true (hasKey .Values.stragglerDetector "dryRun") }}, prometheusURL={{ .Values.stragglerDetector.prometheusURL }}).
 {{- end }}

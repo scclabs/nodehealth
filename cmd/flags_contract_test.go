@@ -642,10 +642,12 @@ func TestUserDocsNoPinnedHelmVersionAndValidLinks(t *testing.T) {
 	docPaths := []string{
 		filepath.Join("..", "README.md"),
 		filepath.Join("..", "charts", "nodehealth", "README.md"),
+		filepath.Join("..", "docs", "deployment.md"),
 		filepath.Join("..", "docs", "crd-reference.md"),
 		filepath.Join("..", "docs", "configuration.md"),
 		filepath.Join("..", "docs", "security.md"),
 		filepath.Join("..", "docs", "observability.md"),
+		filepath.Join("..", "images", "nodehealth-diag", "README.md"),
 	}
 
 	for _, docPath := range docPaths {

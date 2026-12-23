@@ -63,6 +63,7 @@ Helm Chart 默认创建的权限严格区分集群级与命名空间级作用域
 
 ## 相关文档
 
+- [部署指南](deployment.md)
 - [CRD 接口参考](crd-reference.md)
 - [配置与运维指南](configuration.md)
 - [监控指标与可观测性](observability.md)

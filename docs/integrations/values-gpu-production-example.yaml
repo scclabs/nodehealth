@@ -1,0 +1,147 @@
+# Production Helm values preset for multi-GPU + RDMA Kubernetes clusters.
+#
+# This preset aligns controller guardrails (diagnostic resource ceilings, image
+# prefix allowlist, RuntimeClass, IPC_LOCK, hostNetwork, trustedReportSources)
+# with docs/integrations/policy-gpu-rdma-example.yaml so applying that policy
+# succeeds without SecurityPolicyError.
+#
+# Usage:
+#   1. Adjust `controller.clusterName`, `controller.poolSelector`, and (if using
+#      an air-gapped registry) `controller.allowedDiagnosticImagePrefixes`.
+#   2. Install or upgrade:
+#        helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
+#          --namespace nodehealth-system --create-namespace \
+#          -f docs/integrations/values-gpu-production-example.yaml
+#   3. Apply your NodeHealthPolicy (start with spec.dryRun: true to calibrate):
+#        kubectl apply -f docs/integrations/policy-gpu-rdma-example.yaml
+
+replicaCount: 2
+leaderElection: true
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Schedule controller replicas on control-plane or dedicated system nodes when possible.
+# nodeSelector:
+#   node-role.kubernetes.io/control-plane: ""
+
+controller:
+  dryRun: false
+  clusterName: "prod-gpu-cluster"
+
+  # Default fallback pool selector for nodes not matched by any NodeHealthPolicy.
+  poolSelector: "node-role.kubernetes.io/gpu=true"
+
+  # Blast-radius circuit breaker: total 10%, L2 suspected sub-cap 5% (reserving
+  # the remaining 5% for deterministic L1 hardware faults and confirmed escalations).
+  maxUnhealthyPercent: 10
+  maxUnhealthyMin: 1
+  maxSuspectedPercent: 5
+  maxSuspectedMin: 0
+
+  # Debounce, cooldown, and flapping protection.
+  conditionHoldDuration: "30s"
+  diagnosticCooldown: "30m"
+  flappingWindow: "24h"
+  maxDiagnosticsPerWindow: 3
+
+  # Automatically run `action: Verify` when ops annotate a repaired unhealthy node
+  # with `nodehealth.scclabs.dev/auto-verify=true`.
+  enableAutoVerify: true
+
+  # Multi-tenant anti-spoofing: deduplicate tenant/event-bridge Suspected reports
+  # by namespace prefix, while allowing trusted infra sources single-report fast-path.
+  requireDistinctNamespaces: true
+  trustedReportSources: "nodehealth-l1-condition,nodehealth-straggler"
+
+  # L3 active diagnostic guardrails (aligned with policy-gpu-rdma-example.yaml).
+  # Replace with your internal mirror prefix in air-gapped clusters.
+  allowedDiagnosticImagePrefixes: "ghcr.io/scclabs/nodehealth-diag"
+  # Set to "" if your cluster's default container runtime already exposes GPUs.
+  diagnosticRuntimeClassName: "nvidia"
+  diagnosticCPULimit: "8"
+  diagnosticMemoryLimit: "16Gi"
+  diagnosticMaxCPULimit: "32"
+  diagnosticMaxMemoryLimit: "64Gi"
+  diagnosticMaxTmpSizeLimit: "2Gi"
+  diagnosticMaxShmSize: "16Gi"
+  diagnosticAllowIPCLock: true
+  diagnosticHostNetwork: true
+  # Uncomment only if DiagnosticProfile.storageTestPath (fio) is used:
+  # allowedDiagnosticHostPathPrefixes: "/mnt/training-shared"
+
+  eventBridge:
+    enabled: true
+    maxAge: "30m"
+    # Optional allowlists for multi-tenant clusters:
+    # allowedControllers: "training"
+    # allowedKinds: "TrainTask,Pod"
+    # allowedNamespaces: "ml-prod"
+
+  # Optional: Safe Drain (strictly scoped to confirmed `node-unhealthy` nodes).
+  drain:
+    enabled: false
+    maxConcurrentDrains: 2
+    timeout: "30m"
+    # Set e.g. "2m" to emit NodeDrainPending and give training jobs time to checkpoint.
+    preDrainGracePeriod: "0s"
+    skipNamespaces: "kube-system,nodehealth-system"
+
+  # Optional: Tiered remediation state machine (requires external node remediation agent).
+  remediation:
+    enabled: false
+
+  # Optional: Standby Failover (dedicated hot-spare replacement for confirmed unhealthy nodes).
+  # When enabling webhook in production, cert-manager is strongly recommended.
+  failover:
+    enabled: false
+    matchNodeLabels: "nvidia.com/gpu.product"
+    topologyLabels: "topology.kubernetes.io/zone"
+    standbyTargetPerTopology: 1
+    webhook:
+      enabled: false
+      certManager:
+        enabled: false
+        issuerRef:
+          name: "selfsigned-cluster-issuer"
+          kind: "ClusterIssuer"
+
+  # Optional: External alert Webhook (HTTPS required by default; supports HMAC & Auth Secrets).
+  webhook:
+    url: ""
+    # secretName: "nodehealth-webhook-hmac"
+    # authHeaderSecretName: "nodehealth-webhook-auth"
+
+# Optional: Runtime peer-outlier & intra-node skew straggler detector.
+# Recommended rollout: enable with dryRun=true for 1-2 weeks, calibrate, then set dryRun=false.
+stragglerDetector:
+  enabled: false
+  dryRun: true
+  prometheusURL: ""
+  # Example: "http://prometheus-operated.monitoring.svc:9090" or "http://vmsingle.mon.svc:8428"
+  prometheusNamespace: "monitoring"
+  prometheusPorts:
+    - 8428
+    - 9090
+
+# Optional: Prometheus Operator & Grafana integration.
+metrics:
+  enabled: true
+  secure: true
+  serviceMonitor:
+    enabled: false
+    # additionalLabels:
+    #   release: kube-prometheus-stack
+  prometheusRule:
+    enabled: false
+    # additionalLabels:
+    #   release: kube-prometheus-stack
+  grafanaDashboard:
+    enabled: false
+
+# Optional: Strict NetworkPolicy isolation (controller + default-deny diagnostic Pods).
+networkPolicy:
+  enabled: false
+  diagnosticPodIsolation:
+    enabled: true

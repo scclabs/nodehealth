@@ -1,6 +1,6 @@
 # 配置与运维指南
 
-本文档说明 NodeHealth 的日常运维机制、诊断压测配置、安全驱逐（Safe Drain）、外部告警 Webhook、NPD 集成及大规模集群性能调优。完整 Helm 参数列表见 [charts/nodehealth/README.md](../charts/nodehealth/README.md)。
+本文档说明 NodeHealth 的日常运维机制、L1 分级防护、多维诊断压测、安全驱逐（Safe Drain）、备机定向补位（Standby Failover）、运行期慢节点侦测、解耦式分级自愈编排、外部告警 Webhook 及大规模集群性能调优。分步安装与上线流程见 [部署指南](deployment.md)，完整 Helm 参数列表见 [charts/nodehealth/README.md](../charts/nodehealth/README.md)。
 
 ---
 
@@ -54,6 +54,19 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 
 ---
 
+## L1 分级条件规则、容量漂移守卫与拓扑域关联熔断
+
+在基础 `unhealthyConditions` 之外，`NodeHealthPolicy` 还提供三项面向大规模 AI GPU/RDMA 集群的 L1 增强防护：
+
+- **硬/软条件分级（`spec.conditionRules`）**：为不同 `NodeCondition` 分别指定动作与独立 `holdDuration`：
+  - `action: QuarantineUnhealthy`（硬故障，如致命 Xid `48/64/69/74/79/95/119/120/140/149`、RDMA 断链、主机 MCE/PCIe AER）：经域关联与 `QuarantineBudget` 校验后立即施加 `scclabs.dev/node-unhealthy`；
+  - `action: QuarantineSuspected`（亚健康劣化，如可重置 Xid `63/92/94`、`GPUThrottled`、`RDMADegraded`、`StorageSlowIO`、`GPUZombieProcess`）：施加更长防抖并自动生成可信 `Suspected` `NodeReport`（`source: nodehealth-l1-condition`），走非破坏性 L2 疑似隔离与 L3 压测复核，绝不直接中断在途训练任务；
+  - 同一策略中 `QuarantineUnhealthy` 规则始终优先于 `QuarantineSuspected` 裁决，确保硬故障绝不被慢节点长防抖阻塞。
+- **GPU / RDMA 容量漂移守卫（`spec.expectedAllocatable`）**：监控 `Ready` 节点的 `status.allocatable` 扩展设备资源（如 8 卡节点掉成 7 卡或 HCA 数量不足），持续低于基线超过 `holdDuration`（默认 `2m`）后按配置执行 `QuarantineUnhealthy` 或 `QuarantineSuspected`（原因 `CapacityDeficit`），防止半残节点持续承接分布式任务。
+- **拓扑域关联故障熔断（`spec.budget.domainCorrelation`）**：按 `topologyLabels`（如 ToR 交换机、机柜 Rack、SuperPOD SU）维护内存滑窗，当 `window` 内同拓扑域爆发 `>= minAffectedNodes`（或达到 `maxDomainPercent`）台同类故障时，判定疑似公共设施故障，自动暂停同域后续级联隔离并去重发送 `DomainFaultDetected` Event 与 Webhook，保护全池配额与热备池不被刷空。
+
+---
+
 ## 防抖动与震荡保护
 
 为降低瞬时抖动误报并避免问题节点在“隔离 → 诊断通过 → 再次上报”之间反复震荡消耗算力，控制器提供三项保护参数（支持全局配置及 `NodeHealthPolicy` 按池覆盖）：
@@ -76,6 +89,7 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 - **双阶段超时、未运行转人工与低优先级巡检让出**：通过 `--diagnostic-start-timeout-seconds`（默认 `1800`）与 `--diagnostic-image-pull-grace-seconds`（默认 `60`）（可在 `DiagnosticProfile.startTimeoutSeconds` / `imagePullGraceSeconds` 按池覆盖）将排队/拉镜像阶段与容器启动后的执行超时 `--diagnostic-timeout-seconds`（默认 `300`，上限 `86400`）解耦。当压测因排队超时、不可调度、镜像拉取失败（`ErrImagePull`/`ImagePullBackOff`/`InvalidImageName`）、容器启动配置错误（`CreateContainerConfigError`/`StartError`）或未运行即失败时，控制器**严格保持节点原隔离态（`Report` 保持 `scclabs.dev/node-suspected`、写入 `manual-intervention-reason` 注解防重试风暴，`Verify` 保持 `node-unhealthy`，`Patrol` 保持无污点），将报告收口为 `Inconclusive` 并发出 `DiagnosticInconclusive` Event/Webhook/指标告警转人工，绝不误判为确诊**；针对 `action: Patrol` 正常占卡让出，仍可通过 `priorityClassName` 与 `pendingTimeoutSeconds`（`0`–`3600` 秒）优雅让出为 `Cleared(NodeBusy)`。
 - **多卡 NCCL 与 RDMA 增强**：按需开启 `/dev/shm` 内存盘（`diagnosticShmSize`）、RDMA 扩展资源（`diagnosticExtraResources`，逗号分隔 `k=v`）、`IPC_LOCK` 能力（`diagnosticAllowIPCLock`）、`hostNetwork`（`diagnosticHostNetwork`）与私有镜像拉取凭据（`diagnosticImagePullSecrets`）。
 - **无 Shell 直连执行**：在 `NodeHealthPolicy` 的 `DiagnosticProfile.args` 中直接声明参数列表（或提供多元素 `command`），控制器将直接执行命令而不包裹 `/bin/sh -c`，消除 Shell 注入面。
+- **多维基准诊断镜像与 `GoldenPeer` 联机压测**：推荐直接配合 [images/nodehealth-diag](../images/nodehealth-diag/README.md)（`ghcr.io/scclabs/nodehealth-diag`）按 `matchReasons` 路由五套标准化基准（`idle-patrol`、`gpu-deep-verify`、`rdma-fabric-check`、`slow-node-verify`、`onboarding-full-verify`），统一遵循 **Collect-All, Emit-JSON, Exit-0** 契约（子项独立超时、全量输出指标交由 `metricRules` 精确判定）。若启用了 Standby Failover，可在 `DiagnosticProfile` 设置 `peerMode: GoldenPeer` 自动借用一台健康空闲同机型热备节点作为跨节点 RDMA 压测对端（绝不向对端打故障污点；无可用热备时按 `peerFallbackMode` 回退本地 `loopback` 或转 `Inconclusive`）。阈值标定流程见 [部署指南](deployment.md#43-shadow-mode-阈值标定避免误杀健康节点)。
 - **白名单存储压测目录**：如需在 L3 诊断中对本地 NVMe 或共享存储运行 `fio` 等基准测试，可通过 `--allowed-diagnostic-hostpath-prefixes`（`controller.allowedDiagnosticHostPathPrefixes`，默认空即禁用）配置允许挂载的宿主机目录前缀，并在 `DiagnosticProfile.storageTestPath` 指定具体路径（按 `HostPathDirectory` 挂载并自动注入 `DIAG_STORAGE_PATH`）。
 
 ### 指标输出格式与阈值校验
@@ -107,10 +121,50 @@ NodeHealth 通过 `nodehealth.scclabs.dev/*` 节点与 Pod 注解提供免隔离
 Safe Drain 默认关闭（`--enable-drain=false` / `controller.drain.enabled=false`）。启用后：
 
 - **严格分层红线**：仅对确诊带有 `scclabs.dev/node-unhealthy` 永久污点的节点执行驱逐，**严禁驱逐**仅带 `scclabs.dev/node-suspected` 污点的节点。
+- **Pre-Drain Checkpoint 宽限协同**：配置 `--drain-pre-grace-period`（或策略 `spec.drain.preDrainGracePeriod`）后，驱逐前先置 `drain-state: PreDrainWait` 并发出 `NodeDrainPending` Event 与 Webhook，为训练作业预留紧急 Checkpoint 时间；业务 Pod 提前退出则直接完成 `Drained`，到达 `drain-evict-after` 仍有残留再进入标准 Eviction（节点带 `nodehealth.scclabs.dev/skip-pre-drain: "true"` 可跳过等待）。
 - **尊重 PDB、保护诊断 Pod 且不强杀**：通过 Kubernetes `policy/v1` Eviction API 排空业务 Pod，无条件跳过带 `nodehealth.scclabs.dev/managed-by=nodehealth-controller` 标签的诊断 Pod，并自动跳过 Mirror Pod、DaemonSet Pod、标记 `nodehealth.scclabs.dev/no-drain: "true"` 的 Pod 及 `skipNamespaces` 中的 Pod；达到超时后标记 `nodehealth.scclabs.dev/drain-state: Timeout` 并发出 `NodeDrainTimeout` 告警而不强制删除 Pod。
 - **每池差异化覆盖**：在全局开启 `--enable-drain=true` 后，可通过 `NodeHealthPolicy.spec.drain` 按池开关自动驱逐或覆写 `timeout` / `skipNamespaces`。
 - **并发受控**：通过 `--max-concurrent-drains`（默认 `2`）、`--drain-timeout`（默认 `30m`）与 `--drain-skip-namespaces`（默认 `kube-system,nodehealth-system`）控制排空节奏。
 - **零全集群 Pod 缓存开销**：按需使用 `FieldSelector`（`spec.nodeName`）直接查询目标故障节点上的 Pod，不维护全集群 Pod Informer Cache。
+
+---
+
+## 备机定向补位（Standby Failover）
+
+Standby Failover（`controller.failover.enabled=true`）面向按任务计费的共享 GPU 集群，通过 4 个标准 Kubernetes 原语实现跨 Workload 零侵入定向热备补位：
+
+| 原语 | 键与格式 | 作用 |
+| --- | --- | --- |
+| **热备污点** | `scclabs.dev/standby=true:NoSchedule` | 拦截普通业务调度，放行 DaemonSet 与 `Patrol`/`Verify` 保活体检 |
+| **定向留机污点** | `scclabs.dev/reserved-for=<id>:NoSchedule` | 节点确诊 `node-unhealthy` 后从同机型+同拓扑 `standby` 原子切换而来，仅放行受损 Workload `<id>` |
+| **租约截止注解** | `nodehealth.scclabs.dev/reserved-until` | 定向留机租约超时时间（默认 `10m`），未认领到期自动归还 `standby` 池 |
+| **准入容忍注入** | Pod Toleration `scclabs.dev/reserved-for=<id>:NoSchedule` | 开启 `controller.failover.webhook.enabled=true` 后由内置 Mutating Webhook（`failurePolicy: Ignore`）透明注入 |
+
+关键行为与运维要点：
+
+- **仅对确诊故障分配**：严禁在 `node-suspected` 阶段分配热备机，避免租户误报刷空热备池；可通过 `failover.minWorkloadPriority` 设定优先级门槛，避免低优实验任务占用稀缺热备。
+- **自动回池**：原故障节点维修并通过 `action: Verify` 后，若同机型 + 同拓扑热备数低于 `standbyTargetPerTopology`，摘除 `node-unhealthy` 时自动原子打回 `scclabs.dev/standby=true:NoSchedule`。
+- **工作负载退出补位**：对不希望参与热备补位的 Pod / Job / JobSet 添加标签 `scclabs.dev/failover-eligible: "false"`。
+
+---
+
+## 运行期慢节点侦测（`nodehealth-straggler`）
+
+`nodehealth-straggler` 是同仓构建的独立可选只读组件（不含 `nodes: patch` 权限），用于识别单机硬件告警全绿、但在运行期明显拖慢整作业的隐性慢节点：
+
+- **双路径侦测**：① 对运行满 `minWorkloadAge`（默认 `10m`）且规模 `>= minPeerNodes`（默认 `4`）的同作业同角色同机型节点执行 Median + MAD 横向离群比较（覆盖最慢卡 `sm_clock`、`rdma_bw`、`rdma_err`、`gpu_util` 与 `tensor_active`），自动跳过低负载/Checkpoint 期并内置多数派反毒化与连续 `consecutiveBreaches` 周期防抖；② 对所有高负载活跃 GPU 节点（含 1–3 节点小作业与推理节点）检测单机卡间 SM 频率偏斜（`intraNodeSMSkewRatio`，默认 `0.80`）。
+- **与 L2/L3 闭环联动**：仅提交标准 `Suspected` `NodeReport`（`source: nodehealth-straggler`, `reason: SlowNode`）；配合 `trustedReportSources` / `NodeHealthPolicy.spec.aggregation.trustedSources` 跳过多任务计数，直接经 `maxSuspectedPercent` 熔断进入 `slow-node-verify` 专项压测。
+
+---
+
+## 解耦式分级自愈编排（Tiered Remediation）
+
+当全局开启 `controller.remediation.enabled=true` 且策略启用 `spec.remediation.enabled=true` 时，控制器仅对确诊 `scclabs.dev/node-unhealthy` 节点按阶梯（`GPUReset` → `RestartRuntime` → `NodeReboot`）通过标准节点注解编排外部自愈 Agent，主控制器本身保持零特权、零新增 RBAC：
+
+1. 控制器（默认等待 `drain-state == Drained` 后）写入 `remediation-action`、`remediation-state: Requested`、`remediation-step`、`remediation-requested-at` 并发出 `NodeRemediationRequested` Webhook。
+2. 外部节点自愈 Agent 监听并认领执行，更新 `remediation-state` 为 `InProgress`，完成后置为 `Succeeded` 或 `Failed`。
+3. 状态为 `Succeeded` 且节点 Ready + L1 硬故障恢复后，控制器自动创建 `action: Verify` 验收报告（置为 `Verifying`）；若单步失败、超时或验收未通过，则推进至下一阶梯。
+4. 阶梯全部耗尽或达到 `window` 内 `maxAttemptsPerWindow` 防循环上限后，置 `remediation-state: Exhausted` 并打上 `nodehealth.scclabs.dev/repair-required: "true"`，同时发射 `NodeRepairRequired` Webhook 通知人工 RMA 检修。
 
 ---
 
@@ -166,6 +220,7 @@ kubectl nodehealth report gpu-node-01 --reason NCCLTimeout --task-ref ml/job-a
 
 ## 相关文档
 
+- [部署指南](deployment.md)
 - [CRD 接口参考](crd-reference.md)
 - [安全与隔离架构](security.md)
 - [监控指标与可观测性](observability.md)
