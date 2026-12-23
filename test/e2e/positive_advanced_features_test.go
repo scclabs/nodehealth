@@ -481,7 +481,7 @@ func TestE2E_TieredRemediationLadderRecoveryAndExhaustion(t *testing.T) {
 				Window:                        &metav1.Duration{Duration: 24 * time.Hour},
 				TriggerVerifyAfterRemediation: new(true),
 				Steps: []nhv1alpha1.RemediationStep{
-					{Action: nhv1alpha1.RemediationActionGPUReset, Timeout: &metav1.Duration{Duration: 2 * time.Second}},
+					{Action: nhv1alpha1.RemediationActionGPUReset, Timeout: &metav1.Duration{Duration: 3 * time.Second}},
 					{Action: nhv1alpha1.RemediationActionNodeReboot, Timeout: &metav1.Duration{Duration: 5 * time.Second}},
 				},
 			},
@@ -568,7 +568,7 @@ func TestE2E_TieredRemediationLadderRecoveryAndExhaustion(t *testing.T) {
 			cur.Annotations[nodehealth.RemediationHistoryAnnotation] != ""
 	})
 
-	// Path B on remNode2: Step 0 GPUReset times out (2s) -> advances to Step 1 NodeReboot ->
+	// Path B on remNode2: Step 0 GPUReset times out (3s) -> advances to Step 1 NodeReboot ->
 	// agent marks Failed -> Exhausted + repair-required=true + NodeRepairRequired webhook!
 	setNodeCondition(t, remNode2, "GPUXidError", corev1.ConditionTrue, time.Now().Add(-time.Minute), "Xid 79")
 	waitUntil(t, 15*time.Second, "remNode2 advances past GPUReset timeout to NodeReboot", func() bool {

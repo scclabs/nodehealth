@@ -854,10 +854,12 @@ func TestE2E_FaultCleanupAndZeroOrphanResourceRecycling(t *testing.T) {
 						PeerFallbackMode: "Inconclusive",
 					},
 					{
-						Name:                "short-start-to",
-						MatchReasons:        []string{"StartTimeoutTest"},
-						Image:               e2eDefaultDiagImage,
-						StartTimeoutSeconds: new(int64(1)),
+						Name:         "short-start-to",
+						MatchReasons: []string{"StartTimeoutTest"},
+						Image:        e2eDefaultDiagImage,
+						// >3s guarantees ≥2s after RFC3339 CreationTimestamp truncation so the test
+						// always injects the Unschedulable Pod status before start timeout fires.
+						StartTimeoutSeconds: new(int64(4)),
 					},
 					{
 						Name:           "short-exec-to",
