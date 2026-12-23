@@ -284,7 +284,9 @@ spec:
         shmSize: 4Gi
         extraResources:
           rdma/rdma_shared_device_a: "1"
+        # 需控制器开启 --diagnostic-allow-ipc-lock=true（Helm: controller.diagnosticAllowIPCLock=true），否则策略编译会报 SecurityPolicyError
         allowIPCLock: true
+        # 需控制器开启 --diagnostic-host-network=true（Helm: controller.diagnosticHostNetwork=true），否则策略编译会报 SecurityPolicyError
         hostNetwork: true
         timeoutSeconds: 600
         metricRules:
