@@ -504,6 +504,9 @@ func (r *NodeReportReconciler) cleanupAbortingActiveReport(
 	node *corev1.Node,
 	stripSuspected bool,
 ) error {
+	unlock := r.lockNodeDiag(report.Spec.NodeName)
+	defer unlock()
+
 	if stripSuspected && node != nil && HasTaint(node, r.suspectedKey()) {
 		orig := node.DeepCopy()
 		if RemoveTaint(node, r.suspectedKey()) {
@@ -518,13 +521,11 @@ func (r *NodeReportReconciler) cleanupAbortingActiveReport(
 	if report.Status.DiagnosticJob == "" && report.Status.Phase != nhv1alpha1.ReportPhaseDiagnosing {
 		return nil
 	}
-	otherActive, err := r.hasOtherActiveDiagnosingReport(ctx, report.Spec.NodeName, report.Name, report.Status.DiagnosticJob)
-	if err != nil {
-		return err
-	}
-	if otherActive {
-		return nil
-	}
+	// Every caller aborts due to a Node-level transition (NodeNotFound, NodeExempted,
+	// OutOfPool, AlreadyUnhealthy, or Verify precondition failure) affecting all
+	// sibling reports sharing this Job. Checking hasOtherActiveDiagnosingReport here
+	// would cause concurrent sibling workers to see each other in the cache and leak
+	// the diagnostic Job.
 	return r.deleteOwnedDiagnosticJob(ctx, report)
 }
 

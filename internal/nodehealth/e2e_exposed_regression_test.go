@@ -243,6 +243,71 @@ func TestNodeDeletedMidDiagnosisCleansUpDiagnosticAndGoldenPeerJobs(t *testing.T
 	}
 }
 
+func TestNodeDeletedWithTwoSiblingDiagnosingReportsStillDeletesJob(t *testing.T) {
+	s := testScheme(t)
+	now := time.Date(2026, 12, 23, 8, 10, 0, 0, time.UTC)
+
+	diagJob := &batchv1.Job{
+		Name:      "diag-sibling-shared",
+		Namespace: defaultDiagNamespace,
+		Labels: map[string]string{
+			ManagedByLabel: ManagedByValue,
+			NodeLabel:      SafeLabelValue(testGPUNode1),
+		},
+		Annotations: map[string]string{NodeNameAnnotation: testGPUNode1},
+	}
+	jobRef := defaultDiagNamespace + "/" + diagJob.Name
+	rep1 := &nhv1alpha1.NodeReport{
+		Name:       "rep-sib-1",
+		Finalizers: []string{ReportFinalizer},
+		Spec:       nhv1alpha1.NodeReportSpec{NodeName: testGPUNode1, Severity: nhv1alpha1.SeveritySuspected, TaskRef: "ml/t1", Reason: testNCCLReason},
+		Status:     nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseDiagnosing, DiagnosticJob: jobRef},
+	}
+	rep2 := &nhv1alpha1.NodeReport{
+		Name:       "rep-sib-2",
+		Finalizers: []string{ReportFinalizer},
+		Spec:       nhv1alpha1.NodeReportSpec{NodeName: testGPUNode1, Severity: nhv1alpha1.SeveritySuspected, TaskRef: "ml/t2", Reason: testNCCLReason},
+		Status:     nhv1alpha1.NodeReportStatus{Phase: nhv1alpha1.ReportPhaseDiagnosing, DiagnosticJob: jobRef},
+	}
+
+	// Node absent (deleted mid-diagnosis while BOTH siblings are still Diagnosing).
+	cl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithIndex(&nhv1alpha1.NodeReport{}, NodeNameIndexField, ExtractNodeReportNodeName).
+		WithObjects(diagJob, rep1, rep2).
+		WithStatusSubresource(rep1, rep2).
+		Build()
+
+	r := &NodeReportReconciler{
+		Client:       cl,
+		Scheme:       s,
+		UseNodeIndex: true,
+		Policies:     NewStaticPolicyStore(ResolvedPolicy{Budget: QuarantineBudget{MaxUnhealthyPercent: 50, MinAllowed: 1}}),
+		Now:          func() time.Time { return now },
+	}
+
+	// Even when reconciling ONLY the first sibling while the second is still Diagnosing,
+	// the shared Job must be deleted immediately so concurrent workers can never both skip cleanup.
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: rep1.Name}); err != nil {
+		t.Fatalf("Reconcile rep1: %v", err)
+	}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: defaultDiagNamespace, Name: diagJob.Name}, &batchv1.Job{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected shared diagnostic Job deleted immediately on NodeNotFound with sibling reports, got err=%v", err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: rep2.Name}); err != nil {
+		t.Fatalf("Reconcile rep2: %v", err)
+	}
+	for _, name := range []string{rep1.Name, rep2.Name} {
+		var got nhv1alpha1.NodeReport
+		if err := cl.Get(context.Background(), types.NamespacedName{Name: name}, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != nhv1alpha1.ReportPhaseConfirmedUnhealthy || len(got.Finalizers) != 0 {
+			t.Fatalf("expected %s ConfirmedUnhealthy with 0 finalizers, got phase=%s finalizers=%v", name, got.Status.Phase, got.Finalizers)
+		}
+	}
+}
+
 func TestNodeAbortPredicateAndMapping(t *testing.T) {
 	s := testScheme(t)
 	store := NewStaticPolicyStore(ResolvedPolicy{
