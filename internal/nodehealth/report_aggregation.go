@@ -318,7 +318,7 @@ func isTrustedInfraReport(report *nhv1alpha1.NodeReport, eff ResolvedPolicy) boo
 	if report == nil || len(eff.TrustedSources) == 0 {
 		return false
 	}
-	if report.Annotations[EvidenceSourceAnnotation] == evidenceSourceTenantPod ||
+	if strings.EqualFold(strings.TrimSpace(report.Annotations[EvidenceSourceAnnotation]), evidenceSourceTenantPod) ||
 		strings.TrimSpace(report.Annotations[SourceEventAnnotation]) != "" {
 		return false
 	}
@@ -405,13 +405,12 @@ func (r *NodeReportReconciler) finishReport(
 	if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
 		return err
 	}
-	if err := r.removeFinalizer(ctx, report); err != nil {
-		return err
-	}
 	if settleSiblings {
-		return r.settleSiblingReports(ctx, report, reason, now)
+		if err := r.settleSiblingReports(ctx, report, reason, now); err != nil {
+			return err
+		}
 	}
-	return nil
+	return r.removeFinalizer(ctx, report)
 }
 
 func (r *NodeReportReconciler) applySettledStatus(sib, settled *nhv1alpha1.NodeReport, reason string, now time.Time) {
@@ -451,6 +450,7 @@ func (r *NodeReportReconciler) settleSiblingReports(
 			sib.Spec.Severity == nhv1alpha1.SeverityConfirmed && sib.Spec.SkipDiagnostic {
 			continue
 		}
+		r.cleanupGoldenPeerJob(ctx, sib)
 		r.applySettledStatus(sib, settled, reason, now)
 		if err := r.Status().Update(ctx, sib); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -501,8 +501,7 @@ func (r *NodeReportReconciler) countDistinctTasks(
 	for i := range items {
 		item := &items[i]
 		if isNonFaultAction(item.Spec.Action) ||
-			item.Status.Phase == nhv1alpha1.ReportPhaseCleared ||
-			item.Status.Phase == nhv1alpha1.ReportPhaseInconclusive ||
+			item.Status.Phase.IsTerminal() ||
 			!item.DeletionTimestamp.IsZero() {
 			continue
 		}
@@ -515,6 +514,16 @@ func (r *NodeReportReconciler) countDistinctTasks(
 }
 
 func taskAggregationKey(item *nhv1alpha1.NodeReport, requireDistinctNamespaces bool) string {
+	if requireDistinctNamespaces {
+		if srcEv := strings.TrimSpace(item.Annotations[SourceEventAnnotation]); srcEv != "" {
+			if evNS, _, ok := strings.Cut(srcEv, "/"); ok {
+				if evNS = strings.TrimSpace(evNS); evNS != "" {
+					return evNS
+				}
+			}
+			return unspecifiedTaskBucket
+		}
+	}
 	key := strings.TrimSpace(item.Spec.TaskRef)
 	if key == "" {
 		// Collapse reports without a TaskRef into a single bucket so
@@ -522,8 +531,7 @@ func taskAggregationKey(item *nhv1alpha1.NodeReport, requireDistinctNamespaces b
 		return unspecifiedTaskBucket
 	}
 	if requireDistinctNamespaces &&
-		(item.Annotations[EvidenceSourceAnnotation] == evidenceSourceTenantPod ||
-			item.Annotations[SourceEventAnnotation] != "") {
+		strings.EqualFold(strings.TrimSpace(item.Annotations[EvidenceSourceAnnotation]), evidenceSourceTenantPod) {
 		ns, _, ok := strings.Cut(key, "/")
 		ns = strings.TrimSpace(ns)
 		if !ok || ns == "" {

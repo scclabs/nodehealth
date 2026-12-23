@@ -222,3 +222,24 @@ for m in dcgm_diag_pass hbm_min_bw_gbps pcie_h2d_min_bw_gbps p2p_min_bw_gbps \
 done
 
 echo "All nodehealth-diag script contract tests passed ($(wc -l < "${OUT_FILE}" | tr -d ' ') metrics emitted)"
+
+# Regression: emit_metric rejects backslash escapes and leading-zero JSON numbers.
+BAD_METRIC_OUT=$(bash -c 'source "'"${ROOT_DIR}"'/bin/lib_metrics.sh"; emit_metric bad_esc "\\61" u; emit_metric bad_zero "01" u; emit_metric ok_num "0.5" u' 2>/dev/null)
+if grep -q 'bad_esc\|bad_zero' <<<"${BAD_METRIC_OUT}"; then
+  echo "emit_metric accepted invalid numeric value: ${BAD_METRIC_OUT}" >&2
+  exit 1
+fi
+grep -q '"name":"ok_num","value":0.5' <<<"${BAD_METRIC_OUT}" || { echo "emit_metric dropped valid 0.5" >&2; exit 1; }
+
+# Regression: DCGM_MODE=strict fails closed when dcgmi is missing.
+STRICT_OUT=$(PATH="${MOCK_BIN}:/usr/bin:/bin" DCGM_MODE=strict "${ROOT_DIR}/bin/check_dcgm.sh" 2>/dev/null)
+grep -q '"name":"dcgm_diag_pass","value":0' <<<"${STRICT_OUT}" || { echo "expected DCGM_MODE=strict without dcgmi to emit 0, got: ${STRICT_OUT}" >&2; exit 1; }
+
+# Regression: read_rdma_port_health emits 0 (not 999999) when ACTIVE port has invalid rate.
+BAD_SYSFS="${TMP_TEST}/bad_ib"
+mkdir -p "${BAD_SYSFS}/mlx5_0/ports/1"
+echo "4: ACTIVE" > "${BAD_SYSFS}/mlx5_0/ports/1/state"
+echo "5: LinkUp" > "${BAD_SYSFS}/mlx5_0/ports/1/phys_state"
+echo "Invalid" > "${BAD_SYSFS}/mlx5_0/ports/1/rate"
+BAD_RATE=$(bash -c 'source "'"${ROOT_DIR}"'/bin/lib_metrics.sh"; read_rdma_port_health "'"${BAD_SYSFS}"'"')
+[[ "${BAD_RATE}" == "1 0 mlx5_0" ]] || { echo "expected invalid rate -> 0, got: ${BAD_RATE}" >&2; exit 1; }

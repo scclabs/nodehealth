@@ -88,6 +88,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `networkPolicy.webhookPorts` | `[443]` | 允许控制器访问 Webhook 的出站 TCP 端口 |
 | `networkPolicy.webhookCIDRs` | `[]` | 允许访问的外部 Webhook CIDR 列表（为空时按端口放行集群内 Webhook） |
 | `networkPolicy.diagnosticPodIsolation.enabled` | `true` | 开启 `networkPolicy.enabled` 时是否为诊断 Job Pod 创建独立默认拒绝入站/出站的 `NetworkPolicy` |
+| `networkPolicy.diagnosticPodIsolation.ingress` | `[]` | 可选诊断 Job Pod 额外放行的入站规则列表（如非 `hostNetwork` `GoldenPeer` 对端连接场景） |
 | `networkPolicy.diagnosticPodIsolation.egress` | `[]` | 可选诊断 Job Pod 额外放行的出站规则列表（默认空，完全阻断内网与 `169.254.169.254` 云元数据访问） |
 
 ### 控制器核心与 L1 / L2 策略
@@ -188,6 +189,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.failover.webhook.certName` | `"tls.crt"` | Webhook TLS 证书文件名 |
 | `controller.failover.webhook.keyName` | `"tls.key"` | Webhook TLS 私钥文件名 |
 | `controller.failover.webhook.secretName` | `""` | 可选自定义 Webhook TLS Secret 名称（留空时自动生成） |
+| `controller.failover.webhook.caBundle` | `""` | 使用外部自定义 Webhook TLS Secret 时可选注入的 Base64 PEM CA Bundle（留空时自动尝试读取外部 Secret 的 `ca.crt`） |
 | `controller.failover.webhook.certManager.enabled` | `false` | 是否使用 `cert-manager` 签发并自动注入 Webhook CA（关闭且 `secretName` 留空时由 Helm `genCA` 生成自签证书） |
 | `controller.failover.webhook.certManager.issuerRef.name` | `"selfsigned-cluster-issuer"` | `cert-manager` Issuer / ClusterIssuer 名称 |
 | `controller.failover.webhook.certManager.issuerRef.kind` | `"ClusterIssuer"` | `cert-manager` Issuer 类型 |
@@ -215,7 +217,11 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `stragglerDetector.prometheusURL` | `""` | Prometheus / VictoriaMetrics 基础地址（启用时必填，如 `http://vmsingle.mon.svc:8428`） |
 | `stragglerDetector.prometheusTimeout` | `"15s"` | 单次 PromQL 查询 HTTP 超时 |
 | `stragglerDetector.prometheusCAFile` | `""` | 可选 Prometheus TLS CA 证书路径 |
+| `stragglerDetector.prometheusCASecretName` | `""` | 可选 Prometheus TLS CA 证书 Secret 名称（只读挂载至容器并自动注入 `--prometheus-ca-file`） |
+| `stragglerDetector.prometheusCAKey` | `"ca.crt"` | `prometheusCASecretName` 中 CA 证书键名 |
 | `stragglerDetector.prometheusBearerTokenFile` | `""` | 可选 Prometheus 请求 Bearer Token 文件路径 |
+| `stragglerDetector.prometheusBearerTokenSecretName` | `""` | 可选 Prometheus Bearer Token Secret 名称（只读挂载至容器并自动注入 `--prometheus-bearer-token-file`） |
+| `stragglerDetector.prometheusBearerTokenKey` | `"token"` | `prometheusBearerTokenSecretName` 中 Token 键名 |
 | `stragglerDetector.prometheusInsecureSkipVerify` | `false` | 是否跳过 Prometheus TLS 证书校验（仅集群内部自签测试使用） |
 | `stragglerDetector.promNodeLabel` | `"Hostname"` | DCGM 指标中标识 Kubernetes 节点名的主标签键 |
 | `stragglerDetector.promRDMANodeLabel` | `"instance"` | RDMA 指标中标识节点名或 `IP:port` 的主标签键 |

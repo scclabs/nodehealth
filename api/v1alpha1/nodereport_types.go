@@ -180,7 +180,8 @@ type NodeReport struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   NodeReportSpec   `json:"spec,omitempty"`
+	// +kubebuilder:validation:Required
+	Spec   NodeReportSpec   `json:"spec"`
 	Status NodeReportStatus `json:"status,omitempty"`
 }
 

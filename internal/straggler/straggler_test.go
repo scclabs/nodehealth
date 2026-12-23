@@ -659,3 +659,102 @@ func TestRunnerRunOnceDryRunCreateDedupCooldownAndRateLimit(t *testing.T) {
 		t.Fatalf("invalid StragglerReportName %q (len=%d)", longName, len(longName))
 	}
 }
+
+func TestAuditH16M10L2_StragglerQueriesThresholdsRedirectsAndDeterminism(t *testing.T) {
+	// H16: DefaultQueryTemplates uses real upstream node_exporter RDMA counter names
+	// and filters IntraNodeSMSkewQuery to active GPUs (>= 30% util, >= 2 active GPUs).
+	q := DefaultQueryTemplates("Hostname", "instance")
+	for _, want := range []string{
+		"port_errors_received",
+		"port_discards_transmitted",
+		"out_of_sequence_packets_received",
+		"packet_sequence_errors",
+		"rnr_nak_retry_packets_received",
+	} {
+		if !strings.Contains(q.RDMAErrQuery, want) {
+			t.Fatalf("RDMAErrQuery missing upstream node_exporter counter %q: %s", want, q.RDMAErrQuery)
+		}
+	}
+	if !strings.Contains(q.IntraNodeSMSkewQuery, "DCGM_FI_DEV_GPU_UTIL[5m]) >= 30") {
+		t.Fatalf("IntraNodeSMSkewQuery must filter active GPUs: %s", q.IntraNodeSMSkewQuery)
+	}
+
+	// M10: ValidatePromLabelName rejects injection / invalid K8s label keys.
+	if err := ValidatePromLabelName("kubernetes.io/hostname"); err == nil {
+		t.Fatal("expected invalid PromQL label name rejected")
+	}
+	if err := ValidatePromLabelName("Hostname"); err != nil {
+		t.Fatalf("expected valid PromQL label name accepted, got %v", err)
+	}
+
+	// M10: IntraNodeSMSkewRatio == 0 disables intra-node skew detection.
+	cfgOff := DefaultDetectorConfig()
+	cfgOff.IntraNodeSMSkewRatio = 0
+	cfgOff.ConsecutiveBreaches = 1
+	dOff := NewDetector(cfgOff)
+	dets, _ := dOff.EvaluateWithIntraNode(nil, []ActiveWorkloadNode{{NodeName: "n1", FailoverID: "f1"}}, map[string]NodeTelemetry{
+		"n1": {GPUUtilPct: 90, HasGPUUtil: true, IntraNodeSMRatio: 0.2, HasIntraNodeSMRatio: true},
+	})
+	if len(dets) != 0 {
+		t.Fatalf("expected IntraNodeSMSkewRatio=0 to disable skew detection, got %+v", dets)
+	}
+
+	// M10: evalRDMAErrorSurge respects RDMAErrPerSec <= 10 when peer median is 0.
+	cfgErr := DefaultDetectorConfig()
+	cfgErr.ConsecutiveBreaches = 1
+	cfgErr.RDMAErrPerSec = 5
+	dErr := NewDetector(cfgErr)
+	g := PeerGroup{Key: PeerGroupKey{FailoverID: "job1"}, Nodes: []string{"n1", "n2", "n3", "n4"}}
+	tel := map[string]NodeTelemetry{
+		"n1": {GPUUtilPct: 90, HasGPUUtil: true, RDMAErrorsPerSec: 7, HasRDMAErr: true},
+		"n2": {GPUUtilPct: 90, HasGPUUtil: true, RDMAErrorsPerSec: 0, HasRDMAErr: true},
+		"n3": {GPUUtilPct: 90, HasGPUUtil: true, RDMAErrorsPerSec: 0, HasRDMAErr: true},
+		"n4": {GPUUtilPct: 90, HasGPUUtil: true, RDMAErrorsPerSec: 0, HasRDMAErr: true},
+	}
+	dets, _ = dErr.Evaluate([]PeerGroup{g}, tel)
+	if len(dets) != 1 || dets[0].NodeName != "n1" || dets[0].Dimension != DimRDMAErr {
+		t.Fatalf("expected RDMAErrPerSec=5 to trigger on 7/s when peer median=0, got %+v", dets)
+	}
+
+	// M10: PromClient refuses HTTP redirects instead of following them.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusTemporaryRedirect)
+	}))
+	defer redirSrv.Close()
+	pc, err := NewPromClient(PromClientConfig{BaseURL: redirSrv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pc.QueryByNode(context.Background(), "up", []string{"instance"}, nil, AggAvg); err == nil || !strings.Contains(err.Error(), "HTTP 307") {
+		t.Fatalf("expected PromClient to stop on 307 redirect, got err=%v", err)
+	}
+
+	// H16 & L2: CollectActiveWorkloadNodes determinism and NewStragglerPodTransform default fallbacks + TaskRef cap.
+	tf := NewStragglerPodTransform(nil, nil, nil)
+	gpuPod := &corev1.Pod{
+		Name:      strings.Repeat("p", 260),
+		Namespace: "ml",
+		Labels:    map[string]string{nodehealth.DefaultTrainTaskLabelKey: "job-a"},
+		Spec: corev1.PodSpec{
+			NodeName: "n1",
+			Containers: []corev1.Container{{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceName(nodehealth.DefaultAcceleratorResource): resource.MustParse("8")},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	if gotRef := deriveTaskRef(&corev1.Pod{Name: strings.Repeat("p", 260), Namespace: "ml"}, nil); len(gotRef) > 253 {
+		t.Fatalf("deriveTaskRef exceeded 253 chars: len=%d", len(gotRef))
+	}
+	outObj, err := tf(gpuPod.DeepCopy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotUnits := nodehealth.PodTargetResourceUnits(outObj.(*corev1.Pod), []string{nodehealth.DefaultAcceleratorResource})
+	if gotUnits != 8 {
+		t.Fatalf("NewStragglerPodTransform(nil,nil,nil) dropped GPU units: got %d, want 8", gotUnits)
+	}
+}

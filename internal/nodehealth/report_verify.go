@@ -33,8 +33,25 @@ import (
 )
 
 func (r *NodeReportReconciler) reconcileTerminal(ctx context.Context, report *nhv1alpha1.NodeReport) (ctrl.Result, error) {
-	if err := r.removeFinalizer(ctx, report); err != nil {
-		return ctrl.Result{}, err
+	if controllerutil.ContainsFinalizer(report, ReportFinalizer) {
+		// If a previous finishReport persisted terminal status but failed before
+		// settling siblings/removing the finalizer, complete sibling settlement
+		// before dropping the finalizer so sibling reports never hang or re-quarantine.
+		if !isNonFaultAction(report.Spec.Action) {
+			reason := string(report.Status.Phase)
+			for i := range report.Status.Conditions {
+				if report.Status.Conditions[i].Type == conditionTypeReady && report.Status.Conditions[i].Reason != "" {
+					reason = report.Status.Conditions[i].Reason
+					break
+				}
+			}
+			if err := r.settleSiblingReports(ctx, report, reason, r.now()); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		if err := r.removeFinalizer(ctx, report); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if r.ReportTTL <= 0 {
 		return ctrl.Result{}, nil
@@ -68,10 +85,11 @@ func reportGCJitter(reportName string, ttl time.Duration) time.Duration {
 		return 0
 	}
 	maxJitter := min(ttl/20, 5*time.Minute)
-	if maxJitter <= 0 {
+	maxMS := uint64(maxJitter / time.Millisecond)
+	if maxMS == 0 {
 		return 0
 	}
-	return time.Duration(uint64(fnv32a(reportName)) % uint64(maxJitter))
+	return time.Duration(uint64(fnv32a(reportName))%maxMS) * time.Millisecond
 }
 
 func (r *NodeReportReconciler) reconcileVerify(
@@ -84,6 +102,9 @@ func (r *NodeReportReconciler) reconcileVerify(
 	now time.Time,
 ) (ctrl.Result, error) {
 	if !HasTaint(node, r.unhealthyKey()) {
+		if err := r.cleanupAbortingActiveReport(ctx, report, node, false); err != nil {
+			return ctrl.Result{}, err
+		}
 		msg := fmt.Sprintf("Node %s does not hold permanent taint %s; verification not needed", node.Name, r.unhealthyKey())
 		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared,
 			"NotQuarantined", msg, now, false)
@@ -91,11 +112,23 @@ func (r *NodeReportReconciler) reconcileVerify(
 
 	if len(eff.UnhealthyConditions) > 0 {
 		if rule, ok := MatchesUnhealthyCondition(node, eff.UnhealthyConditions); ok {
+			if err := r.cleanupAbortingActiveReport(ctx, report, node, false); err != nil {
+				return ctrl.Result{}, err
+			}
 			msg := fmt.Sprintf("Node %s still matches unhealthy condition %s=%s; refusing verification uncordon",
 				node.Name, rule.Type, rule.UnhealthyStatus)
 			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy,
 				"UnhealthyConditionActive", msg, now, false)
 		}
+	}
+
+	if deficitMsg, deficit := checkExpectedAllocatableDeficit(node, eff.ExpectedAllocatable); deficit {
+		if err := r.cleanupAbortingActiveReport(ctx, report, node, false); err != nil {
+			return ctrl.Result{}, err
+		}
+		msg := fmt.Sprintf("Node %s still has %s; refusing verification uncordon", node.Name, deficitMsg)
+		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy,
+			"CapacityDeficitActive", msg, now, false)
 	}
 
 	if prof.Image == "" && report.Status.DiagnosticJob == "" {

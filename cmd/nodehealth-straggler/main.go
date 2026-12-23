@@ -45,6 +45,7 @@ import (
 	nhv1alpha1 "github.com/scclabs/nodehealth/api/v1alpha1"
 	"github.com/scclabs/nodehealth/internal/metrics"
 	"github.com/scclabs/nodehealth/internal/nodehealth"
+	"github.com/scclabs/nodehealth/internal/notify"
 	"github.com/scclabs/nodehealth/internal/straggler"
 	"github.com/scclabs/nodehealth/internal/version"
 )
@@ -195,6 +196,15 @@ func main() {
 		return
 	}
 
+	if err := straggler.ValidatePromLabelName(cfg.promNodeLabel); err != nil {
+		setupLog.Error(err, "Invalid prom-node-label flag")
+		os.Exit(1)
+	}
+	if err := straggler.ValidatePromLabelName(cfg.promRDMANodeLabel); err != nil {
+		setupLog.Error(err, "Invalid prom-rdma-node-label flag")
+		os.Exit(1)
+	}
+
 	promClient, err := straggler.NewPromClient(straggler.PromClientConfig{
 		BaseURL:            cfg.promURL,
 		Timeout:            cfg.promTimeout,
@@ -229,6 +239,14 @@ func main() {
 		LeaderElection:                cfg.enableLeaderElection,
 		LeaderElectionID:              cfg.leaderElectionID,
 		LeaderElectionReleaseOnCancel: true,
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				// Disable informer caching for NodeReport: preserves least-privilege
+				// RBAC (no cluster-wide NodeReport watch required) and ensures live
+				// deduplication without caching all cluster NodeReports in memory.
+				DisableFor: []client.Object{&nhv1alpha1.NodeReport{}},
+			},
+		},
 		Cache: cache.Options{
 			DefaultTransform: nodehealth.TransformStripHeavyMetadata,
 			ByObject: map[client.Object]cache.ByObject{
@@ -297,7 +315,7 @@ func main() {
 	setupLog.Info("Starting nodehealth-straggler",
 		"version", version.Version,
 		"commit", version.Commit,
-		"prometheusURL", cfg.promURL,
+		"prometheusURL", notify.SanitizeURLForLog(cfg.promURL),
 		"dryRun", cfg.dryRun,
 		"evalInterval", cfg.evalInterval)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {

@@ -221,3 +221,33 @@ if STORAGE_PROC_MOUNTS="${MOCK_PROC_MOUNTS}" "${ROOT_DIR}/check_storage_mount.sh
 fi
 
 echo "All NPD custom plugin contract tests passed"
+
+# Regression: check_rdma_degraded.sh rejects non-numeric sysfs rate (awk string compare bug).
+echo "Invalid" > "${MOCK_IB}/mlx5_0/ports/1/rate"
+if "${ROOT_DIR}/check_rdma_degraded.sh" --sysfs-root "${MOCK_IB}" --state-file "" --min-rate-gbps 200 >/dev/null; then
+  echo "expected check_rdma_degraded.sh to fail on non-numeric rate" >&2
+  exit 1
+fi
+
+# Regression: check_gpu_zombie.sh parses <comm> containing ") " via $NF.
+mkdir -p "${MOCK_PROC}/1003"
+printf '1003 (my) app) D 1 1 1 0\n' > "${MOCK_PROC}/1003/stat"
+if PATH="${MOCK_BIN}:${PATH}" MOCK_ZOMBIE_PID=1003 "${ROOT_DIR}/check_gpu_zombie.sh" --proc-root "${MOCK_PROC}" --min-mem-mib 512 >/dev/null; then
+  echo "expected check_gpu_zombie.sh to detect D-state when comm contains ') '" >&2
+  exit 1
+fi
+
+# Regression: check_dcgm_health.sh ignores idle PCIe Gen1 power-saving downclocking (util < 30).
+cat > "${MOCK_BIN}/nvidia-smi-idle-gen1" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-L" ]]; then
+  printf 'GPU 0: NVIDIA H100 (UUID: GPU-0)\n'
+else
+  printf '0, 1, 5, 16, 16, 0, 0, 5\n'
+fi
+EOF
+chmod +x "${MOCK_BIN}/nvidia-smi-idle-gen1"
+IDLE_BIN="${TMP_DIR}/idlebin"
+mkdir -p "${IDLE_BIN}"
+ln -sf "${MOCK_BIN}/nvidia-smi-idle-gen1" "${IDLE_BIN}/nvidia-smi"
+PATH="${IDLE_BIN}:${PATH}" DCGM_PLUGIN_SKIP_DCGMI=true "${ROOT_DIR}/check_dcgm_health.sh" --fail-on-pcie-degraded >/dev/null

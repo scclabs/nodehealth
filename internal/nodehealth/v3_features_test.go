@@ -435,7 +435,22 @@ func TestN4WebhookDrainTimeoutRecoveryAndFlapping(t *testing.T) {
 		DrainStateAnnotation:     DrainStateDraining,
 		DrainStartedAtAnnotation: now.Add(-10 * time.Minute).Format(time.RFC3339),
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(node).Build()
+	stuckPod := &corev1.Pod{
+		Name:      "stuck-job-0",
+		Namespace: "ml",
+		Spec:      corev1.PodSpec{NodeName: "srv-01"},
+		Status:    corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(node, stuckPod).
+		WithIndex(&corev1.Pod{}, "spec.nodeName", func(obj client.Object) []string {
+			if p, ok := obj.(*corev1.Pod); ok && p.Spec.NodeName != "" {
+				return []string{p.Spec.NodeName}
+			}
+			return nil
+		}).
+		Build()
 	notif := &recordingNotifier{}
 	drainRec := &NodeDrainReconciler{
 		Client:   c,

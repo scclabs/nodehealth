@@ -125,9 +125,18 @@ var (
 		netip.MustParsePrefix("100::/64"),           // RFC 6666 discard-only
 		netip.MustParsePrefix("2001:db8::/32"),      // RFC 3849 documentation
 		netip.MustParsePrefix("2001::/32"),          // RFC 4380 Teredo tunneling
+		netip.MustParsePrefix("2001:2::/48"),        // RFC 5180 IPv6 benchmarking
+		netip.MustParsePrefix("2001:10::/28"),       // RFC 4843 ORCHID
+		netip.MustParsePrefix("2001:20::/28"),       // RFC 7343 ORCHIDv2
 		netip.MustParsePrefix("2002::/16"),          // RFC 3056 6to4 tunneling
+		netip.MustParsePrefix("::ffff:0:0:0/96"),    // RFC 2765 SIIT IPv4-translated
+		netip.MustParsePrefix("fec0::/10"),          // RFC 3879 deprecated site-local
 		netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IMDSv2 IPv6 endpoint
 	}
+
+	// ipv4CompatiblePrefix matches deprecated RFC 4291 IPv4-compatible IPv6 addresses
+	// (e.g. ::169.254.169.254), blocked unless equal to loopback ::1.
+	ipv4CompatiblePrefix = netip.MustParsePrefix("::/96")
 
 	// privateOnlyPrefixes are shared/private address spaces blocked unless AllowPrivateIPs is true.
 	privateOnlyPrefixes = []netip.Prefix{
@@ -371,7 +380,7 @@ func (w *WebhookNotifier) WebhookCircuitOpen() bool {
 
 // NewWebhookNotifier validates cfg and constructs a WebhookNotifier ready to be started.
 func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
-	if err := validateWebhookURL(cfg.URL, cfg.AllowHTTP); err != nil {
+	if err := validateWebhookURL(cfg.URL, cfg.AllowHTTP, cfg.AllowPrivateIPs, cfg.AllowProxy); err != nil {
 		return nil, err
 	}
 
@@ -707,7 +716,7 @@ func (w *WebhookNotifier) recordSent(event, result string) {
 	}
 }
 
-func validateWebhookURL(rawURL string, allowHTTP bool) error {
+func validateWebhookURL(rawURL string, allowHTTP, allowPrivateIPs, allowProxy bool) error {
 	if strings.TrimSpace(rawURL) == "" {
 		return errors.New("webhook URL must not be empty")
 	}
@@ -731,10 +740,11 @@ func validateWebhookURL(rawURL string, allowHTTP bool) error {
 	if host := parsed.Hostname(); host != "" {
 		if ip, err := netip.ParseAddr(host); err == nil {
 			// Always fail fast on universally forbidden literal targets (cloud metadata,
-			// link-local, unspecified, multicast, NAT64/6to4/Teredo, broadcast), even
-			// when AllowPrivateIPs or AllowProxy is enabled. Private/loopback IPs are
-			// additionally enforced by the dialer Control hook at connection time.
-			if err := validateTargetIP(ip, true); err != nil {
+			// link-local, unspecified, multicast, NAT64/6to4/Teredo, broadcast, zoned IPv6),
+			// and also block private/loopback literals when AllowProxy is enabled without
+			// AllowPrivateIPs (because proxied connections bypass direct dialer IP checks).
+			effectiveAllowPrivate := !allowProxy || allowPrivateIPs
+			if err := validateTargetIP(ip, effectiveAllowPrivate); err != nil {
 				return fmt.Errorf("invalid webhook target IP: %w", err)
 			}
 		}
@@ -795,11 +805,20 @@ func validateTargetAddress(address string, allowPrivateIPs bool) error {
 }
 
 func validateTargetIP(ip netip.Addr, allowPrivateIPs bool) error {
-	ip = ip.Unmap()
 	if !ip.IsValid() {
 		return fmt.Errorf("%w: invalid address", errBlockedTargetIP)
 	}
+	// Reject IPv6 zone identifiers (e.g. %eth0): netip.Prefix.Contains always
+	// returns false for zoned addresses, which would otherwise bypass all IPv6
+	// SSRF prefixes (IMDSv2, NAT64, 6to4, Teredo).
+	if ip.Zone() != "" {
+		return fmt.Errorf("%w: zoned address %s", errBlockedTargetIP, ip)
+	}
+	ip = ip.Unmap()
 	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return fmt.Errorf("%w: %s", errBlockedTargetIP, ip)
+	}
+	if ip.Is6() && ipv4CompatiblePrefix.Contains(ip) && !ip.IsLoopback() {
 		return fmt.Errorf("%w: %s", errBlockedTargetIP, ip)
 	}
 	for _, p := range alwaysBlockedPrefixes {

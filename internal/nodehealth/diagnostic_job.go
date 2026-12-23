@@ -101,11 +101,12 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 	now time.Time,
 ) (ctrl.Result, error) {
 	diagNS := r.diagnosticNamespace()
+	prevJobRef := report.Status.DiagnosticJob
 	unlock := r.lockNodeDiag(node.Name)
-	job, waitingCacheSync, err := r.findOrAttachDiagnosticJob(ctx, report, node.Name, diagNS)
+	job, waitingCacheSync, waitingIncompatible, err := r.findOrAttachDiagnosticJob(ctx, report, node.Name, diagNS, prof)
 	var waitingPeer bool
 	var peerInconclusive *diagnosticNotExecutedResult
-	if err == nil && job == nil && !waitingCacheSync {
+	if err == nil && job == nil && !waitingCacheSync && !waitingIncompatible {
 		var effProf DiagnosticProfileConfig
 		effProf, waitingPeer, peerInconclusive, err = r.prepareGoldenPeerProfile(ctx, report, node, diagNS, prof, now)
 		if err == nil && !waitingPeer && peerInconclusive == nil {
@@ -129,6 +130,15 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 	}
 	if peerInconclusive != nil {
 		return r.finishDiagnosticInconclusive(ctx, report, beforeStatus, node, eff, prof.Name, nil, *peerInconclusive, false, now)
+	}
+	if waitingIncompatible {
+		report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
+		report.Status.Message = fmt.Sprintf("Waiting for another active diagnostic job on node %s to finish", node.Name)
+		r.setReadyCondition(report, metav1.ConditionFalse, "WaitingActiveDiagnostic", report.Status.Message)
+		if err := r.updateStatusIfChanged(ctx, beforeStatus, report); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: min(diagPollRequeue, 5*time.Second)}, nil
 	}
 	if waitingPeer {
 		report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
@@ -155,6 +165,7 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 		}
 		report.Status.Phase = nhv1alpha1.ReportPhaseDiagnosing
 		report.Status.DiagnosticJob = diagNS + "/" + jobName
+		report.Status.DiagnosticStartedAt = nil
 		report.Status.Message = fmt.Sprintf("Diagnostic job %s/%s running on node %s", diagNS, jobName, node.Name)
 		r.setReadyCondition(report, metav1.ConditionFalse, "Diagnosing", report.Status.Message)
 		r.event(report, corev1.EventTypeNormal, "DiagnosticStarted", report.Status.Message)
@@ -165,6 +176,9 @@ func (r *NodeReportReconciler) reconcileDiagnosticJob(
 	}
 
 	jobRef := job.Namespace + "/" + job.Name
+	if prevJobRef != "" && prevJobRef != jobRef {
+		report.Status.DiagnosticStartedAt = nil
+	}
 	report.Status.DiagnosticJob = jobRef
 	succeeded, failed := jobOutcome(job)
 	if !succeeded && !failed {
@@ -341,13 +355,19 @@ func (r *NodeReportReconciler) handleDiagnosticExecutionFailed(
 	now time.Time,
 ) (ctrl.Result, error) {
 	if report.Spec.Action == nhv1alpha1.ActionPatrol {
-		if deleteHungJob && job != nil {
-			if err := r.deleteDiagnosticJob(ctx, node.Name, job); err != nil {
-				return ctrl.Result{}, err
+		// Escalate (or persist BlockedByBudget) BEFORE deleting a hung Job so a
+		// transient Conflict on the Node patch never spawns a duplicate Patrol Job.
+		res, err := r.escalatePatrolFailure(
+			ctx, report, beforeStatus, node, eff, profileName, condReason, metricReason, msg, failedMetric, failedMetrics, job, now)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if deleteHungJob && job != nil && report.Status.Phase.IsTerminal() {
+			if delErr := r.deleteDiagnosticJob(ctx, node.Name, job); delErr != nil {
+				return ctrl.Result{}, delErr
 			}
 		}
-		return r.escalatePatrolFailure(
-			ctx, report, beforeStatus, node, eff, profileName, condReason, metricReason, msg, failedMetric, failedMetrics, job, now)
+		return res, nil
 	}
 	isVerify := report.Spec.Action == nhv1alpha1.ActionVerify
 	if !isVerify {
@@ -356,6 +376,23 @@ func (r *NodeReportReconciler) handleDiagnosticExecutionFailed(
 			node = &freshNode
 		} else if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
+		}
+		if HasTaint(node, r.unhealthyKey()) {
+			orig := node.DeepCopy()
+			if RemoveTaint(node, r.suspectedKey()) {
+				if patchErr := patchNodeOptimistic(ctx, r.Client, orig, node); patchErr != nil {
+					return ctrl.Result{}, patchErr
+				}
+			}
+			if deleteHungJob && job != nil {
+				if delErr := r.deleteDiagnosticJob(ctx, node.Name, job); delErr != nil {
+					return ctrl.Result{}, delErr
+				}
+			}
+			dur, hasDur := jobDurationSeconds(job, now)
+			metrics.RecordDiagnosticOutcome(eff.PolicyName, profileName, "confirmed_unhealthy", "already_unhealthy", dur, hasDur)
+			alreadyMsg := fmt.Sprintf("Diagnostic failed, and node %s already holds permanent taint %s", node.Name, r.unhealthyKey())
+			return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "AlreadyUnhealthy", alreadyMsg, now, true)
 		}
 		ok, scope, budgetReason, err := eff.Budget.canQuarantineWithScope(node, QuarantineTierUnhealthy)
 		if err != nil {
@@ -464,7 +501,7 @@ func (r *NodeReportReconciler) finishDiagnosticInconclusive(
 		}
 	}
 
-	if deleteJob && job != nil {
+	if !isNonFault && deleteJob && job != nil {
 		if err := r.deleteDiagnosticJob(ctx, node.Name, job); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -511,8 +548,17 @@ func (r *NodeReportReconciler) finishDiagnosticInconclusive(
 		Message:   msg,
 	})
 
-	return ctrl.Result{}, r.finishReport(
-		ctx, report, beforeStatus, nhv1alpha1.ReportPhaseInconclusive, res.ConditionReason, msg, now, !isNonFault)
+	if err := r.finishReport(
+		ctx, report, beforeStatus, nhv1alpha1.ReportPhaseInconclusive, res.ConditionReason, msg, now, !isNonFault); err != nil {
+		return ctrl.Result{}, err
+	}
+	// For Patrol/Verify (which do not write ManualInterventionAnnotation on the
+	// Node), delete the Job AFTER persisting terminal report status so a status
+	// update conflict cannot spawn a duplicate failing Job.
+	if isNonFault && deleteJob && job != nil {
+		_ = r.deleteDiagnosticJob(ctx, node.Name, job)
+	}
+	return ctrl.Result{}, nil
 }
 
 // reconcilePatrolPendingTimeoutWithPods yields a Patrol diagnostic Job when it has
@@ -542,15 +588,18 @@ func (r *NodeReportReconciler) reconcilePatrolPendingTimeoutWithPods(
 	if !isDiagnosticPodsPending(job, pods) {
 		return false, 0, nil
 	}
-	if err := r.deleteDiagnosticJob(ctx, node.Name, job); err != nil {
-		return false, 0, err
-	}
 	jobRef := job.Namespace + "/" + job.Name
 	metrics.RecordDiagnosticOutcome(eff.PolicyName, profileName, "patrol_busy", "node_busy", 0, false)
 	log.FromContext(ctx).Info("Patrol diagnostic Job yielded because Node is busy",
 		"node", node.Name, "report", report.Name, "job", jobRef, "pendingTimeoutSeconds", pendingTimeoutSeconds)
 	msg := fmt.Sprintf("Patrol diagnostic job %s remained pending for %s; node is busy, yielding", jobRef, pendingTimeout)
-	return true, 0, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "NodeBusy", msg, now, false)
+	// Persist terminal report status BEFORE deleting the Job so a status update
+	// conflict cannot respawn a duplicate Patrol Job on retry.
+	if err := r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseCleared, "NodeBusy", msg, now, false); err != nil {
+		return false, 0, err
+	}
+	_ = r.deleteDiagnosticJob(ctx, node.Name, job)
+	return true, 0, nil
 }
 
 func isDiagnosticPodsPending(job *batchv1.Job, pods []corev1.Pod) bool {
@@ -587,6 +636,7 @@ func (r *NodeReportReconciler) createDiagnosticJob(
 	if err := r.Create(ctx, desired); err == nil {
 		jobRef := diagNS + "/" + jobName
 		report.Status.DiagnosticJob = jobRef
+		report.Status.DiagnosticStartedAt = nil
 		r.recordActiveNodeJob(report.Spec.NodeName, jobRef)
 		return nil, nil
 	} else if !apierrors.IsAlreadyExists(err) {
@@ -600,7 +650,8 @@ func (r *NodeReportReconciler) createDiagnosticJob(
 	succeeded, failed := jobOutcome(&existing)
 	uidMismatch := report.UID != "" && existing.Annotations[ReportUIDAnnotation] != "" &&
 		existing.Annotations[ReportUIDAnnotation] != string(report.UID)
-	if jobTargetsNode(&existing, report.Spec.NodeName) && (!succeeded && !failed) && !uidMismatch {
+	if jobTargetsNode(&existing, report.Spec.NodeName) && (!succeeded && !failed) && !uidMismatch &&
+		isCompatibleDiagnosticJob(&existing, report, prof) {
 		r.recordActiveNodeJob(report.Spec.NodeName, existing.Namespace+"/"+existing.Name)
 		return &existing, nil
 	}
@@ -613,6 +664,7 @@ func (r *NodeReportReconciler) createDiagnosticJob(
 			if err := r.Create(ctx, uidDesired); err == nil {
 				jobRef := diagNS + "/" + uidJobName
 				report.Status.DiagnosticJob = jobRef
+				report.Status.DiagnosticStartedAt = nil
 				r.recordActiveNodeJob(report.Spec.NodeName, jobRef)
 				return nil, nil
 			} else if !apierrors.IsAlreadyExists(err) {
@@ -631,6 +683,28 @@ func (r *NodeReportReconciler) createDiagnosticJob(
 	return &existing, nil
 }
 
+func normalizeReportAction(a nhv1alpha1.NodeReportAction) nhv1alpha1.NodeReportAction {
+	if a == "" {
+		return nhv1alpha1.ActionReport
+	}
+	return a
+}
+
+func isCompatibleDiagnosticJob(job *batchv1.Job, report *nhv1alpha1.NodeReport, prof DiagnosticProfileConfig) bool {
+	if job == nil || report == nil {
+		return false
+	}
+	jobAction := normalizeReportAction(nhv1alpha1.NodeReportAction(job.Annotations[ReportActionAnnotation]))
+	repAction := normalizeReportAction(report.Spec.Action)
+	if jobAction != repAction {
+		return false
+	}
+	if jobProf := strings.TrimSpace(job.Annotations[DiagnosticProfileAnnotation]); jobProf != "" && prof.Name != "" && jobProf != prof.Name {
+		return false
+	}
+	return true
+}
+
 func isActiveJobForNode(job *batchv1.Job, nodeName string) bool {
 	if job == nil || !job.DeletionTimestamp.IsZero() || isGoldenPeerResponderJob(job) || !jobTargetsNode(job, nodeName) {
 		return false
@@ -643,18 +717,19 @@ func (r *NodeReportReconciler) findActiveNodeJob(
 	ctx context.Context,
 	report *nhv1alpha1.NodeReport,
 	nodeName string,
-) (*batchv1.Job, bool, error) {
+	prof DiagnosticProfileConfig,
+) (*batchv1.Job, bool, bool, error) {
 	v, ok := r.activeNodeJobs.Load(nodeName)
 	if !ok {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	entry, ok := v.(activeJobEntry)
 	if !ok {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	ns, name, cutOK := strings.Cut(entry.ref, "/")
 	if !cutOK {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	key := types.NamespacedName{Namespace: ns, Name: name}
 
@@ -662,13 +737,16 @@ func (r *NodeReportReconciler) findActiveNodeJob(
 	err := r.Get(ctx, key, &cached)
 	if err == nil {
 		if isActiveJobForNode(&cached, nodeName) {
-			return &cached, false, nil
+			if isCompatibleDiagnosticJob(&cached, report, prof) {
+				return &cached, false, false, nil
+			}
+			return nil, false, true, nil
 		}
 		r.clearActiveNodeJob(nodeName, entry.ref)
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	if !apierrors.IsNotFound(err) {
-		return nil, false, err
+		return nil, false, false, err
 	}
 
 	// Cache returned NotFound: verify against API server directly if available,
@@ -678,53 +756,68 @@ func (r *NodeReportReconciler) findActiveNodeJob(
 		directErr := r.APIReader.Get(ctx, key, &direct)
 		if directErr == nil {
 			if isActiveJobForNode(&direct, nodeName) {
-				return &direct, false, nil
+				if isCompatibleDiagnosticJob(&direct, report, prof) {
+					return &direct, false, false, nil
+				}
+				return nil, false, true, nil
 			}
 			r.clearActiveNodeJob(nodeName, entry.ref)
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 		if apierrors.IsNotFound(directErr) {
 			r.clearActiveNodeJob(nodeName, entry.ref)
-			return nil, false, nil
+			return nil, false, false, nil
 		}
-		return nil, false, directErr
+		return nil, false, false, directErr
 	}
 
 	if r.now().Sub(entry.createdAt) < diagCacheSyncGrace {
 		report.Status.DiagnosticJob = entry.ref
-		return nil, true, nil
+		return nil, true, false, nil
 	}
 	r.clearActiveNodeJob(nodeName, entry.ref)
-	return nil, false, nil
+	return nil, false, false, nil
 }
 
 // findOrAttachDiagnosticJob returns the report's bound Job, or reuses an already
-// active diagnostic Job running on the same node to prevent duplicate GPU contention.
-// When waitingCacheSync is true, an in-flight Job was recently created and has not yet
-// appeared in the informer cache; the caller must requeue without creating a second Job.
+// active compatible diagnostic Job running on the same node to prevent duplicate
+// GPU contention. When waitingCacheSync is true, an in-flight Job has not yet
+// appeared in the informer cache; when waitingIncompatible is true, another
+// diagnostic Job with a different action or profile currently owns the node.
 func (r *NodeReportReconciler) findOrAttachDiagnosticJob(
 	ctx context.Context,
 	report *nhv1alpha1.NodeReport,
 	nodeName, diagNS string,
-) (*batchv1.Job, bool, error) {
+	prof DiagnosticProfileConfig,
+) (*batchv1.Job, bool, bool, error) {
 	if report.Status.DiagnosticJob != "" {
-		if ns, name, ok := strings.Cut(report.Status.DiagnosticJob, "/"); ok {
+		ns, name, ok := strings.Cut(report.Status.DiagnosticJob, "/")
+		if !ok || ns != diagNS || name == "" {
+			report.Status.DiagnosticJob = ""
+			report.Status.DiagnosticStartedAt = nil
+		} else {
 			var bound batchv1.Job
 			err := r.getJobDirectFallback(ctx, types.NamespacedName{Namespace: ns, Name: name}, &bound)
 			if err == nil {
-				if jobTargetsNode(&bound, nodeName) {
-					return &bound, false, nil
+				if bound.Labels[ManagedByLabel] == ManagedByValue &&
+					!isGoldenPeerResponderJob(&bound) &&
+					jobTargetsNode(&bound, nodeName) {
+					return &bound, false, false, nil
 				}
-				// Mismatched node binding (e.g. tampering attempt): detach and re-evaluate.
+				// Mismatched or unmanaged binding (e.g. tampering attempt): detach and re-evaluate.
 				report.Status.DiagnosticJob = ""
-			} else if !apierrors.IsNotFound(err) {
-				return nil, false, err
+				report.Status.DiagnosticStartedAt = nil
+			} else if apierrors.IsNotFound(err) {
+				report.Status.DiagnosticJob = ""
+				report.Status.DiagnosticStartedAt = nil
+			} else {
+				return nil, false, false, err
 			}
 		}
 	}
 
-	if job, waiting, err := r.findActiveNodeJob(ctx, report, nodeName); job != nil || waiting || err != nil {
-		return job, waiting, err
+	if job, waiting, waitingIncompat, err := r.findActiveNodeJob(ctx, report, nodeName, prof); job != nil || waiting || waitingIncompat || err != nil {
+		return job, waiting, waitingIncompat, err
 	}
 
 	var jobs batchv1.JobList
@@ -744,33 +837,40 @@ func (r *NodeReportReconciler) findOrAttachDiagnosticJob(
 		}
 	}
 	if err := r.List(ctx, &jobs, listOpts...); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
+	hasIncompatibleActive := false
 	for i := range jobs.Items {
 		j := &jobs.Items[i]
-		if isActiveJobForNode(j, nodeName) {
-			r.recordActiveNodeJob(nodeName, j.Namespace+"/"+j.Name)
-			return j, false, nil
+		if !isActiveJobForNode(j, nodeName) {
+			continue
 		}
+		if isCompatibleDiagnosticJob(j, report, prof) {
+			r.recordActiveNodeJob(nodeName, j.Namespace+"/"+j.Name)
+			return j, false, false, nil
+		}
+		hasIncompatibleActive = true
 	}
-	// If a sibling fault report already ran and finished a diagnostic Job for this node
-	// on or after this report's creation time, attach to that Job so an unbound
-	// Pending sibling racing with settlement never launches a duplicate Job.
-	// Never attach a fault report to a finished Patrol or Verify Job (which may have
-	// run a lighter profile or share the same 1s CreationTimestamp).
+	if hasIncompatibleActive {
+		return nil, false, true, nil
+	}
+	// If a sibling fault report already ran and finished a compatible diagnostic Job
+	// for this node on or after this report's creation time, attach to that Job so an
+	// unbound Pending sibling racing with settlement never launches a duplicate Job.
+	// Never attach a fault report to a finished Patrol, Verify, or different-profile Job.
 	if !isNonFaultAction(report.Spec.Action) && !report.CreationTimestamp.IsZero() {
 		for i := range jobs.Items {
 			j := &jobs.Items[i]
-			if isGoldenPeerResponderJob(j) || isNonFaultAction(nhv1alpha1.NodeReportAction(j.Annotations[ReportActionAnnotation])) {
+			if isGoldenPeerResponderJob(j) || !isCompatibleDiagnosticJob(j, report, prof) {
 				continue
 			}
 			if j.DeletionTimestamp.IsZero() && jobTargetsNode(j, nodeName) &&
 				!j.CreationTimestamp.IsZero() && !j.CreationTimestamp.Time.Before(report.CreationTimestamp.Time) {
-				return j, false, nil
+				return j, false, false, nil
 			}
 		}
 	}
-	return nil, false, nil
+	return nil, false, false, nil
 }
 
 func jobTargetsNode(job *batchv1.Job, nodeName string) bool {

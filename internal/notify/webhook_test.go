@@ -1305,3 +1305,41 @@ func TestV5WebhookTunnelSSRFAndStartupMetadataRejection(t *testing.T) {
 		t.Fatalf("expected %s included in DefaultEvents()", EventStandbyUnavailable)
 	}
 }
+
+func TestAuditH1_WebhookIPv6ZoneSpecialRangesAndProxyLiteralPrivateIP(t *testing.T) {
+	// Zoned IPv6 addresses and special IPv6 ranges must always be blocked, even with AllowPrivateIPs=true.
+	for _, blocked := range []string{
+		"https://[64:ff9b::169.254.169.254%25eth0]/hook",
+		"https://[fd00:ec2::254%25eth0]/latest/meta-data",
+		"https://[2002:a9fe:a9fe::1%25eth0]/hook",
+		"https://[::ffff:0:169.254.169.254]/hook",
+		"https://[fec0::1]/hook",
+		"https://[2001:2::1]/hook",
+		"https://[2001:20::1]/hook",
+		"https://[::169.254.169.254]/hook",
+	} {
+		if _, err := NewWebhookNotifier(WebhookConfig{
+			URL:             blocked,
+			AllowPrivateIPs: true,
+			AllowProxy:      true,
+		}); err == nil {
+			t.Fatalf("expected NewWebhookNotifier to reject %q", blocked)
+		}
+	}
+
+	// Direct validateTargetIP must reject zoned addresses even if parsed directly.
+	if err := validateTargetAddress("[fd00:ec2::254%eth0]:443", true); err == nil {
+		t.Fatal("expected validateTargetAddress to reject zoned IPv6 IMDSv2")
+	}
+
+	// AllowProxy=true with AllowPrivateIPs=false must reject literal private/loopback URLs at startup.
+	for _, priv := range []string{"https://127.0.0.1/hook", "https://10.0.0.5/hook"} {
+		if _, err := NewWebhookNotifier(WebhookConfig{
+			URL:             priv,
+			AllowPrivateIPs: false,
+			AllowProxy:      true,
+		}); err == nil {
+			t.Fatalf("expected AllowProxy=true & AllowPrivateIPs=false to reject literal private IP %q", priv)
+		}
+	}
+}

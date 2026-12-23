@@ -154,7 +154,8 @@ func NewDetector(cfg DetectorConfig) *Detector {
 	if cfg.SMClockRatio <= 0 {
 		cfg.SMClockRatio = def.SMClockRatio
 	}
-	if cfg.IntraNodeSMSkewRatio <= 0 {
+	// Preserve explicit 0 so --intra-node-sm-skew-ratio=0 disables intra-node skew detection.
+	if cfg.IntraNodeSMSkewRatio < 0 {
 		cfg.IntraNodeSMSkewRatio = def.IntraNodeSMSkewRatio
 	}
 	if cfg.RDMABWRatio <= 0 {
@@ -267,16 +268,17 @@ func (d *Detector) EvaluateWithIntraNode(
 			if t.IntraNodeSMRatio <= 0 || t.IntraNodeSMRatio > maxValidSkewRatio {
 				continue
 			}
-			if d.cfg.MinPeerMedianGPUUtil > 0 && t.HasGPUUtil && t.GPUUtilPct < d.cfg.MinPeerMedianGPUUtil {
+			if d.cfg.MinPeerMedianGPUUtil > 0 && (!t.HasGPUUtil || t.GPUUtilPct < d.cfg.MinPeerMedianGPUUtil) {
 				continue
 			}
 			if t.IntraNodeSMRatio >= d.cfg.IntraNodeSMSkewRatio {
 				continue
 			}
+			// Key intra-node hardware SM skew per Node (independent of Pod FailoverID)
+			// so multi-pod nodes never lose their consecutive streak across ticks.
 			bk := breachKey{
-				node:       an.NodeName,
-				failoverID: an.FailoverID,
-				dimension:  DimIntraNodeSMSkew,
+				node:      an.NodeName,
+				dimension: DimIntraNodeSMSkew,
 			}
 			streak := d.streaks[bk] + 1
 			nextStreaks[bk] = streak
@@ -422,10 +424,9 @@ func (d *Detector) evalRDMAErrorSurge(nodes []string, telemetry map[string]NodeT
 	if med > rdmaErrMaxPeerMedian {
 		return nil
 	}
-	floor := max(med, 1.0)
 	var breaches []nodeBreach
 	for _, s := range samples {
-		if s.val < d.cfg.RDMAErrPerSec || s.val <= rdmaErrPeerMultiplier*floor {
+		if s.val < d.cfg.RDMAErrPerSec || (med > 0 && s.val <= rdmaErrPeerMultiplier*med) {
 			continue
 		}
 		breaches = append(breaches, nodeBreach{

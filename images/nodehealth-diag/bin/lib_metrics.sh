@@ -14,10 +14,7 @@ emit_metric() {
   local name="$1"
   local value="$2"
   local unit="${3:-}"
-  if ! awk -v v="${value}" 'BEGIN {
-    if (v ~ /^-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) exit 0;
-    exit 1;
-  }'; then
+  if ! [[ "${value}" =~ ^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$ ]]; then
     log_warn "Skip invalid numeric metric name=${name} raw_value=${value}"
     return 0
   fi
@@ -62,7 +59,7 @@ find_tool() {
 # Prints "<active_count> <min_rate_gbps> <comma_separated_hcas>".
 read_rdma_port_health() {
   local sysfs_ib="${1:-${RDMA_SYSFS_ROOT:-/sys/class/infiniband}}"
-  local active=0 min_rate=999999 dev port state phys rate_num
+  local active=0 min_rate=999999 valid_rate_seen=0 invalid_rate=0 dev port state phys rate_num
   local -a active_hcas=()
   if [[ -d "${sysfs_ib}" ]]; then
     for port in "${sysfs_ib}"/*/ports/*; do
@@ -74,13 +71,20 @@ read_rdma_port_health() {
       if [[ "${state}" == *"ACTIVE"* && "${phys}" == *"LinkUp"* ]]; then
         active=$((active + 1))
         active_hcas+=("${dev}")
-        if awk -v r="${rate_num}" -v m="${min_rate}" 'BEGIN{exit !(r > 0 && r < m)}'; then
-          min_rate="${rate_num}"
+        if [[ "${rate_num}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v r="${rate_num}" 'BEGIN{exit !(r+0 > 0)}'; then
+          valid_rate_seen=1
+          if awk -v r="${rate_num}" -v m="${min_rate}" 'BEGIN{exit !(r+0 < m+0)}'; then
+            min_rate="${rate_num}"
+          fi
+        else
+          invalid_rate=1
         fi
       fi
     done
   fi
-  (( active == 0 )) && min_rate=0
+  if (( active == 0 || valid_rate_seen == 0 || invalid_rate == 1 )); then
+    min_rate=0
+  fi
   local joined=""
   if (( ${#active_hcas[@]} > 0 )); then
     joined=$(IFS=,; echo "${active_hcas[*]}")

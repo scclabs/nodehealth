@@ -147,6 +147,7 @@ type NodeDrainReconciler struct {
 
 	mu           sync.Mutex
 	activeDrains map[string]time.Time
+	slotsSeeded  bool
 }
 
 var _ metrics.DrainStatsProvider = (*NodeDrainReconciler)(nil)
@@ -220,6 +221,7 @@ func (r *NodeDrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, nil
 	}
 
+	r.seedSlotsOnce(ctx, r.now())
 	if !r.acquireSlot(node.Name) {
 		logger.Info("Deferring Node drain due to concurrency limit",
 			"node", node.Name, "maxConcurrentDrains", r.maxConcurrentDrains())
@@ -241,16 +243,20 @@ func (r *NodeDrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
-	drainTimeout := r.effectiveDrainTimeout(eff)
-	if now.Sub(startedAt) >= drainTimeout {
-		return r.handleTimeout(ctx, &node, eff, drainTimeout)
-	}
-
 	if !podsListed {
 		pods, err = r.listNodePods(ctx, node.Name)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+	}
+
+	if !hasEvictablePods(pods, skipNS) {
+		return r.handleDrained(ctx, &node, eff)
+	}
+
+	drainTimeout := r.effectiveDrainTimeout(eff)
+	if now.Sub(startedAt) >= drainTimeout {
+		return r.handleTimeout(ctx, &node, eff, drainTimeout)
 	}
 
 	evictedAny, deletingEvictable, pdbBlocked, evictionFailed := r.evictEligiblePods(ctx, &node, pods, skipNS)
@@ -296,6 +302,9 @@ func (r *NodeDrainReconciler) effectiveDrainTimeout(eff ResolvedPolicy) time.Dur
 }
 
 func (r *NodeDrainReconciler) effectivePreDrainGrace(eff ResolvedPolicy) time.Duration {
+	if eff.DrainPreGraceSet {
+		return eff.DrainPreGracePeriod
+	}
 	if eff.DrainPreGracePeriod > 0 {
 		return eff.DrainPreGracePeriod
 	}
@@ -427,6 +436,41 @@ func (r *NodeDrainReconciler) isEligibleNode(node *corev1.Node) bool {
 	return eligible
 }
 
+func (r *NodeDrainReconciler) seedSlotsOnce(ctx context.Context, now time.Time) {
+	r.mu.Lock()
+	already := r.slotsSeeded
+	r.mu.Unlock()
+	if already || r.Client == nil {
+		return
+	}
+	var nodeList corev1.NodeList
+	if err := r.List(ctx, &nodeList); err != nil {
+		return
+	}
+	unhKey := r.unhealthyKey()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.slotsSeeded {
+		return
+	}
+	if r.activeDrains == nil {
+		r.activeDrains = make(map[string]time.Time)
+	}
+	for i := range nodeList.Items {
+		n := &nodeList.Items[i]
+		if !r.Shard.OwnsNode(n.Name) || !HasTaint(n, unhKey) {
+			continue
+		}
+		st := n.Annotations[DrainStateAnnotation]
+		if st == DrainStateDraining || st == DrainStatePreDrainWait {
+			if _, exists := r.activeDrains[n.Name]; !exists {
+				r.activeDrains[n.Name] = now
+			}
+		}
+	}
+	r.slotsSeeded = true
+}
+
 func (r *NodeDrainReconciler) acquireSlot(nodeName string) bool {
 	now := r.now()
 	r.mu.Lock()
@@ -479,18 +523,17 @@ func (r *NodeDrainReconciler) ensureDrainingAnnotations(ctx context.Context, nod
 	var startedAt time.Time
 	needsPatch := false
 
-	rawStarted := node.Annotations[DrainStartedAtAnnotation]
-	if rawStarted != "" {
-		parsed, err := time.Parse(time.RFC3339, rawStarted)
-		if err == nil {
-			startedAt = parsed
+	if node.Annotations[DrainStateAnnotation] == DrainStateDraining {
+		if rawStarted := node.Annotations[DrainStartedAtAnnotation]; rawStarted != "" {
+			if parsed, err := time.Parse(time.RFC3339, rawStarted); err == nil {
+				startedAt = parsed
+			}
 		}
+	} else {
+		needsPatch = true
 	}
 	if startedAt.IsZero() {
 		startedAt = now
-		needsPatch = true
-	}
-	if node.Annotations[DrainStateAnnotation] != DrainStateDraining {
 		needsPatch = true
 	}
 

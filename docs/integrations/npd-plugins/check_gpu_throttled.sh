@@ -16,11 +16,11 @@ STATE_FILE="${GPU_THROTTLE_STATE_FILE:-/var/run/nodehealth-npd/gpu_nvlink.state}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --min-sm-clock-ratio) MIN_SM_CLOCK_RATIO="$2"; shift 2 ;;
-    --min-util-for-clock) MIN_UTIL_FOR_CLOCK="$2"; shift 2 ;;
-    --max-temp-c) MAX_TEMP_C="$2"; shift 2 ;;
-    --max-nvlink-err-delta) MAX_NVLINK_ERR_DELTA="$2"; shift 2 ;;
-    --state-file) STATE_FILE="$2"; shift 2 ;;
+    --min-sm-clock-ratio) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; MIN_SM_CLOCK_RATIO="$2"; shift 2 ;;
+    --min-util-for-clock) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; MIN_UTIL_FOR_CLOCK="$2"; shift 2 ;;
+    --max-temp-c) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; MAX_TEMP_C="$2"; shift 2 ;;
+    --max-nvlink-err-delta) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; MAX_NVLINK_ERR_DELTA="$2"; shift 2 ;;
+    --state-file) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; STATE_FILE="$2"; shift 2 ;;
     *) shift ;;
   esac
 done

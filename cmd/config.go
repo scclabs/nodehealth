@@ -420,6 +420,20 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 	if err != nil {
 		return parsedConfig{}, fmt.Errorf("invalid flag diagnostic-extra-resources: %w", err)
 	}
+	if cpuQty, ok := extraRes[corev1.ResourceCPU]; ok {
+		if err := validateQuantityWithinCeiling(
+			"diagnostic-extra-resources.cpu", cpuQty.String(), "diagnostic-max-cpu-limit", cfg.diagnosticMaxCPULimit,
+		); err != nil {
+			return parsedConfig{}, err
+		}
+	}
+	if memQty, ok := extraRes[corev1.ResourceMemory]; ok {
+		if err := validateQuantityWithinCeiling(
+			"diagnostic-extra-resources.memory", memQty.String(), "diagnostic-max-memory-limit", cfg.diagnosticMaxMemoryLimit,
+		); err != nil {
+			return parsedConfig{}, err
+		}
+	}
 
 	allowedPrefixes := splitList(cfg.allowedDiagnosticImagePrefixes)
 	allowedHostPathPrefixes := splitList(cfg.allowedDiagnosticHostPathPrefixes)
@@ -534,8 +548,8 @@ func validateNumericAndDurationFlags(cfg managerConfig) error {
 			return fmt.Errorf("invalid flag %s=%d: must be >= %d", n.name, n.val, n.min)
 		}
 	}
-	if cfg.kubeAPIQPS <= 0 || cfg.kubeAPIBurst <= 0 {
-		return fmt.Errorf("invalid flags: kube-api-qps and kube-api-burst must be > 0")
+	if math.IsNaN(cfg.kubeAPIQPS) || math.IsInf(cfg.kubeAPIQPS, 0) || cfg.kubeAPIQPS <= 0 || cfg.kubeAPIBurst <= 0 {
+		return fmt.Errorf("invalid flags: kube-api-qps and kube-api-burst must be finite and > 0")
 	}
 	for _, ns := range splitList(cfg.eventBridgeAllowedNamespaces) {
 		if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
@@ -549,25 +563,29 @@ func validateNumericAndDurationFlags(cfg managerConfig) error {
 func validateFailoverAndTaintFlags(cfg managerConfig) error {
 	taintFlags := []struct {
 		name string
-		val  string
+		raw  string
 	}{
-		{"unhealthy-taint-key", strings.TrimSpace(cfg.unhealthyTaintKey)},
-		{"suspected-taint-key", strings.TrimSpace(cfg.suspectedTaintKey)},
-		{"standby-taint-key", strings.TrimSpace(cfg.standbyTaintKey)},
-		{"reserved-taint-key", strings.TrimSpace(cfg.reservedTaintKey)},
+		{"unhealthy-taint-key", cfg.unhealthyTaintKey},
+		{"suspected-taint-key", cfg.suspectedTaintKey},
+		{"standby-taint-key", cfg.standbyTaintKey},
+		{"reserved-taint-key", cfg.reservedTaintKey},
 	}
 	seenTaints := make(map[string]string, len(taintFlags))
 	for _, tf := range taintFlags {
-		if tf.val == "" {
+		val := strings.TrimSpace(tf.raw)
+		if val == "" {
 			return fmt.Errorf("invalid flag %s: must not be empty", tf.name)
 		}
-		if errs := validation.IsQualifiedName(tf.val); len(errs) > 0 {
-			return fmt.Errorf("invalid flag %s=%q: %s", tf.name, tf.val, strings.Join(errs, "; "))
+		if val != tf.raw {
+			return fmt.Errorf("invalid flag %s=%q: must not have leading or trailing whitespace", tf.name, tf.raw)
 		}
-		if prevFlag, dup := seenTaints[tf.val]; dup {
-			return fmt.Errorf("invalid flags: %s and %s must be distinct (got %q)", prevFlag, tf.name, tf.val)
+		if errs := validation.IsQualifiedName(val); len(errs) > 0 {
+			return fmt.Errorf("invalid flag %s=%q: %s", tf.name, val, strings.Join(errs, "; "))
 		}
-		seenTaints[tf.val] = tf.name
+		if prevFlag, dup := seenTaints[val]; dup {
+			return fmt.Errorf("invalid flags: %s and %s must be distinct (got %q)", prevFlag, tf.name, val)
+		}
+		seenTaints[val] = tf.name
 	}
 	if cfg.failoverStandbyTargetPerTopo < 0 || cfg.failoverStandbyTargetPerTopo > 100 {
 		return fmt.Errorf("invalid flag failover-standby-target-per-topology=%d: must be between 0 and 100",
@@ -606,8 +624,22 @@ func validateDiagnosticFlags(cfg managerConfig) error {
 	}
 	if ns := strings.TrimSpace(cfg.diagnosticNamespace); ns == "" {
 		return fmt.Errorf("invalid flag diagnostic-namespace: must not be empty")
+	} else if ns != cfg.diagnosticNamespace {
+		return fmt.Errorf(
+			"invalid flag diagnostic-namespace=%q: must not have leading or trailing whitespace",
+			cfg.diagnosticNamespace)
 	} else if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
 		return fmt.Errorf("invalid flag diagnostic-namespace=%q: %s", ns, strings.Join(errs, "; "))
+	}
+	if accel := strings.TrimSpace(cfg.diagnosticAcceleratorResource); accel != "" {
+		if errs := validation.IsQualifiedName(accel); len(errs) > 0 {
+			return fmt.Errorf("invalid flag diagnostic-accelerator-resource=%q: %s", accel, strings.Join(errs, "; "))
+		}
+		if !strings.Contains(accel, "/") {
+			return fmt.Errorf(
+				"invalid flag diagnostic-accelerator-resource=%q: must be an extended resource containing '/'",
+				accel)
+		}
 	}
 	if cfg.diagnosticMetricOperator != "" &&
 		cfg.diagnosticMetricOperator != nodehealth.MetricOperatorGTE &&

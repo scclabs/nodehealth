@@ -66,18 +66,39 @@ type QueryTemplates struct {
 	RDMANodeLbl          string
 }
 
+// ValidatePromLabelName validates that label matches PromQL label syntax
+// ([a-zA-Z_][a-zA-Z0-9_]*) so interpolated group-by clauses cannot break or
+// inject PromQL expressions.
+func ValidatePromLabelName(label string) error {
+	s := strings.TrimSpace(label)
+	if s == "" {
+		return fmt.Errorf("prometheus label name must not be empty")
+	}
+	for i := range len(s) {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if (i == 0 && !isLetter) || (i > 0 && !isLetter && !isDigit) {
+			return fmt.Errorf("invalid prometheus label name %q: must match ^[a-zA-Z_][a-zA-Z0-9_]*$", label)
+		}
+	}
+	return nil
+}
+
 // DefaultQueryTemplates returns default PromQL expressions matching standard
 // NVIDIA DCGM Exporter and Prometheus Node Exporter deployments.
 // SMClockQuery uses min-by-node so a single degraded GPU out of 8 is never
-// masked by node-level averaging; RDMAErrQuery aggregates both standard IB
-// link errors and RoCEv2 out-of-sequence/retransmit counters.
+// masked by node-level averaging; IntraNodeSMSkewQuery restricts to active GPUs
+// (>= 30% utilization with >= 2 active GPUs) so idle GPUs in P8 state on
+// partially-allocated nodes never cause false positives; RDMAErrQuery aggregates
+// standard Prometheus node_exporter IB and RoCEv2 error counters.
 func DefaultQueryTemplates(dcgmNodeLabel, rdmaNodeLabel string) QueryTemplates {
 	dcgmLbl := strings.TrimSpace(dcgmNodeLabel)
-	if dcgmLbl == "" {
+	if dcgmLbl == "" || ValidatePromLabelName(dcgmLbl) != nil {
 		dcgmLbl = promDefaultNodeLabel
 	}
 	rdmaLbl := strings.TrimSpace(rdmaNodeLabel)
-	if rdmaLbl == "" {
+	if rdmaLbl == "" || ValidatePromLabelName(rdmaLbl) != nil {
 		rdmaLbl = promDefaultRDMANodeLbl
 	}
 	return QueryTemplates{
@@ -85,15 +106,17 @@ func DefaultQueryTemplates(dcgmNodeLabel, rdmaNodeLabel string) QueryTemplates {
 		RDMANodeLbl:  rdmaLbl,
 		SMClockQuery: fmt.Sprintf("min by (%s) (avg_over_time(DCGM_FI_DEV_SM_CLOCK[5m]))", dcgmLbl),
 		IntraNodeSMSkewQuery: fmt.Sprintf(
-			"min by (%s) (avg_over_time(DCGM_FI_DEV_SM_CLOCK[5m])) / clamp_min(max by (%s) (avg_over_time(DCGM_FI_DEV_SM_CLOCK[5m])), 1)",
-			dcgmLbl, dcgmLbl),
+			"(min by (%s) (avg_over_time(DCGM_FI_DEV_SM_CLOCK[5m]) and (avg_over_time(DCGM_FI_DEV_GPU_UTIL[5m]) >= 30)) / "+
+				"clamp_min(max by (%s) (avg_over_time(DCGM_FI_DEV_SM_CLOCK[5m]) and (avg_over_time(DCGM_FI_DEV_GPU_UTIL[5m]) >= 30)), 1)) "+
+				"and (count by (%s) (avg_over_time(DCGM_FI_DEV_GPU_UTIL[5m]) >= 30) >= 2)",
+			dcgmLbl, dcgmLbl, dcgmLbl),
 		GPUUtilQuery:      fmt.Sprintf("avg by (%s) (avg_over_time(DCGM_FI_DEV_GPU_UTIL[5m]))", dcgmLbl),
 		TensorActiveQuery: fmt.Sprintf("avg by (%s) (avg_over_time(DCGM_FI_PROF_PIPE_TENSOR_ACTIVE[5m]))", dcgmLbl),
 		RDMABWQuery: fmt.Sprintf(
 			"sum by (%s) (rate(node_infiniband_port_data_transmitted_bytes_total[5m]) + rate(node_infiniband_port_data_received_bytes_total[5m]))",
 			rdmaLbl),
 		RDMAErrQuery: fmt.Sprintf(
-			`sum by (%s) (rate({__name__=~"node_infiniband_(port_rcv_errors|port_xmit_discards|symbol_error|link_downed|hw_out_of_sequence|hw_packet_seq_err|hw_rnr_nak_retry_err)_total"}[5m]))`,
+			`sum by (%s) (rate({__name__=~"node_infiniband_(port_errors_received|port_discards_transmitted|symbol_error|link_downed|out_of_sequence_packets_received|packet_sequence_errors|rnr_nak_retry_packets_received)_total"}[5m]))`,
 			rdmaLbl),
 	}
 }
@@ -305,16 +328,43 @@ func (r *Runner) fetchTelemetry(ctx context.Context, ipToNode map[string]string)
 	}
 
 	// Best-effort queries so clusters without profiling/RDMA exporters still get core SM/GPU straggler detection.
+	logger := log.FromContext(ctx)
 	var intraSkew map[string]float64
 	if strings.TrimSpace(q.IntraNodeSMSkewQuery) != "" {
-		intraSkew, _ = r.Telemetry.QueryByNode(ctx, q.IntraNodeSMSkewQuery, dcgmLabels, ipToNode, AggMin)
+		var qErr error
+		intraSkew, qErr = r.Telemetry.QueryByNode(ctx, q.IntraNodeSMSkewQuery, dcgmLabels, ipToNode, AggMin)
+		if qErr != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("query intra-node SM skew: %w", qErr)
+			}
+			logger.V(1).Info("Best-effort Prometheus query failed", "query", "intra_node_sm_skew", "error", qErr.Error())
+		}
 	}
 	var tensorActive map[string]float64
 	if strings.TrimSpace(q.TensorActiveQuery) != "" {
-		tensorActive, _ = r.Telemetry.QueryByNode(ctx, q.TensorActiveQuery, dcgmLabels, ipToNode, AggAvg)
+		var qErr error
+		tensorActive, qErr = r.Telemetry.QueryByNode(ctx, q.TensorActiveQuery, dcgmLabels, ipToNode, AggAvg)
+		if qErr != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("query tensor active: %w", qErr)
+			}
+			logger.V(1).Info("Best-effort Prometheus query failed", "query", "tensor_active", "error", qErr.Error())
+		}
 	}
-	rdmaBW, _ := r.Telemetry.QueryByNode(ctx, q.RDMABWQuery, rdmaLabels, ipToNode, AggSum)
-	rdmaErr, _ := r.Telemetry.QueryByNode(ctx, q.RDMAErrQuery, rdmaLabels, ipToNode, AggSum)
+	rdmaBW, bwErr := r.Telemetry.QueryByNode(ctx, q.RDMABWQuery, rdmaLabels, ipToNode, AggSum)
+	if bwErr != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("query RDMA bandwidth: %w", bwErr)
+		}
+		logger.V(1).Info("Best-effort Prometheus query failed", "query", "rdma_bw", "error", bwErr.Error())
+	}
+	rdmaErr, rErr := r.Telemetry.QueryByNode(ctx, q.RDMAErrQuery, rdmaLabels, ipToNode, AggSum)
+	if rErr != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("query RDMA errors: %w", rErr)
+		}
+		logger.V(1).Info("Best-effort Prometheus query failed", "query", "rdma_err", "error", rErr.Error())
+	}
 
 	out := make(map[string]NodeTelemetry, max(len(smClocks), len(gpuUtils)))
 	for n, v := range smClocks {

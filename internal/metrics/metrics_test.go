@@ -475,3 +475,25 @@ func TestRecordDiagnosticOutcome(t *testing.T) {
 		t.Fatalf("default pool/profile DiagnosticProfileResultsTotal delta = %v, want 1", delta)
 	}
 }
+
+func TestAuditH15L1_CollectorDedupDuplicatePoolsAndNormalizeRemediationAction(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	c := &Collector{
+		NodeStats: stubNodeStats{
+			snapshots: []PoolSnapshot{
+				{Pool: "default", TotalNodes: 10, BudgetLimit: 1, Unhealthy: 1},
+				{Pool: "default", TotalNodes: 2, BudgetLimit: 1, Unhealthy: 0},
+			},
+		},
+	}
+	reg.MustRegister(c)
+	if _, err := reg.Gather(); err != nil {
+		t.Fatalf("expected Collector.Collect to deduplicate duplicate pool snapshots without gather error, got: %v", err)
+	}
+
+	beforeOther := counterValue(t, RemediationActionsTotal.WithLabelValues(ReasonOther, "requested"))
+	RecordRemediationAction("arbitrary-unbounded-user-value", "requested")
+	if delta := counterValue(t, RemediationActionsTotal.WithLabelValues(ReasonOther, "requested")) - beforeOther; delta != 1 {
+		t.Fatalf("expected unknown remediation action normalized to %q, delta=%v", ReasonOther, delta)
+	}
+}

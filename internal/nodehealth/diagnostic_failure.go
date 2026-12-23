@@ -46,6 +46,10 @@ const (
 	ReasonManualInterventionRequired = "ManualInterventionRequired"
 	// ReasonDiagnosticExecutionTimeout indicates the diagnostic container started running and exceeded its execution timeout.
 	ReasonDiagnosticExecutionTimeout = "DiagnosticExecutionTimeout"
+	// ReasonDiagnosticOOMKilled indicates the diagnostic container exceeded its cgroup memory limit.
+	ReasonDiagnosticOOMKilled = "DiagnosticOOMKilled"
+	// ReasonDiagnosticLogsUnavailable indicates a succeeded diagnostic Job's Pod logs could not be retrieved for metric verification.
+	ReasonDiagnosticLogsUnavailable = "DiagnosticLogsUnavailable"
 
 	metricReasonImagePullFailed      = "image_pull_failed"
 	metricReasonContainerStartFailed = "container_start_failed"
@@ -53,10 +57,13 @@ const (
 	metricReasonUnschedulable        = "unschedulable"
 	metricReasonJobCreateRejected    = "job_create_rejected"
 	metricReasonNotExecuted          = "not_executed"
+	metricReasonOOMKilled            = "oom_killed"
+	metricReasonLogsUnavailable      = "logs_unavailable"
 
 	jobReasonDeadlineExceeded     = "DeadlineExceeded"
 	waitingReasonImagePullBackOff = "ImagePullBackOff"
 	terminatedReasonError         = "Error"
+	terminatedReasonOOMKilled     = "OOMKilled"
 )
 
 var (
@@ -156,6 +163,26 @@ func findDiagnosticContainerStatus(pod *corev1.Pod) *corev1.ContainerStatus {
 	return nil
 }
 
+func podDisruptionTargetCondition(pod *corev1.Pod) *corev1.PodCondition {
+	for i := range pod.Status.Conditions {
+		if pod.Status.Conditions[i].Type == corev1.DisruptionTarget &&
+			pod.Status.Conditions[i].Status == corev1.ConditionTrue {
+			return &pod.Status.Conditions[i]
+		}
+	}
+	return nil
+}
+
+func isPodDisruptedOrNotExecuted(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	if pod.Status.Phase == corev1.PodFailed && slices.Contains(podNotExecutedReasons, pod.Status.Reason) {
+		return true
+	}
+	return podDisruptionTargetCondition(pod) != nil
+}
+
 func containerStatusRanDiagnostic(cs *corev1.ContainerStatus) (time.Time, bool) {
 	if cs == nil {
 		return time.Time{}, false
@@ -164,7 +191,8 @@ func containerStatusRanDiagnostic(cs *corev1.ContainerStatus) (time.Time, bool) 
 		return cs.State.Running.StartedAt.Time, true
 	}
 	if cs.State.Terminated != nil {
-		if slices.Contains(containerStartTerminatedReasons, cs.State.Terminated.Reason) {
+		reason := strings.TrimSpace(cs.State.Terminated.Reason)
+		if slices.Contains(containerStartTerminatedReasons, reason) || reason == terminatedReasonOOMKilled {
 			return time.Time{}, false
 		}
 		if !cs.State.Terminated.StartedAt.IsZero() {
@@ -179,11 +207,14 @@ func containerStatusRanDiagnostic(cs *corev1.ContainerStatus) (time.Time, bool) 
 
 // diagnosticExecutionObservedAt returns the earliest timestamp at which any
 // diagnostic container in pods was observed actually running (or terminated
-// after running).
+// after running without external eviction/preemption/OOMKilled disruption).
 func diagnosticExecutionObservedAt(pods []corev1.Pod) (time.Time, bool) {
 	var earliest time.Time
 	found := false
 	for i := range pods {
+		if isPodDisruptedOrNotExecuted(&pods[i]) {
+			continue
+		}
 		cs := findDiagnosticContainerStatus(&pods[i])
 		startedAt, ran := containerStatusRanDiagnostic(cs)
 		if !ran {
@@ -202,25 +233,28 @@ func diagnosticExecutionObservedAt(pods []corev1.Pod) (time.Time, bool) {
 }
 
 // hasDiagnosticExecutionEvidence reports whether there is positive evidence
-// that the diagnostic container actually started running. Without positive
-// evidence, a failed Job must be treated as Inconclusive rather than
-// ConfirmedUnhealthy.
+// that the diagnostic container actually started running and was not disrupted
+// by infrastructure eviction, scheduler preemption, node shutdown, or cgroup OOM.
+// Without positive evidence, a failed Job must be treated as Inconclusive rather
+// than ConfirmedUnhealthy.
 func hasDiagnosticExecutionEvidence(report *nhv1alpha1.NodeReport, pods []corev1.Pod) bool {
+	if len(pods) > 0 {
+		for i := range pods {
+			if isPodDisruptedOrNotExecuted(&pods[i]) {
+				return false
+			}
+			for _, cs := range allPodContainerStatuses(&pods[i]) {
+				if cs.State.Terminated != nil && strings.TrimSpace(cs.State.Terminated.Reason) == terminatedReasonOOMKilled {
+					return false
+				}
+			}
+		}
+	}
 	if _, ran := diagnosticExecutionObservedAt(pods); ran {
 		return true
 	}
 	if report == nil || report.Status.DiagnosticStartedAt == nil || report.Status.DiagnosticStartedAt.IsZero() {
 		return false
-	}
-	// If all observed Pods explicitly show a pre-start failure or admission/eviction
-	// rejection without any running/terminated execution, do not rely on a stale timestamp.
-	if len(pods) > 0 {
-		for i := range pods {
-			if pods[i].Status.Phase == corev1.PodFailed &&
-				slices.Contains(podNotExecutedReasons, pods[i].Status.Reason) {
-				return false
-			}
-		}
 	}
 	return true
 }
@@ -300,6 +334,18 @@ func inspectPodNotExecuted(
 		if cs.State.Terminated != nil {
 			reason := strings.TrimSpace(cs.State.Terminated.Reason)
 			msg := strings.TrimSpace(cs.State.Terminated.Message)
+			if reason == terminatedReasonOOMKilled {
+				detail := formatFailureDetail(reason, msg)
+				if detail == terminatedReasonOOMKilled {
+					detail = "diagnostic container OOMKilled (increase diagnostic profile memoryLimit)"
+				}
+				return diagnosticNotExecutedResult{
+					Matched:         true,
+					ConditionReason: ReasonDiagnosticOOMKilled,
+					MetricReason:    metricReasonOOMKilled,
+					Detail:          detail,
+				}, 0
+			}
 			if slices.Contains(containerStartTerminatedReasons, reason) ||
 				(cs.State.Terminated.StartedAt.IsZero() && cs.State.Terminated.ExitCode != 0) {
 				return diagnosticNotExecutedResult{
@@ -310,6 +356,19 @@ func inspectPodNotExecuted(
 				}, 0
 			}
 		}
+	}
+
+	if cond := podDisruptionTargetCondition(pod); cond != nil {
+		detail := formatFailureDetail(cond.Reason, cond.Message)
+		if detail == "" {
+			detail = "diagnostic pod disrupted by scheduler preemption or eviction"
+		}
+		return diagnosticNotExecutedResult{
+			Matched:         true,
+			ConditionReason: ReasonDiagnosticNotExecuted,
+			MetricReason:    metricReasonNotExecuted,
+			Detail:          detail,
+		}, 0
 	}
 
 	if pod.Status.Phase == corev1.PodFailed &&

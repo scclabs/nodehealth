@@ -159,6 +159,22 @@ func (r *NodeReportReconciler) escalatePatrolFailure(
 	job *batchv1.Job,
 	now time.Time,
 ) (ctrl.Result, error) {
+	// If L1 or another path already quarantined the node permanently, do not
+	// clobber existing Quarantine* annotations (which would change faultToken
+	// and trigger duplicate standby failover).
+	if HasTaint(node, r.unhealthyKey()) {
+		orig := node.DeepCopy()
+		if RemoveTaint(node, r.suspectedKey()) {
+			if err := patchNodeOptimistic(ctx, r.Client, orig, node); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		dur, hasDur := jobDurationSeconds(job, now)
+		metrics.RecordDiagnosticOutcome(eff.PolicyName, profileName, "confirmed_unhealthy", "already_unhealthy", dur, hasDur)
+		alreadyMsg := fmt.Sprintf("Patrol diagnostic failed, and node %s already holds permanent taint %s", node.Name, r.unhealthyKey())
+		return ctrl.Result{}, r.finishReport(ctx, report, beforeStatus, nhv1alpha1.ReportPhaseConfirmedUnhealthy, "AlreadyUnhealthy", alreadyMsg, now, false)
+	}
+
 	ok, scope, budgetReason, err := eff.Budget.canQuarantineWithScope(node, QuarantineTierUnhealthy)
 	if err != nil {
 		return ctrl.Result{}, err

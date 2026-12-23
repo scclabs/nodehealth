@@ -19,13 +19,13 @@ SYSFS_IB="${RDMA_SYSFS_ROOT:-/sys/class/infiniband}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --min-rate-gbps) MIN_RATE_GBPS="$2"; shift 2 ;;
-    --max-symbol-errors) MAX_SYMBOL_ERRORS="$2"; shift 2 ;;
-    --max-error-delta) MAX_ERROR_DELTA="$2"; shift 2 ;;
-    --max-roce-err-delta) MAX_ROCE_ERR_DELTA="$2"; shift 2 ;;
-    --max-pfc-pause-delta) MAX_PFC_PAUSE_DELTA="$2"; shift 2 ;;
-    --state-file) STATE_FILE="$2"; shift 2 ;;
-    --sysfs-root) SYSFS_IB="$2"; shift 2 ;;
+    --min-rate-gbps) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; MIN_RATE_GBPS="$2"; shift 2 ;;
+    --max-symbol-errors) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; MAX_SYMBOL_ERRORS="$2"; shift 2 ;;
+    --max-error-delta) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; MAX_ERROR_DELTA="$2"; shift 2 ;;
+    --max-roce-err-delta) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; MAX_ROCE_ERR_DELTA="$2"; shift 2 ;;
+    --max-pfc-pause-delta) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; MAX_PFC_PAUSE_DELTA="$2"; shift 2 ;;
+    --state-file) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; STATE_FILE="$2"; shift 2 ;;
+    --sysfs-root) [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1"; exit 1; }; SYSFS_IB="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
@@ -73,8 +73,8 @@ for port in "${SYSFS_IB}"/*/ports/*; do
     FAILURES+=("${pkey}=down(${state:-unknown})")
     continue
   fi
-  if ! awk -v r="${rate}" -v m="${MIN_RATE_GBPS}" 'BEGIN{exit !(r >= m)}'; then
-    FAILURES+=("${pkey}=rate_${rate}G<${MIN_RATE_GBPS}G")
+  if ! [[ "${rate}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! awk -v r="${rate}" -v m="${MIN_RATE_GBPS}" 'BEGIN{exit !(r+0 >= m+0)}'; then
+    FAILURES+=("${pkey}=rate_${rate:-invalid}G<${MIN_RATE_GBPS}G")
   fi
 
   link_err=$(sum_files \

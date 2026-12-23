@@ -19,7 +19,8 @@ emit_metric "gpu_remap_pending_count" "${REMAP_PENDING}" "count"
 
 FM_OK=1
 if [[ -n "${DIAG_FABRIC_MANAGER_CHECK_CMD:-}" ]]; then
-  if ! eval "${DIAG_FABRIC_MANAGER_CHECK_CMD}" >/dev/null 2>&1; then
+  read -r -a fm_cmd <<< "${DIAG_FABRIC_MANAGER_CHECK_CMD}"
+  if ! "${fm_cmd[@]}" >/dev/null 2>&1; then
     FM_OK=0
   fi
 elif [[ -e /dev/nvidia-nvswitch0 || -e /dev/nvidia-nvswitchctl ]]; then
@@ -29,11 +30,13 @@ elif [[ -e /dev/nvidia-nvswitch0 || -e /dev/nvidia-nvswitchctl ]]; then
 fi
 emit_metric "fabric_manager_ok" "${FM_OK}" "bool"
 
-ACS_DISABLED=1
 if command -v lspci >/dev/null 2>&1; then
   ACS_OUT=$(lspci -vvv 2>/dev/null || true)
-  if grep -qE 'ACSCtl:.*\+SrcValid|ACSCtl:.*\+ReqRedir|ACSCtl:.*\+CmpltRedir' <<<"${ACS_OUT}"; then
-    ACS_DISABLED=0
+  if grep -q '<access denied>' <<<"${ACS_OUT}" && ! grep -q 'ACSCtl:' <<<"${ACS_OUT}"; then
+    log_warn "lspci extended PCI config space requires CAP_SYS_ADMIN; skipping pcie_acs_disabled emission"
+  elif grep -qE 'ACSCtl:.*\+SrcValid|ACSCtl:.*\+ReqRedir|ACSCtl:.*\+CmpltRedir' <<<"${ACS_OUT}"; then
+    emit_metric "pcie_acs_disabled" 0 "bool"
+  else
+    emit_metric "pcie_acs_disabled" 1 "bool"
   fi
 fi
-emit_metric "pcie_acs_disabled" "${ACS_DISABLED}" "bool"

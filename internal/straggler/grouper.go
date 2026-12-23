@@ -153,14 +153,17 @@ func CollectActiveWorkloadNodes(
 		if !ok {
 			continue
 		}
-		if _, exists := byNode[ns.Name]; exists {
-			continue
-		}
-		byNode[ns.Name] = ActiveWorkloadNode{
+		cand := ActiveWorkloadNode{
 			NodeName:   ns.Name,
 			TaskRef:    deriveTaskRef(p, norm.stableKeys),
 			FailoverID: failoverID,
 		}
+		if prev, exists := byNode[ns.Name]; exists {
+			if prev.FailoverID < cand.FailoverID || (prev.FailoverID == cand.FailoverID && prev.TaskRef <= cand.TaskRef) {
+				continue
+			}
+		}
+		byNode[ns.Name] = cand
 	}
 	out := make([]ActiveWorkloadNode, 0, len(byNode))
 	for _, entry := range byNode {
@@ -255,7 +258,9 @@ func resolveEligiblePod(
 	if p.Status.Phase != corev1.PodRunning || p.Spec.NodeName == "" {
 		return NodeState{}, "", false
 	}
-	if p.Labels[nodehealth.ManagedByLabel] == nodehealth.ManagedByValue || nodehealth.IsDaemonSetPod(p) {
+	if p.Labels[nodehealth.ManagedByLabel] == nodehealth.ManagedByValue ||
+		nodehealth.IsDaemonSetPod(p) ||
+		nodehealth.IsStaticOrMirrorPod(p) {
 		return NodeState{}, "", false
 	}
 	if norm.minWorkloadAge > 0 && !p.CreationTimestamp.IsZero() && now.Sub(p.CreationTimestamp.Time) < norm.minWorkloadAge {
@@ -308,20 +313,29 @@ func derivePodRole(p *corev1.Pod, roleKeys []string) string {
 	return defaultRoleValue
 }
 
+const maxTaskRefLen = 253
+
+func truncateTaskRef(s string) string {
+	if len(s) <= maxTaskRefLen {
+		return s
+	}
+	return s[:maxTaskRefLen]
+}
+
 func deriveTaskRef(p *corev1.Pod, stableKeys []string) string {
 	ns := strings.TrimSpace(p.Namespace)
 	for _, k := range stableKeys {
 		if v := strings.TrimSpace(p.Labels[strings.TrimSpace(k)]); v != "" {
 			if ns != "" {
-				return ns + "/" + v
+				return truncateTaskRef(ns + "/" + v)
 			}
-			return v
+			return truncateTaskRef(v)
 		}
 	}
 	if ns != "" {
-		return ns + "/" + p.Name
+		return truncateTaskRef(ns + "/" + p.Name)
 	}
-	return p.Name
+	return truncateTaskRef(p.Name)
 }
 
 // NewStragglerNodeTransform strips heavy Node fields while preserving InternalIP
@@ -353,6 +367,15 @@ func NewStragglerNodeTransform() func(any) (any, error) {
 // NewStragglerPodTransform strips workload Pods down to the compact fields needed
 // for peer-group construction (~350 B per Pod).
 func NewStragglerPodTransform(stableKeys, roleKeys, targetResources []string) func(any) (any, error) {
+	if len(stableKeys) == 0 {
+		stableKeys = nodehealth.DefaultFailoverStableOwnerLabelKeys()
+	}
+	if len(roleKeys) == 0 {
+		roleKeys = DefaultRoleLabelKeys()
+	}
+	if len(targetResources) == 0 {
+		targetResources = nodehealth.DefaultFailoverTargetResources()
+	}
 	keptLabels := make(map[string]struct{}, len(stableKeys)+len(roleKeys)+2)
 	keptLabels[nodehealth.FailoverEligibleLabel] = struct{}{}
 	keptLabels[nodehealth.ManagedByLabel] = struct{}{}

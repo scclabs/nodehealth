@@ -4,7 +4,7 @@
 {{- $svcName := printf "%s-nodehealth-webhook" .Release.Name }}
 {{- $certName := $wh.secretName | default (printf "%s-nodehealth-failover-webhook-cert" .Release.Name) }}
 {{- $dnsNames := list $svcName (printf "%s.%s" $svcName .Release.Namespace) (printf "%s.%s.svc" $svcName .Release.Namespace) (printf "%s.%s.svc.cluster.local" $svcName .Release.Namespace) }}
-{{- $caBundle := "" }}
+{{- $caBundle := $wh.caBundle | default "" }}
 {{- if $cm.enabled }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -30,7 +30,14 @@ spec:
   issuerRef:
     {{- toYaml $cm.issuerRef | nindent 4 }}
 ---
-{{- else if not $wh.secretName }}
+{{- else if $wh.secretName }}
+{{- if not $caBundle }}
+{{- $extSecret := lookup "v1" "Secret" .Release.Namespace $wh.secretName }}
+{{- if and $extSecret $extSecret.data (hasKey $extSecret.data "ca.crt") }}
+{{- $caBundle = index $extSecret.data "ca.crt" }}
+{{- end }}
+{{- end }}
+{{- else }}
 {{- $existing := lookup "v1" "Secret" .Release.Namespace $certName }}
 {{- $tlsCrt := "" }}
 {{- $tlsKey := "" }}

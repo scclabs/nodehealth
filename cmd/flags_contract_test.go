@@ -18,12 +18,14 @@ package main
 
 import (
 	"flag"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
@@ -808,5 +810,71 @@ func TestCRDTypesDocumentedInReference(t *testing.T) {
 				t.Errorf("CRD field %s.%s (json:%q) is missing from docs/crd-reference.md", rt.Name(), field.Name, jsonName)
 			}
 		}
+	}
+}
+
+func TestAuditH10L1_ConfigValidationHardening(t *testing.T) {
+	base := managerConfig{
+		unhealthyConditions:       "GPUXidError=True",
+		unhealthyTaintKey:         nodehealth.DefaultUnhealthyTaintKey,
+		suspectedTaintKey:         nodehealth.DefaultSuspectedTaintKey,
+		standbyTaintKey:           nodehealth.DefaultStandbyTaintKey,
+		reservedTaintKey:          nodehealth.DefaultReservedTaintKey,
+		diagnosticNamespace:       "nodehealth-system",
+		diagnosticCPULimit:        "2",
+		diagnosticMemoryLimit:     "4Gi",
+		diagnosticMaxCPULimit:     "16",
+		diagnosticMaxMemoryLimit:  "32Gi",
+		diagnosticMaxTmpSizeLimit: "1Gi",
+		diagnosticMaxShmSize:      "16Gi",
+		maxUnhealthyPercent:       5,
+		maxUnhealthyMin:           1,
+		maxSuspectedPercent:       -1,
+		minDistinctTasks:          2,
+		aggregationWindow:         30 * time.Minute,
+		drainTimeout:              30 * time.Minute,
+		webhookTimeout:            5 * time.Second,
+		failoverReservationTTL:    10 * time.Minute,
+		failoverVictimRetention:   10 * time.Minute,
+		maxConcurrentReconciles:   4,
+		maxConcurrentDrains:       2,
+		kubeAPIQPS:                50,
+		kubeAPIBurst:              100,
+		shardCount:                1,
+	}
+
+	nanQPS := base
+	nanQPS.kubeAPIQPS = math.NaN()
+	if _, err := validateAndParseConfig(nanQPS); err == nil {
+		t.Fatal("expected NaN kube-api-qps rejected")
+	}
+	infQPS := base
+	infQPS.kubeAPIQPS = math.Inf(1)
+	if _, err := validateAndParseConfig(infQPS); err == nil {
+		t.Fatal("expected +Inf kube-api-qps rejected")
+	}
+
+	wsTaint := base
+	wsTaint.unhealthyTaintKey = " scclabs.dev/node-unhealthy "
+	if _, err := validateAndParseConfig(wsTaint); err == nil {
+		t.Fatal("expected whitespace-padded taint key rejected")
+	}
+
+	wsNS := base
+	wsNS.diagnosticNamespace = " nodehealth-system "
+	if _, err := validateAndParseConfig(wsNS); err == nil {
+		t.Fatal("expected whitespace-padded diagnostic-namespace rejected")
+	}
+
+	badAccel := base
+	badAccel.diagnosticAcceleratorResource = "cpu"
+	if _, err := validateAndParseConfig(badAccel); err == nil {
+		t.Fatal("expected non-extended diagnostic-accelerator-resource=cpu rejected")
+	}
+
+	badExtraCPU := base
+	badExtraCPU.diagnosticExtraResources = "cpu=64"
+	if _, err := validateAndParseConfig(badExtraCPU); err == nil {
+		t.Fatal("expected diagnostic-extra-resources cpu exceeding diagnostic-max-cpu-limit rejected")
 	}
 }

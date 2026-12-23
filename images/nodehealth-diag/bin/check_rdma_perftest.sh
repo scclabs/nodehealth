@@ -6,7 +6,7 @@ source "${SCRIPT_DIR}/lib_metrics.sh"
 MODE="snapshot"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --mode) MODE="$2"; shift 2 ;;
+    --mode) [[ $# -ge 2 ]] || { log_warn "Missing value for $1"; exit 1; }; MODE="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
@@ -62,6 +62,25 @@ MAX_LAT_P99_US=0
 RUN_PAIRS=0
 NGPU="${DIAG_GPU_COUNT:-0}"
 
+ACTIVE_SRV_PID=""
+cleanup_rdma_srv() {
+  if [[ -n "${ACTIVE_SRV_PID}" ]]; then
+    kill "${ACTIVE_SRV_PID}" 2>/dev/null || true
+    wait "${ACTIVE_SRV_PID}" 2>/dev/null || true
+    ACTIVE_SRV_PID=""
+  fi
+}
+trap cleanup_rdma_srv EXIT INT TERM
+
+RDMA_CMD_TIMEOUT_SEC="${RDMA_CMD_TIMEOUT_SEC:-45}"
+run_rdma_cmd() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --kill-after=5s "${RDMA_CMD_TIMEOUT_SEC}s" "$@"
+  else
+    "$@"
+  fi
+}
+
 run_bw_lat_once() {
   local srv_hca="$1" srv_gpu="$2" cli_hca="$3" cli_gpu="$4" port="$5" peer_host="$6" use_cuda="$7"
   local gid_cli gid_srv
@@ -77,48 +96,64 @@ run_bw_lat_once() {
     cli_extra+=("--use_cuda=${cli_gpu}")
   fi
 
-  local srv_pid="" bw_out="/tmp/bw_${cli_hca}_${port}.json" lat_out="/tmp/lat_${cli_hca}_${port}.json"
+  local bw_out="/tmp/bw_${cli_hca}_${port}.json" lat_out="/tmp/lat_${cli_hca}_${port}.json"
   rm -f "${bw_out}" "${lat_out}"
 
   if [[ "${peer_host}" == "127.0.0.1" ]]; then
     "${BW_BIN}" -d "${srv_hca}" -p "${port}" "${srv_extra[@]}" \
       -q 4 -s 1048576 -D 3 --report_gbits >/dev/null 2>&1 &
-    srv_pid=$!
+    ACTIVE_SRV_PID=$!
     sleep 1
   fi
 
-  local bw=0
-  if "${BW_BIN}" -d "${cli_hca}" -p "${port}" "${cli_extra[@]}" \
-      -q 4 -s 1048576 -D 3 --report_gbits --out_json --out_json_file="${bw_out}" "${peer_host}" >/dev/null 2>&1; then
-    bw=$(jq -r '.results.BW_average // 0' "${bw_out}" 2>/dev/null || echo 0)
+  local bw=0 attempt=0 max_attempts=1
+  if [[ "${peer_host}" != "127.0.0.1" ]]; then
+    max_attempts="${RDMA_CONNECT_RETRIES:-5}"
   fi
-  if [[ -n "${srv_pid}" ]]; then
-    kill "${srv_pid}" 2>/dev/null || true
-    wait "${srv_pid}" 2>/dev/null || true
-  fi
+  while (( attempt < max_attempts )); do
+    attempt=$((attempt + 1))
+    if run_rdma_cmd "${BW_BIN}" -d "${cli_hca}" -p "${port}" "${cli_extra[@]}" \
+        -q 4 -s 1048576 -D 3 --report_gbits --out_json --out_json_file="${bw_out}" "${peer_host}" >/dev/null 2>&1; then
+      bw=$(jq -r '.results.BW_average // 0' "${bw_out}" 2>/dev/null || echo 0)
+      bw="${bw:-0}"
+      if [[ "${bw}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v b="${bw}" 'BEGIN{exit !(b+0 > 0)}'; then
+        break
+      fi
+    fi
+    (( attempt < max_attempts )) && sleep 1
+  done
+  cleanup_rdma_srv
 
-  if ! awk -v b="${bw}" 'BEGIN{exit !(b > 0)}'; then
+  if ! [[ "${bw}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! awk -v b="${bw}" 'BEGIN{exit !(b+0 > 0)}'; then
     return 1
   fi
 
-  srv_pid=""
   if [[ "${peer_host}" == "127.0.0.1" ]]; then
     "${LAT_BIN}" -d "${srv_hca}" -p "$((port + 100))" "${srv_extra[@]}" \
       -s 64 -n 1000 >/dev/null 2>&1 &
-    srv_pid=$!
+    ACTIVE_SRV_PID=$!
     sleep 1
   fi
 
   local lat_avg=9999 lat_p99=9999
-  if "${LAT_BIN}" -d "${cli_hca}" -p "$((port + 100))" "${cli_extra[@]}" \
-      -s 64 -n 1000 --out_json --out_json_file="${lat_out}" "${peer_host}" >/dev/null 2>&1; then
-    lat_avg=$(jq -r '.results.t_avg // 9999' "${lat_out}" 2>/dev/null || echo 9999)
-    lat_p99=$(jq -r '.results.percentile_99 // .results["99%_percentile"] // .results.t_avg // 9999' "${lat_out}" 2>/dev/null || echo "${lat_avg}")
-  fi
-  if [[ -n "${srv_pid}" ]]; then
-    kill "${srv_pid}" 2>/dev/null || true
-    wait "${srv_pid}" 2>/dev/null || true
-  fi
+  attempt=0
+  while (( attempt < max_attempts )); do
+    attempt=$((attempt + 1))
+    if run_rdma_cmd "${LAT_BIN}" -d "${cli_hca}" -p "$((port + 100))" "${cli_extra[@]}" \
+        -s 64 -n 1000 --out_json --out_json_file="${lat_out}" "${peer_host}" >/dev/null 2>&1; then
+      lat_avg=$(jq -r '.results.t_avg // 9999' "${lat_out}" 2>/dev/null || echo 9999)
+      lat_p99=$(jq -r '.results.percentile_99 // .results["99%_percentile"] // .results.t_avg // 9999' "${lat_out}" 2>/dev/null || echo "${lat_avg}")
+      lat_avg="${lat_avg:-9999}"
+      lat_p99="${lat_p99:-9999}"
+      if [[ "${lat_avg}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v l="${lat_avg}" 'BEGIN{exit !(l+0 > 0 && l+0 < 9999)}'; then
+        break
+      fi
+    fi
+    (( attempt < max_attempts )) && sleep 1
+  done
+  cleanup_rdma_srv
+  [[ "${lat_avg}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || lat_avg=9999
+  [[ "${lat_p99}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || lat_p99=9999
 
   local lat_selected="${lat_avg}"
   if [[ "${RDMA_LAT_STAT}" == "p99" ]]; then
@@ -126,9 +161,9 @@ run_bw_lat_once() {
   fi
 
   log_info "perftest cli_hca=${cli_hca} srv_hca=${srv_hca:-responder} cuda=${use_cuda} bw=${bw}Gbps lat_avg=${lat_avg}us lat_p99=${lat_p99}us"
-  MIN_BW_GBPS=$(awk -v a="${MIN_BW_GBPS}" -v b="${bw}" 'BEGIN{print (b<a)?b:a}')
-  MAX_LAT_US=$(awk -v a="${MAX_LAT_US}" -v b="${lat_selected}" 'BEGIN{print (b>a)?b:a}')
-  MAX_LAT_P99_US=$(awk -v a="${MAX_LAT_P99_US}" -v b="${lat_p99}" 'BEGIN{print (b>a)?b:a}')
+  MIN_BW_GBPS=$(awk -v a="${MIN_BW_GBPS}" -v b="${bw}" 'BEGIN{print (b+0<a+0)?b:a}')
+  MAX_LAT_US=$(awk -v a="${MAX_LAT_US}" -v b="${lat_selected}" 'BEGIN{print (b+0>a+0)?b:a}')
+  MAX_LAT_P99_US=$(awk -v a="${MAX_LAT_P99_US}" -v b="${lat_p99}" 'BEGIN{print (b+0>a+0)?b:a}')
   RUN_PAIRS=$((RUN_PAIRS + 1))
   return 0
 }
@@ -171,6 +206,12 @@ if [[ "${MODE}" == "loopback" ]]; then
       local_gpu_b=$(( NGPU > 0 ? (i + 1) % NGPU : 0 ))
       run_pair "${HCAS[$i]}" "${local_gpu_a}" "${HCAS[$((i + 1))]}" "${local_gpu_b}" "$((RDMA_PORT_BASE + i))" "127.0.0.1"
     done
+    # Test the final HCA when active HCA count is odd (e.g. 3 or 7) by pairing with HCAS[0].
+    if (( ${#HCAS[@]} % 2 == 1 )); then
+      last_idx=$(( ${#HCAS[@]} - 1 ))
+      local_gpu_last=$(( NGPU > 0 ? last_idx % NGPU : 0 ))
+      run_pair "${HCAS[0]}" 0 "${HCAS[$last_idx]}" "${local_gpu_last}" "$((RDMA_PORT_BASE + last_idx))" "127.0.0.1"
+    fi
   fi
 elif [[ "${MODE}" == "responder" && -n "${RDMA_RESPONDER_HOST:-}" ]]; then
   for ((i = 0; i < ${#HCAS[@]}; i++)); do

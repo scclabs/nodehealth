@@ -247,9 +247,10 @@ func (r *NodeReportReconciler) buildDiagnosticJob(report *nhv1alpha1.NodeReport,
 		reportAction = nhv1alpha1.ActionReport
 	}
 	jobAnnotations := map[string]string{
-		NodeNameAnnotation:     report.Spec.NodeName,
-		ReportUIDAnnotation:    string(report.UID),
-		ReportActionAnnotation: string(reportAction),
+		NodeNameAnnotation:          report.Spec.NodeName,
+		ReportUIDAnnotation:         string(report.UID),
+		ReportActionAnnotation:      string(reportAction),
+		DiagnosticProfileAnnotation: prof.Name,
 	}
 	return &batchv1.Job{
 		Name:        name,

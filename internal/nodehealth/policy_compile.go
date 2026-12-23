@@ -89,16 +89,19 @@ func (s *PolicyStore) compilePolicyLocked(pol *nhv1alpha1.NodeHealthPolicy, exis
 	budget.Tracker = tracker
 	resolved.Budget = budget
 
-	return &compiledPolicy{
+	cp := &compiledPolicy{
 		name:        pol.Name,
 		priority:    pol.Spec.Priority,
 		generation:  pol.Generation,
 		selectorKey: selectorKey,
 		selector:    selector,
 		tracker:     tracker,
-		prevNodes:   prevNodes,
 		resolved:    resolved,
-	}, needsReindex, nil
+	}
+	if len(prevNodes) > 0 {
+		cp.prevNodes.Store(&prevNodes)
+	}
+	return cp, needsReindex, nil
 }
 
 func applyPolicyGeneralSpecs(pol *nhv1alpha1.NodeHealthPolicy, resolved *ResolvedPolicy, sec PolicySecurityConfig) error {
@@ -285,6 +288,15 @@ func compileExpectedAllocatable(policyName string, spec *nhv1alpha1.ExpectedAllo
 		if key == "" || val == "" {
 			return ExpectedAllocatableConfig{}, fmt.Errorf("invalid expectedAllocatable in policy %q: empty resource name or quantity", policyName)
 		}
+		if errs := validation.IsQualifiedName(key); len(errs) > 0 {
+			return ExpectedAllocatableConfig{}, fmt.Errorf("invalid expectedAllocatable resource name %q in policy %q: %s",
+				key, policyName, strings.Join(errs, "; "))
+		}
+		if !strings.Contains(key, "/") {
+			return ExpectedAllocatableConfig{}, fmt.Errorf(
+				"invalid expectedAllocatable resource %q in policy %q: only extended device resources containing '/' are supported",
+				key, policyName)
+		}
 		qty, err := resource.ParseQuantity(val)
 		if err != nil {
 			return ExpectedAllocatableConfig{}, fmt.Errorf("invalid expectedAllocatable quantity %q for %q in policy %q: %w", val, key, policyName, err)
@@ -415,21 +427,28 @@ func compileMergedPolicyConditions(
 		return nil, fmt.Errorf("invalid conditionRules in policy %q: %w", policyName, err)
 	}
 	merged := make([]ConditionRule, 0, len(legacyRules)+len(structuredRules))
-	seen := make(map[corev1.NodeConditionType]struct{}, len(legacyRules)+len(structuredRules))
+	type condKey struct {
+		condType corev1.NodeConditionType
+		status   corev1.ConditionStatus
+	}
+	seenLegacy := make(map[condKey]struct{}, len(legacyRules))
+	seenTypes := make(map[corev1.NodeConditionType]struct{}, len(legacyRules)+len(structuredRules))
 	for _, r := range legacyRules {
-		if _, dup := seen[r.Type]; dup {
+		ck := condKey{condType: r.Type, status: r.UnhealthyStatus}
+		if _, dup := seenLegacy[ck]; dup {
 			continue
 		}
-		seen[r.Type] = struct{}{}
+		seenLegacy[ck] = struct{}{}
+		seenTypes[r.Type] = struct{}{}
 		merged = append(merged, r)
 	}
 	for _, r := range structuredRules {
-		if _, conflict := seen[r.Type]; conflict {
+		if _, conflict := seenTypes[r.Type]; conflict {
 			return nil, fmt.Errorf(
 				"condition type %q is specified in both unhealthyConditions and conditionRules of policy %q",
 				r.Type, policyName)
 		}
-		seen[r.Type] = struct{}{}
+		seenTypes[r.Type] = struct{}{}
 		merged = append(merged, r)
 	}
 	return merged, nil
@@ -476,6 +495,7 @@ func applyPolicyDrainSpec(policyName string, drain *nhv1alpha1.DrainSpec, resolv
 			return fmt.Errorf("invalid drain.preDrainGracePeriod in policy %q: must be >= 0", policyName)
 		}
 		resolved.DrainPreGracePeriod = drain.PreDrainGracePeriod.Duration
+		resolved.DrainPreGraceSet = true
 	}
 	if len(drain.SkipNamespaces) > 0 {
 		skipNS := make([]string, 0, len(drain.SkipNamespaces))
@@ -637,34 +657,13 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 		return DiagnosticProfileConfig{}, err
 	}
 
-	priorityClassName := strings.TrimSpace(prof.PriorityClassName)
-	if priorityClassName == "" {
-		priorityClassName = strings.TrimSpace(fallback.PriorityClassName)
-	}
-	if priorityClassName != "" {
-		if errs := validation.IsDNS1123Subdomain(priorityClassName); len(errs) > 0 {
-			return DiagnosticProfileConfig{}, fmt.Errorf("invalid priorityClassName %q: %s",
-				priorityClassName, strings.Join(errs, "; "))
-		}
+	if prof.GPUCount < 0 {
+		return DiagnosticProfileConfig{}, fmt.Errorf("invalid gpuCount %d: must be >= 0", prof.GPUCount)
 	}
 
-	accelRes := strings.TrimSpace(prof.AcceleratorResource)
-	if accelRes == "" {
-		accelRes = strings.TrimSpace(fallback.AcceleratorResource)
-	}
-	if accelRes == "" {
-		accelRes = DefaultAcceleratorResource
-	}
-
-	runtimeClassName := strings.TrimSpace(prof.RuntimeClassName)
-	if runtimeClassName == "" {
-		runtimeClassName = strings.TrimSpace(fallback.RuntimeClassName)
-	}
-	if runtimeClassName != "" {
-		if errs := validation.IsDNS1123Subdomain(runtimeClassName); len(errs) > 0 {
-			return DiagnosticProfileConfig{}, fmt.Errorf("invalid runtimeClassName %q: %s",
-				runtimeClassName, strings.Join(errs, "; "))
-		}
+	priorityClassName, accelRes, runtimeClassName, pullSecrets, err := compileProfilePodSettings(prof, fallback)
+	if err != nil {
+		return DiagnosticProfileConfig{}, err
 	}
 
 	runAsNonRoot := fallback.RunAsNonRoot || sec.RequireRunAsNonRoot
@@ -675,21 +674,6 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 	if fallback.RunAsUser != nil {
 		uid := *fallback.RunAsUser
 		runAsUser = &uid
-	}
-
-	var pullSecrets []string
-	if len(prof.ImagePullSecrets) > 0 {
-		pullSecrets = make([]string, 0, len(prof.ImagePullSecrets))
-		for _, secretName := range prof.ImagePullSecrets {
-			trimmed := strings.TrimSpace(secretName)
-			if errs := validation.IsDNS1123Subdomain(trimmed); len(errs) > 0 {
-				return DiagnosticProfileConfig{}, fmt.Errorf("invalid imagePullSecret %q: %s",
-					secretName, strings.Join(errs, "; "))
-			}
-			pullSecrets = append(pullSecrets, trimmed)
-		}
-	} else if len(fallback.ImagePullSecrets) > 0 {
-		pullSecrets = slices.Clone(fallback.ImagePullSecrets)
 	}
 
 	peerMode, peerFallback, peerPort, err := compileProfilePeerSettings(prof)
@@ -732,6 +716,73 @@ func compileDiagnosticProfile(prof nhv1alpha1.DiagnosticProfile, fallback Diagno
 	}, nil
 }
 
+func compileProfilePodSettings(
+	prof nhv1alpha1.DiagnosticProfile,
+	fallback DiagnosticProfileConfig,
+) (priorityClassName, accelRes, runtimeClassName string, pullSecrets []string, err error) {
+	priorityClassName = strings.TrimSpace(prof.PriorityClassName)
+	if priorityClassName == "" {
+		priorityClassName = strings.TrimSpace(fallback.PriorityClassName)
+	}
+	if priorityClassName != "" {
+		if errs := validation.IsDNS1123Subdomain(priorityClassName); len(errs) > 0 {
+			return "", "", "", nil, fmt.Errorf("invalid priorityClassName %q: %s",
+				priorityClassName, strings.Join(errs, "; "))
+		}
+		if priorityClassName == "system-node-critical" || priorityClassName == "system-cluster-critical" {
+			return "", "", "", nil, &SecurityPolicyError{
+				Message: fmt.Sprintf("diagnostic profile %q requests forbidden critical priorityClassName %q",
+					prof.Name, priorityClassName),
+			}
+		}
+	}
+
+	accelRes = strings.TrimSpace(prof.AcceleratorResource)
+	if accelRes == "" {
+		accelRes = strings.TrimSpace(fallback.AcceleratorResource)
+	}
+	if accelRes == "" {
+		accelRes = DefaultAcceleratorResource
+	}
+	if errs := validation.IsQualifiedName(accelRes); len(errs) > 0 {
+		return "", "", "", nil, fmt.Errorf("invalid acceleratorResource %q: %s",
+			accelRes, strings.Join(errs, "; "))
+	}
+	if !strings.Contains(accelRes, "/") {
+		return "", "", "", nil, &SecurityPolicyError{
+			Message: fmt.Sprintf(
+				"diagnostic profile %q requests non-extended acceleratorResource %q, which is forbidden by controller security policy",
+				prof.Name, accelRes),
+		}
+	}
+
+	runtimeClassName = strings.TrimSpace(prof.RuntimeClassName)
+	if runtimeClassName == "" {
+		runtimeClassName = strings.TrimSpace(fallback.RuntimeClassName)
+	}
+	if runtimeClassName != "" {
+		if errs := validation.IsDNS1123Subdomain(runtimeClassName); len(errs) > 0 {
+			return "", "", "", nil, fmt.Errorf("invalid runtimeClassName %q: %s",
+				runtimeClassName, strings.Join(errs, "; "))
+		}
+	}
+
+	if len(prof.ImagePullSecrets) > 0 {
+		pullSecrets = make([]string, 0, len(prof.ImagePullSecrets))
+		for _, secretName := range prof.ImagePullSecrets {
+			trimmed := strings.TrimSpace(secretName)
+			if errs := validation.IsDNS1123Subdomain(trimmed); len(errs) > 0 {
+				return "", "", "", nil, fmt.Errorf("invalid imagePullSecret %q: %s",
+					secretName, strings.Join(errs, "; "))
+			}
+			pullSecrets = append(pullSecrets, trimmed)
+		}
+	} else if len(fallback.ImagePullSecrets) > 0 {
+		pullSecrets = slices.Clone(fallback.ImagePullSecrets)
+	}
+	return priorityClassName, accelRes, runtimeClassName, pullSecrets, nil
+}
+
 func compileProfilePeerSettings(prof nhv1alpha1.DiagnosticProfile) (mode, fallback string, port int32, err error) {
 	mode = strings.TrimSpace(prof.PeerMode)
 	switch mode {
@@ -766,7 +817,10 @@ func compileDiagnosticTimeouts(
 	fallback DiagnosticProfileConfig,
 ) (timeout, pendingTimeout, startTimeout, imagePullGrace int64, err error) {
 	timeout = prof.TimeoutSeconds
-	if timeout <= 0 {
+	if timeout < 0 || timeout > 86400 {
+		return 0, 0, 0, 0, fmt.Errorf("invalid timeoutSeconds %d: must be between 0 and 86400", timeout)
+	}
+	if timeout == 0 {
 		timeout = fallback.TimeoutSeconds
 	}
 	pendingTimeout = prof.PendingTimeoutSeconds
@@ -911,6 +965,16 @@ func parseProfileExtraResources(raw map[string]string) (corev1.ResourceList, err
 		if key == "" || val == "" {
 			return nil, fmt.Errorf("empty extraResource key or value")
 		}
+		if errs := validation.IsQualifiedName(key); len(errs) > 0 {
+			return nil, fmt.Errorf("invalid extraResource key %q: %s", key, strings.Join(errs, "; "))
+		}
+		if !strings.Contains(key, "/") &&
+			corev1.ResourceName(key) != corev1.ResourceCPU &&
+			corev1.ResourceName(key) != corev1.ResourceMemory {
+			return nil, &SecurityPolicyError{
+				Message: fmt.Sprintf("extraResource %q must be an extended resource (containing '/') or ceiling-checked cpu/memory", key),
+			}
+		}
 		qty, err := resource.ParseQuantity(val)
 		if err != nil {
 			return nil, fmt.Errorf("invalid extraResource quantity for %q: %w", key, err)
@@ -930,6 +994,9 @@ func parseLegacyProfileThreshold(prof nhv1alpha1.DiagnosticProfile, fallback Dia
 		v, ok := ParseFloat(raw)
 		if !ok {
 			return 0, "", fmt.Errorf("invalid minMetricValue %q", prof.MinMetricValue)
+		}
+		if v < 0 {
+			return 0, "", fmt.Errorf("invalid minMetricValue %q: must be >= 0", prof.MinMetricValue)
 		}
 		minVal = v
 	}

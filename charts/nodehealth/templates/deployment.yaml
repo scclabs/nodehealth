@@ -161,7 +161,7 @@ spec:
             - --max-concurrent-drains={{ default 2 .Values.controller.drain.maxConcurrentDrains }}
             - --drain-timeout={{ default "30m" .Values.controller.drain.timeout }}
             - --drain-pre-grace-period={{ default "0s" .Values.controller.drain.preDrainGracePeriod }}
-            - --drain-skip-namespaces={{ default "kube-system,nodehealth-system" .Values.controller.drain.skipNamespaces }}
+            - --drain-skip-namespaces={{ ternary .Values.controller.drain.skipNamespaces "kube-system,nodehealth-system" (hasKey .Values.controller.drain "skipNamespaces") }}
             {{- end }}
             {{- if and .Values.controller.remediation .Values.controller.remediation.enabled }}
             - --enable-remediation=true
@@ -188,10 +188,10 @@ spec:
             - --reserved-taint-key={{ default "scclabs.dev/reserved-for" $fo.reservedTaintKey }}
             - --failover-reservation-ttl={{ default "10m" $fo.reservationTTL }}
             - --failover-victim-retention={{ default "10m" $fo.victimRetentionWindow }}
-            - --failover-target-resources={{ default "nvidia.com/gpu,amd.com/gpu,huawei.com/Ascend910" $fo.targetResources }}
-            - --failover-stable-owner-labels={{ default "training.scclabs.dev/task,jobset.sigs.k8s.io/jobset-name,leaderworkerset.sigs.k8s.io/name,ray.io/cluster,training.kubeflow.org/job-name" $fo.stableOwnerLabels }}
-            - --failover-match-node-labels={{ default "nvidia.com/gpu.product" $fo.matchNodeLabels }}
-            - --failover-topology-labels={{ default "topology.kubernetes.io/zone" $fo.topologyLabels }}
+            - --failover-target-resources={{ ternary $fo.targetResources "nvidia.com/gpu,amd.com/gpu,huawei.com/Ascend910" (hasKey $fo "targetResources") }}
+            - --failover-stable-owner-labels={{ ternary $fo.stableOwnerLabels "training.scclabs.dev/task,jobset.sigs.k8s.io/jobset-name,leaderworkerset.sigs.k8s.io/name,ray.io/cluster,training.kubeflow.org/job-name" (hasKey $fo "stableOwnerLabels") }}
+            - --failover-match-node-labels={{ ternary $fo.matchNodeLabels "nvidia.com/gpu.product" (hasKey $fo "matchNodeLabels") }}
+            - --failover-topology-labels={{ ternary $fo.topologyLabels "topology.kubernetes.io/zone" (hasKey $fo "topologyLabels") }}
             - --failover-allow-cross-topology={{ default false $fo.allowCrossTopologyFallback }}
             - --failover-standby-target-per-topology={{ default 0 $fo.standbyTargetPerTopology }}
             {{- if and (hasKey $fo "minWorkloadPriority") (ne ($fo.minWorkloadPriority | toString) "") }}
