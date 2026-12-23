@@ -512,7 +512,7 @@ func TestTieredRemediationLadderVerifyAndRMAEscalation(t *testing.T) {
 
 func TestGoldenPeerDiagnosticBorrowsStandbyAndCleansUp(t *testing.T) {
 	s := newEnhancementTestScheme(t)
-	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	gpuLabel := DefaultFailoverMatchNodeLabels()[0]
 	topoLabel := DefaultFailoverTopologyLabels()[0]
 
