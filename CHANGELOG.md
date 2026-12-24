@@ -3,6 +3,15 @@
 All notable changes to `nodehealth` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [v0.7.1] - 2026-12-24
+
+### Bug Fixes
+- **Failover Victim Annotation Guard** (#33): Skip writing `nodehealth.scclabs.dev/failover-victim` annotations during L3 escalation when `--enable-failover=false`.
+
+### Documentation & Maintenance
+- **CRD Security Flag Docs** (#35): Clarify controller security flags for `allowIPCLock` and `hostNetwork` in CRD reference and configuration docs.
+- **Tests & Image Labels** (#34): Avoid hardcoded date in golden peer lease test and add OCI source/description labels to `nodehealth-diag` Dockerfile.
+
 ## [v0.7.0] - 2026-12-23
 
 ### Highlights
