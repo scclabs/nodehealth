@@ -127,6 +127,8 @@ type managerConfig struct {
 	failoverWebhookCertName           string
 	failoverWebhookKeyName            string
 	webhookURL                        string
+	webhookURLFile                    string
+	webhookFormat                     string
 	webhookAllowHTTP                  bool
 	webhookAllowPrivateIPs            bool
 	webhookAllowProxy                 bool
@@ -149,6 +151,7 @@ type parsedConfig struct {
 	allowedImagePrefixes        []string
 	allowedHostPathPrefixes     []string
 	failoverMinWorkloadPriority *int32
+	webhookFormat               notify.Format
 }
 
 func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
@@ -347,6 +350,10 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 		"TLS private key filename inside --failover-webhook-cert-dir.")
 	fs.StringVar(&cfg.webhookURL, "webhook-url", "",
 		"Optional webhook endpoint URL for asynchronous quarantine and drain notifications.")
+	fs.StringVar(&cfg.webhookURLFile, "webhook-url-file", "",
+		"Optional file path containing the webhook endpoint URL (mutually exclusive with --webhook-url).")
+	fs.StringVar(&cfg.webhookFormat, "webhook-format", string(notify.FormatGeneric),
+		"Outbound webhook payload format: generic, feishu, dingtalk, wecom, or slack.")
 	fs.BoolVar(&cfg.webhookAllowHTTP, "webhook-allow-http", false,
 		"Allow plain HTTP webhook URLs (HTTPS is required by default).")
 	fs.BoolVar(&cfg.webhookAllowPrivateIPs, "webhook-allow-private-ips", false,
@@ -468,6 +475,14 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 		minWorkloadPrio = &p
 	}
 
+	if strings.TrimSpace(cfg.webhookURL) != "" && strings.TrimSpace(cfg.webhookURLFile) != "" {
+		return parsedConfig{}, fmt.Errorf("invalid flags: webhook-url and webhook-url-file are mutually exclusive")
+	}
+	whFormat, err := notify.ParseFormat(cfg.webhookFormat)
+	if err != nil {
+		return parsedConfig{}, fmt.Errorf("invalid flag webhook-format: %w", err)
+	}
+
 	return parsedConfig{
 		condRules:                   condRules,
 		poolSel:                     poolSel,
@@ -478,6 +493,7 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 		allowedImagePrefixes:        allowedPrefixes,
 		allowedHostPathPrefixes:     allowedHostPathPrefixes,
 		failoverMinWorkloadPriority: minWorkloadPrio,
+		webhookFormat:               whFormat,
 	}, nil
 }
 

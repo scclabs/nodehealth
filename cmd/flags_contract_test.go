@@ -472,6 +472,22 @@ func TestFailoverFlagValidation(t *testing.T) {
 	if _, err := validateAndParseConfig(exceedMem); err == nil {
 		t.Fatal("expected error when diagnostic-memory-limit exceeds diagnostic-max-memory-limit")
 	}
+	badWhFmt := cfg
+	badWhFmt.webhookFormat = "invalid-im"
+	if _, err := validateAndParseConfig(badWhFmt); err == nil {
+		t.Fatal("expected error for unsupported webhook-format")
+	}
+	conflictWhURL := cfg
+	conflictWhURL.webhookURL = "https://hooks.example.com/events"
+	conflictWhURL.webhookURLFile = "/etc/nodehealth/webhook-url/url"
+	if _, err := validateAndParseConfig(conflictWhURL); err == nil {
+		t.Fatal("expected error when both webhook-url and webhook-url-file are set")
+	}
+	feishuCfg := cfg
+	feishuCfg.webhookFormat = "feishu"
+	if parsed, err := validateAndParseConfig(feishuCfg); err != nil || parsed.webhookFormat != "feishu" {
+		t.Fatalf("expected webhook-format=feishu parsed cleanly, got (%v, %v)", parsed.webhookFormat, err)
+	}
 }
 
 func extractContainerArgsBlock(content string) string {
