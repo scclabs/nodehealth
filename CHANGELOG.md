@@ -3,6 +3,15 @@
 All notable changes to `nodehealth` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [v0.7.2] - 2026-12-25
+
+### Features
+- **Built-in IM Webhook Adapters (`--webhook-format` / `controller.webhook.format`)**: Added zero-dependency payload adapters for `generic` (default native `EventPayload` JSON), `feishu` (interactive color-coded cards with `timestamp`+`sign` HMAC-SHA256 signing), `dingtalk` (Markdown with query-string signing), `wecom` (Markdown with UTF-8-safe 4096-byte truncation), and `slack` (color-coded attachments). Feishu/DingTalk/WeCom adapters validate response business codes to catch HTTP 200 false-success responses and mark rate-limit codes as retryable.
+- **Webhook URL Secret Mounting (`--webhook-url-file` / `controller.webhook.urlSecretName`)**: Webhook endpoint URLs (including IM bot tokens) can be mounted from a read-only Kubernetes Secret with hot reload, validated against HTTPS/SSRF rules on rotation with automatic fallback to the previous endpoint, and redacted in logs for known IM bot path tokens.
+
+### Documentation & Maintenance
+- Updated configuration, security, and Helm chart documentation for the new webhook format and URL secret options.
+
 ## [v0.7.1] - 2026-12-24
 
 ### Bug Fixes
