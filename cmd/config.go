@@ -295,9 +295,9 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 			"nodes (security ceiling for policies).")
 	fs.BoolVar(&cfg.enableEventBridge, "enable-event-bridge", true,
 		"Enable the SuspectedNodeFault Kubernetes Event bridge that translates Warning Events into Suspected NodeReports.")
-	fs.StringVar(&cfg.eventBridgeAllowedControllers, "event-bridge-allowed-controllers", "",
-		"Optional comma-separated allowlist of Event reportingController values admitted by the event bridge "+
-			"(empty allows any).")
+	fs.StringVar(&cfg.eventBridgeAllowedControllers, "event-bridge-allowed-controllers", "training,training-enhancer",
+		"Comma-separated allowlist of Event reportingController values admitted by the event bridge "+
+			"(default training,training-enhancer; empty allows any).")
 	fs.StringVar(&cfg.eventBridgeAllowedKinds, "event-bridge-allowed-kinds", "",
 		"Optional comma-separated allowlist of Event regarding.kind values admitted by the event bridge (empty allows any).")
 	fs.StringVar(&cfg.eventBridgeAllowedNamespaces, "event-bridge-allowed-namespaces", "",

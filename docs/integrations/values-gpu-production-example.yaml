@@ -74,8 +74,8 @@ controller:
   eventBridge:
     enabled: true
     maxAge: "30m"
-    # Optional allowlists for multi-tenant clusters:
-    # allowedControllers: "training"
+    # Optional allowlists for multi-tenant clusters (default allowedControllers is "training,training-enhancer"):
+    # allowedControllers: "training,training-enhancer"
     # allowedKinds: "TrainTask,Pod"
     # allowedNamespaces: "ml-prod"
 
