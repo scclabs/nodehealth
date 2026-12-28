@@ -196,7 +196,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.drain.skipNamespaces` | `"kube-system,nodehealth-system"` | 驱逐时跳过的命名空间列表 |
 | `controller.remediation.enabled` | `false` | 是否启用解耦式分级自愈编排控制器（作为全局安全上限，开启后才允许策略启用 `spec.remediation.enabled=true`） |
 | `controller.eventBridge.enabled` | `true` | 是否启用 `SuspectedNodeFault` K8s Warning Event 桥接器（自动翻译为 `Suspected` `NodeReport`；关闭时不授予 `events.k8s.io/events` 的 `get/list/watch` 权限） |
-| `controller.eventBridge.allowedControllers` | `""` | 可选允许接入的 Event `reportingController` 白名单（逗号分隔，如 `"training"`，留空不限制） |
+| `controller.eventBridge.allowedControllers` | `"training,training-enhancer"` | 允许接入的 Event `reportingController` 白名单（逗号分隔，默认仅 `training` 与 `training-enhancer`，留空不限制） |
 | `controller.eventBridge.allowedKinds` | `""` | 可选允许接入的 Event `regarding.kind` 白名单（逗号分隔，如 `"TrainTask,Pod"`，留空不限制） |
 | `controller.eventBridge.allowedNamespaces` | `""` | 可选允许接入的 Event / `regarding` 命名空间白名单（逗号分隔，留空不限制） |
 | `controller.eventBridge.maxAge` | `"30m"` | 事件桥接器接纳的历史 Event 最大年龄（`"0"` 关闭时间过滤） |

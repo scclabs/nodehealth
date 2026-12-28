@@ -137,7 +137,7 @@ controller:
     enabled: false
   eventBridge:
     enabled: true
-    allowedControllers: ""
+    allowedControllers: "training,training-enhancer"
     allowedKinds: ""
     allowedNamespaces: ""
     maxAge: "30m"

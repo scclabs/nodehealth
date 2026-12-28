@@ -310,6 +310,14 @@ func TestEventBridgeFlagValidation(t *testing.T) {
 	if _, err := validateAndParseConfig(goodBridgeCfg); err != nil {
 		t.Fatalf("expected validateAndParseConfig to accept valid event-bridge-allowed-namespaces, got: %v", err)
 	}
+	if cfg.eventBridgeAllowedControllers != "training,training-enhancer" {
+		t.Fatalf("default event-bridge-allowed-controllers = %q, want training,training-enhancer",
+			cfg.eventBridgeAllowedControllers)
+	}
+	got := splitList(cfg.eventBridgeAllowedControllers)
+	if len(got) != 2 || got[0] != "training" || got[1] != "training-enhancer" {
+		t.Fatalf("splitList(default allowed controllers) = %v, want [training training-enhancer]", got)
+	}
 }
 
 func TestBuildManagerOptionsScopedPodCacheAndLeaderID(t *testing.T) {
