@@ -175,7 +175,7 @@ Standby Failover（`controller.failover.enabled=true`）面向按任务计费的
 
 - **默认订阅事件**：`NodeQuarantined`、`QuarantineBlockedByBudget`、`DomainFaultDetected`、`DiagnosticFailed`、`DiagnosticInconclusive`、`NodeDrainPending`、`NodeDrained`、`NodeDrainTimeout`、`NodeRecovered`（涵盖 L1 条件自愈、L3 `Verify` 复检通过及 L3 疑似压测通过解除 `node-suspected` 污点）、`NodeFlappingDetected`、`StandbyUnavailable`、`NodeRemediationRequested`、`NodeRepairRequired`（可通过 `controller.webhook.events` 自定义过滤，另可选订阅 `NodeSuspected`）。
 - **请求头与鉴权**：`Content-Type: application/json`、`X-NodeHealth-Event: <event>`；配置签名密钥时附加 `X-NodeHealth-Signature: sha256=<hex>`；配置 `--webhook-auth-header-file`（`controller.webhook.authHeaderSecretName`）时热加载并附加 `Authorization` 请求头。
-- **载荷字段**：包含 `cluster`（由 `controller.clusterName` 填充）、`policy`（所属节点池策略名）、`node`、`layer`、`reason`、`report`、`metric`（兼容主指标）、`metrics`（完整多指标列表）、`message`。如需对接飞书/企微/Slack/PagerDuty，建议通过外部轻量 Webhook Adapter 转换报文格式，保持控制器与 IM 厂商协议解耦。
+- **载荷字段**：包含 `cluster`（由 `controller.clusterName` 填充）、`policy`（所属节点池策略名）、`node`、`layer`、`reason`、`report`、`metric`（兼容主指标）、`metrics`（完整多指标列表）、`message`。如需对接飞书/企微/Slack/PagerDuty，建议通过外部轻量 Webhook Adapter 转换报文格式，保持控制器与 IM 厂商协议解耦；仓库内置了企业微信/飞书适配器示例（含 Kubernetes 清单与部署步骤），见 [docs/integrations/webhook-adapter](integrations/webhook-adapter/README.md)。
 
 Webhook 的 HTTPS 强制校验与 SSRF IP 阻断机制见 [安全与隔离架构](security.md#webhook-ssrf-防护与凭据安全)。
 

@@ -223,7 +223,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.failover.webhook.certManager.enabled` | `false` | 是否使用 `cert-manager` 签发并自动注入 Webhook CA（关闭且 `secretName` 留空时由 Helm `genCA` 生成自签证书） |
 | `controller.failover.webhook.certManager.issuerRef.name` | `"selfsigned-cluster-issuer"` | `cert-manager` Issuer / ClusterIssuer 名称 |
 | `controller.failover.webhook.certManager.issuerRef.kind` | `"ClusterIssuer"` | `cert-manager` Issuer 类型 |
-| `controller.webhook.url` | `""` | 外部告警 Webhook URL（默认要求 `https://`） |
+| `controller.webhook.url` | `""` | 外部告警 Webhook URL（默认要求 `https://`；企业微信/飞书对接示例见 [docs/integrations/webhook-adapter](../../docs/integrations/webhook-adapter/README.md)） |
 | `controller.webhook.allowHTTP` | `false` | 是否放行明文 `http://` Webhook |
 | `controller.webhook.allowPrivateIPs` | `false` | 是否放行私网/回环/CGNAT IP（链路本地、广播、NAT64 与多云元数据 IP 始终阻断） |
 | `controller.webhook.allowProxy` | `false` | 是否允许 Webhook 出站请求读取 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量代理（默认关闭以防绕过拨号层 SSRF IP 校验） |

@@ -1,0 +1,134 @@
+# External Webhook Adapter for nodehealth -> WeCom / Feishu group bots.
+# Prerequisites (see README.md):
+#   kubectl -n nodehealth-system create secret generic nodehealth-webhook-hmac --from-literal=secret="$(openssl rand -hex 32)"
+#   kubectl -n nodehealth-system create secret generic nodehealth-im-webhook \
+#     --from-literal=wecom-webhook-url='https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<KEY>' \
+#     --from-literal=feishu-webhook-url='https://open.feishu.cn/open-apis/bot/v2/hook/<TOKEN>' \
+#     --from-literal=feishu-sign-secret='<SECRET>'
+# Replace unused channels with empty strings instead of deleting the keys.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nodehealth-webhook-adapter
+  namespace: nodehealth-system
+  labels:
+    app.kubernetes.io/name: nodehealth-webhook-adapter
+    app.kubernetes.io/component: alert-adapter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nodehealth-webhook-adapter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nodehealth-webhook-adapter
+        app.kubernetes.io/component: alert-adapter
+    spec:
+      # Required while the ghcr.io package is private (see README.md).
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: webhook-adapter
+          # See README.md for the build/push command.
+          image: ghcr.io/scclabs/nodehealth-webhook-adapter:dev
+          imagePullPolicy: Always
+          args:
+            - -listen=:8080
+            - -wecom-webhook-file=/etc/nodehealth-im/wecom-webhook-url
+            - -feishu-webhook-file=/etc/nodehealth-im/feishu-webhook-url
+            - -feishu-sign-secret-file=/etc/nodehealth-im/feishu-sign-secret
+            - -verify-secret-file=/etc/nodehealth-webhook-hmac/secret
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: im-webhook
+              mountPath: /etc/nodehealth-im
+              readOnly: true
+            - name: nodehealth-hmac
+              mountPath: /etc/nodehealth-webhook-hmac
+              readOnly: true
+      volumes:
+        - name: im-webhook
+          secret:
+            secretName: nodehealth-im-webhook
+        - name: nodehealth-hmac
+          secret:
+            secretName: nodehealth-webhook-hmac
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nodehealth-webhook-adapter
+  namespace: nodehealth-system
+  labels:
+    app.kubernetes.io/name: nodehealth-webhook-adapter
+    app.kubernetes.io/component: alert-adapter
+spec:
+  selector:
+    app.kubernetes.io/name: nodehealth-webhook-adapter
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nodehealth-webhook-adapter
+  namespace: nodehealth-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nodehealth-webhook-adapter
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nodehealth
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # DNS is allowed by port without a namespaceSelector: with Cilium running in
+    # kube-proxy mode the policy sees the CoreDNS ClusterIP, which cannot be
+    # matched by a namespaceSelector.
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 443
