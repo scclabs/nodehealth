@@ -226,7 +226,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.webhook.url` | `""` | 外部告警 Webhook URL（默认要求 `https://`；与 `urlSecretName` 互斥） |
 | `controller.webhook.urlSecretName` | `""` | 可选保存 Webhook URL 的 Secret 名称（只读挂载并支持热轮换，避免飞书/企微/钉钉/Slack 机器人 Token 暴露于容器启动参数；与 `url` 互斥） |
 | `controller.webhook.urlSecretKey` | `"url"` | `urlSecretName` Secret 中保存 Webhook URL 的键名 |
-| `controller.webhook.format` | `"generic"` | Webhook 报文格式适配器：`generic`（标准 JSON）、`feishu`（飞书交互卡片）、`dingtalk`（钉钉 Markdown）、`wecom`（企业微信 Markdown）或 `slack`（Slack / Mattermost 附件） |
+| `controller.webhook.format` | `"generic"` | Webhook 报文格式适配器：`generic`（标准 JSON）、`feishu`（飞书交互卡片）、`dingtalk`（钉钉 Markdown）、`wecom`（企业微信 Markdown）或 `slack`（Slack / Mattermost 附件）；另提供独立外部 Adapter 示例，见 [docs/integrations/webhook-adapter](../../docs/integrations/webhook-adapter/README.md) |
 | `controller.webhook.allowHTTP` | `false` | 是否放行明文 `http://` Webhook |
 | `controller.webhook.allowPrivateIPs` | `false` | 是否放行私网/回环/CGNAT IP（链路本地、广播、NAT64 与多云元数据 IP 始终阻断） |
 | `controller.webhook.allowProxy` | `false` | 是否允许 Webhook 出站请求读取 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量代理（默认关闭以防绕过拨号层 SSRF IP 校验） |

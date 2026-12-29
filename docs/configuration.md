@@ -181,6 +181,7 @@ Standby Failover（`controller.failover.enabled=true`）面向按任务计费的
   - `slack`：原生直推 Slack / Mattermost Incoming Webhook 分级配色附件消息。
 - **默认订阅事件**：`NodeQuarantined`、`QuarantineBlockedByBudget`、`DomainFaultDetected`、`DiagnosticFailed`、`DiagnosticInconclusive`、`NodeDrainPending`、`NodeDrained`、`NodeDrainTimeout`、`NodeRecovered`（涵盖 L1 条件自愈、L3 `Verify` 复检通过及 L3 疑似压测通过解除 `node-suspected` 污点）、`NodeFlappingDetected`、`StandbyUnavailable`、`NodeRemediationRequested`、`NodeRepairRequired`（可通过 `controller.webhook.events` 自定义过滤，另可选订阅 `NodeSuspected`）。
 - **请求头与鉴权**：`Content-Type: application/json`、`X-NodeHealth-Event: <event>`；在 `generic`/`wecom`/`slack` 模式下配置签名密钥时附加 `X-NodeHealth-Signature: sha256=<hex>`；配置 `--webhook-auth-header-file`（`controller.webhook.authHeaderSecretName`）时热加载并附加 `Authorization` 请求头。
+- **外部 Adapter（可选）**：若需要在控制器之外统一做多渠道路由、按目标去重或跨副本聚合，可使用仓库内置的独立 Adapter 示例（企业微信/飞书，含 Kubernetes 清单与部署步骤），见 [docs/integrations/webhook-adapter](integrations/webhook-adapter/README.md)。
 
 Webhook 的 HTTPS 强制校验与 SSRF IP 阻断机制见 [安全与隔离架构](security.md#webhook-ssrf-防护与凭据安全)。
 
