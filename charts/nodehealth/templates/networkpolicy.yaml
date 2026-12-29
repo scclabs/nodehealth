@@ -60,7 +60,7 @@ spec:
         - protocol: TCP
           port: {{ . }}
         {{- end }}
-    {{- if or (and .Values.controller.webhook .Values.controller.webhook.url) .Values.networkPolicy.webhookCIDRs }}
+    {{- if or (and .Values.controller.webhook (or .Values.controller.webhook.url .Values.controller.webhook.urlSecretName)) .Values.networkPolicy.webhookCIDRs }}
     {{- $webhookPorts := .Values.networkPolicy.webhookPorts | default (list 443) }}
     {{- if .Values.networkPolicy.webhookCIDRs }}
     - to:

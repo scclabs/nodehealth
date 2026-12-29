@@ -48,7 +48,7 @@ Helm Chart 默认创建的权限严格区分集群级与命名空间级作用域
 
 - **强制 HTTPS 与禁止重定向**：默认仅接受 `https://` 目标地址（除非显式开启 `--webhook-allow-http`），并始终禁用 HTTP 3xx 重定向跟踪。
 - **拨号层全范围 IP 校验与禁用隐式代理（防 SSRF / DNS Rebinding）**：Webhook 客户端默认禁用 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量代理（仅在显式配置 `--webhook-allow-proxy=true` / `controller.webhook.allowProxy=true` 时开启），启动期即对 IP 字面量目标执行快速校验，且所有出站连接直达 `net.Dialer.Control` 阶段对解析后的真实目标 IP 执行拦截：默认阻断回环、RFC1918/ULA 私网与 CGNAT（`100.64.0.0/10`）；链路本地（`169.254.0.0/16`、`fe80::/10`）、多云元数据（含 `169.254.169.254`、阿里云 `100.100.100.200`、AWS IPv6 `fd00:ec2::254`）、NAT64（`64:ff9b::/96`、`64:ff9b:1::/48`）、6to4（`2002::/16`）、Teredo（`2001::/32`）、未指定（`0.0.0.0/8`、`::/128`）、广播/保留/文档测试段及组播地址**无论是否启用 `--webhook-allow-private-ips` 均始终阻断**。
-- **签名与鉴权凭据保护**：HMAC-SHA256 签名密钥与可选 `Authorization` 鉴权头均通过 Kubernetes Secret 以只读卷挂载（不通过环境变量或命令行参数传递），读取受 `64 KiB` 上限与 CRLF 注入校验保护，通过比对修改时间、文件大小与符号链接目标路径实现可靠热轮换；日志中自动剔除 Webhook URL 中的凭据信息、查询参数与片段。
+- **签名、URL 与鉴权凭据保护**：Webhook URL（`--webhook-url-file` / `controller.webhook.urlSecretName`）、HMAC-SHA256 签名密钥与可选 `Authorization` 鉴权头均支持通过 Kubernetes Secret 以只读卷挂载（避免将含 IM 机器人 Token 的 URL 暴露在环境变量或命令行参数中），读取受 `64 KiB` 上限与 CRLF 注入校验保护，通过比对修改时间、文件大小与符号链接目标路径实现可靠热轮换；日志中自动剔除 Webhook URL 中的凭据信息、查询参数、片段以及飞书/Slack 等 IM 机器人路径 Token。
 
 ---
 

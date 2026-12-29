@@ -67,12 +67,16 @@ func init() {
 	utilruntime.Must(nhv1alpha1.AddToScheme(scheme))
 }
 
-func buildNotifier(cfg managerConfig) (notify.Notifier, *notify.WebhookNotifier) {
-	if strings.TrimSpace(cfg.webhookURL) == "" {
+func buildNotifier(cfg managerConfig, whFormat notify.Format) (notify.Notifier, *notify.WebhookNotifier) {
+	rawURL := strings.TrimSpace(cfg.webhookURL)
+	rawURLFile := strings.TrimSpace(cfg.webhookURLFile)
+	if rawURL == "" && rawURLFile == "" {
 		return notify.NoopNotifier{}, nil
 	}
 	webhookNotifier, err := notify.NewWebhookNotifier(notify.WebhookConfig{
-		URL:             strings.TrimSpace(cfg.webhookURL),
+		URL:             rawURL,
+		URLFile:         rawURLFile,
+		Format:          whFormat,
 		AllowHTTP:       cfg.webhookAllowHTTP,
 		AllowPrivateIPs: cfg.webhookAllowPrivateIPs,
 		AllowProxy:      cfg.webhookAllowProxy,
@@ -89,7 +93,11 @@ func buildNotifier(cfg managerConfig) (notify.Notifier, *notify.WebhookNotifier)
 		},
 	})
 	if err != nil {
-		setupLog.Error(err, "Invalid webhook configuration", "flag", "webhook-url")
+		flagName := "webhook-url"
+		if rawURLFile != "" {
+			flagName = "webhook-url-file"
+		}
+		setupLog.Error(err, "Invalid webhook configuration", "flag", flagName)
 		os.Exit(1)
 	}
 	return webhookNotifier, webhookNotifier
@@ -486,7 +494,7 @@ func main() {
 		setupLog.Error(err, "Invalid manager configuration")
 		os.Exit(1)
 	}
-	notifier, webhookNotifier := buildNotifier(cfg)
+	notifier, webhookNotifier := buildNotifier(cfg, parsed.webhookFormat)
 
 	restCfg := ctrl.GetConfigOrDie()
 	restCfg.QPS = float32(cfg.kubeAPIQPS)

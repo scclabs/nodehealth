@@ -24,7 +24,6 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -195,7 +194,17 @@ func (NoopNotifier) Notify(EventPayload) {}
 // WebhookConfig configures a WebhookNotifier.
 type WebhookConfig struct {
 	// URL is the target webhook endpoint. Must use https:// unless AllowHTTP is true.
+	// Mutually exclusive with URLFile.
 	URL string
+
+	// URLFile is an optional path to a file containing the target webhook URL
+	// (e.g. a mounted Secret so IM bot tokens are not exposed in container args),
+	// hot-reloaded on file updates. Mutually exclusive with URL.
+	URLFile string
+
+	// Format selects the outbound payload wire format ("generic" default, "feishu",
+	// "dingtalk", "wecom", or "slack").
+	Format Format
 
 	// AllowHTTP permits plain http:// webhook URLs (for in-cluster or local testing).
 	AllowHTTP bool
@@ -340,6 +349,11 @@ func (r *reloadingSecret) current(logger logr.Logger, endpoint string) []byte {
 // via a bounded queue, exponential backoff retries, and a consecutive-failure circuit breaker.
 type WebhookNotifier struct {
 	endpoint                string
+	endpointSecret          *reloadingSecret
+	allowHTTP               bool
+	allowPrivateIPs         bool
+	allowProxy              bool
+	adapter                 Adapter
 	signingSecret           *reloadingSecret
 	authHeader              *reloadingSecret
 	events                  map[string]struct{}
@@ -380,7 +394,25 @@ func (w *WebhookNotifier) WebhookCircuitOpen() bool {
 
 // NewWebhookNotifier validates cfg and constructs a WebhookNotifier ready to be started.
 func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
-	if err := validateWebhookURL(cfg.URL, cfg.AllowHTTP, cfg.AllowPrivateIPs, cfg.AllowProxy); err != nil {
+	rawURL := strings.TrimSpace(cfg.URL)
+	rawURLFile := strings.TrimSpace(cfg.URLFile)
+	if rawURL != "" && rawURLFile != "" {
+		return nil, errors.New("webhook URL and URLFile are mutually exclusive")
+	}
+
+	adapter, err := NewAdapter(cfg.Format)
+	if err != nil {
+		return nil, err
+	}
+
+	endpointSecret, err := newReloadingSecret(rawURLFile, "url")
+	if err != nil {
+		return nil, err
+	}
+	if endpointSecret != nil {
+		rawURL = string(endpointSecret.value)
+	}
+	if err := validateWebhookURL(rawURL, cfg.AllowHTTP, cfg.AllowPrivateIPs, cfg.AllowProxy); err != nil {
 		return nil, err
 	}
 
@@ -441,7 +473,12 @@ func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
 	httpClient := buildHTTPClient(cfg.HTTPClient, timeout, cfg.AllowPrivateIPs, cfg.AllowProxy)
 
 	return &WebhookNotifier{
-		endpoint:                cfg.URL,
+		endpoint:                rawURL,
+		endpointSecret:          endpointSecret,
+		allowHTTP:               cfg.AllowHTTP,
+		allowPrivateIPs:         cfg.AllowPrivateIPs,
+		allowProxy:              cfg.AllowProxy,
+		adapter:                 adapter,
 		signingSecret:           signingSecret,
 		authHeader:              authHeader,
 		events:                  buildEventSet(cfg.Events),
@@ -551,6 +588,24 @@ func ComputeSignature(body, secret []byte) string {
 	return SignaturePrefix + hex.EncodeToString(mac.Sum(nil))
 }
 
+func (w *WebhookNotifier) currentEndpoint() string {
+	if w.endpointSecret == nil {
+		return w.endpoint
+	}
+	candidate := strings.TrimSpace(string(w.endpointSecret.current(w.logger, w.endpoint)))
+	if candidate == "" || candidate == w.endpoint {
+		return w.endpoint
+	}
+	if err := validateWebhookURL(candidate, w.allowHTTP, w.allowPrivateIPs, w.allowProxy); err != nil {
+		w.logger.Error(err, "Rejected rotated webhook URL file, keeping previous endpoint",
+			"endpoint", SanitizeURLForLog(w.endpoint),
+		)
+		return w.endpoint
+	}
+	w.endpoint = candidate
+	return w.endpoint
+}
+
 func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayload, maxAttempts int) {
 	now := w.now()
 	halfOpen := false
@@ -568,9 +623,12 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 		halfOpen = true
 	}
 
-	body, err := json.Marshal(payload)
+	endpoint := w.currentEndpoint()
+	secret := w.signingSecret.current(w.logger, endpoint)
+	prepared, err := w.adapter.BuildRequest(endpoint, payload, secret, now)
 	if err != nil {
-		w.logger.Error(err, "Failed to marshal webhook event payload",
+		w.logger.Error(err, "Failed to build webhook request payload",
+			"format", w.adapter.Format(),
 			"event", payload.Event,
 			"node", payload.Node,
 		)
@@ -583,7 +641,7 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 		attempts = 1
 	}
 
-	err = w.deliverWithRetry(ctx, payload.Event, body, attempts)
+	err = w.deliverWithRetry(ctx, payload.Event, prepared, attempts)
 	if err == nil {
 		if halfOpen {
 			w.logger.Info("Closed webhook circuit breaker after successful delivery",
@@ -634,12 +692,17 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 	w.recordSent(payload.Event, ResultFailed)
 }
 
-func (w *WebhookNotifier) deliverWithRetry(ctx context.Context, event string, body []byte, maxAttempts int) error {
+func (w *WebhookNotifier) deliverWithRetry(
+	ctx context.Context,
+	event string,
+	prepared PreparedRequest,
+	maxAttempts int,
+) error {
 	var lastErr error
 	backoff := w.initialBackoff
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		retryable, err := w.sendOnce(ctx, event, body)
+		retryable, err := w.sendOnce(ctx, event, prepared)
 		if err == nil {
 			return nil
 		}
@@ -661,18 +724,22 @@ func (w *WebhookNotifier) deliverWithRetry(ctx context.Context, event string, bo
 	return lastErr
 }
 
-func (w *WebhookNotifier) sendOnce(ctx context.Context, event string, body []byte) (retryable bool, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.endpoint, bytes.NewReader(body))
+func (w *WebhookNotifier) sendOnce(
+	ctx context.Context,
+	event string,
+	prepared PreparedRequest,
+) (retryable bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, prepared.URL, bytes.NewReader(prepared.Body))
 	if err != nil {
 		return false, fmt.Errorf("build webhook request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "nodehealth-controller/"+DefaultPayloadVersion)
 	req.Header.Set(EventHeader, event)
-	if secret := w.signingSecret.current(w.logger, w.endpoint); len(secret) > 0 {
-		req.Header.Set(SignatureHeader, ComputeSignature(body, secret))
+	for k, v := range prepared.Headers {
+		req.Header.Set(k, v)
 	}
-	if auth := w.authHeader.current(w.logger, w.endpoint); len(auth) > 0 {
+	if auth := w.authHeader.current(w.logger, prepared.URL); len(auth) > 0 {
 		req.Header.Set("Authorization", string(auth))
 	}
 
@@ -691,23 +758,10 @@ func (w *WebhookNotifier) sendOnce(ctx context.Context, event string, body []byt
 		}
 		return true, fmt.Errorf("send webhook request: %w", err)
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrainBytes))
-		_ = resp.Body.Close()
-	}()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseDrainBytes))
+	_ = resp.Body.Close()
 
-	switch {
-	case resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices:
-		return false, nil
-	case resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest:
-		return false, fmt.Errorf("webhook redirect rejected with status %d", resp.StatusCode)
-	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout:
-		return true, fmt.Errorf("webhook returned retryable status %d", resp.StatusCode)
-	case resp.StatusCode >= http.StatusInternalServerError:
-		return true, fmt.Errorf("webhook returned server error status %d", resp.StatusCode)
-	default:
-		return false, fmt.Errorf("webhook returned client error status %d", resp.StatusCode)
-	}
+	return w.adapter.CheckResponse(resp.StatusCode, respBody)
 }
 
 func (w *WebhookNotifier) recordSent(event, result string) {
@@ -752,8 +806,15 @@ func validateWebhookURL(rawURL string, allowHTTP, allowPrivateIPs, allowProxy bo
 	return nil
 }
 
-// SanitizeURLForLog strips userinfo, query parameters, and fragments from a URL
-// so credentials or tokens embedded in webhook URLs are never written to logs.
+var secretWebhookPathPrefixes = []string{
+	"/open-apis/bot/v2/hook/",
+	"/services/",
+	"/api/webhooks/",
+}
+
+// SanitizeURLForLog strips userinfo, query parameters, fragments, and known IM
+// bot path tokens from a URL so credentials embedded in webhook URLs are never
+// written to logs.
 func SanitizeURLForLog(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -764,6 +825,13 @@ func SanitizeURLForLog(rawURL string) string {
 	parsed.Fragment = ""
 	parsed.RawFragment = ""
 	parsed.ForceQuery = false
+	for _, prefix := range secretWebhookPathPrefixes {
+		if strings.HasPrefix(parsed.Path, prefix) && len(parsed.Path) > len(prefix) {
+			parsed.Path = prefix + "REDACTED"
+			parsed.RawPath = ""
+			break
+		}
+	}
 	return parsed.String()
 }
 
@@ -790,7 +858,7 @@ func loadSecretFile(path, kind string) ([]byte, time.Time, int64, string, error)
 	if len(trimmed) == 0 {
 		return nil, time.Time{}, 0, "", fmt.Errorf("webhook %s file %q is empty", kind, path)
 	}
-	if kind == "auth-header" && bytes.ContainsAny(trimmed, "\r\n") {
+	if (kind == "auth-header" || kind == "url") && bytes.ContainsAny(trimmed, "\r\n") {
 		return nil, time.Time{}, 0, "", fmt.Errorf("webhook %s file %q must not contain newline characters", kind, path)
 	}
 	return trimmed, info.ModTime(), info.Size(), resolved, nil

@@ -170,6 +170,9 @@ controller:
           kind: ClusterIssuer
   webhook:
     url: ""
+    urlSecretName: ""
+    urlSecretKey: "url"
+    format: "generic"
     allowHTTP: false
     allowPrivateIPs: false
     allowProxy: false

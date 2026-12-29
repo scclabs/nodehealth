@@ -100,6 +100,11 @@ helm-lint: ## Lint and render the Helm chart (default and full-feature configura
 		--set metrics.serviceMonitor.enabled=true \
 		--set metrics.prometheusRule.enabled=true >/dev/null
 	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
+		--set controller.webhook.urlSecretName="feishu-url-secret" \
+		--set controller.webhook.format="feishu" \
+		--set controller.webhook.secretName="feishu-sign-secret" \
+		--set networkPolicy.enabled=true >/dev/null
+	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
 		-f docs/integrations/values-quickstart-dryrun-example.yaml >/dev/null
 	helm template nodehealth $(CHART_DIR) --namespace nodehealth-system \
 		-f docs/integrations/values-gpu-production-example.yaml >/dev/null

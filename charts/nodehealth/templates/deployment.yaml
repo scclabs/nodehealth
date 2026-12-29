@@ -202,20 +202,30 @@ spec:
             - --failover-webhook-cert-dir={{ default "/tmp/k8s-webhook-server/serving-certs" $fowh.certDir }}
             - --failover-webhook-cert-name={{ default "tls.crt" $fowh.certName }}
             - --failover-webhook-key-name={{ default "tls.key" $fowh.keyName }}
-            {{- if and .Values.controller.webhook .Values.controller.webhook.url }}
-            - {{ printf "--webhook-url=%s" .Values.controller.webhook.url | quote }}
-            - --webhook-allow-http={{ default false .Values.controller.webhook.allowHTTP }}
-            - --webhook-allow-private-ips={{ default false .Values.controller.webhook.allowPrivateIPs }}
-            - --webhook-allow-proxy={{ default false .Values.controller.webhook.allowProxy }}
-            - --webhook-timeout={{ default "5s" .Values.controller.webhook.timeout }}
-            {{- if .Values.controller.webhook.events }}
-            - --webhook-events={{ .Values.controller.webhook.events }}
+            {{- $wh := .Values.controller.webhook | default dict }}
+            {{- if and $wh.url $wh.urlSecretName }}
+            {{- fail "controller.webhook.url and controller.webhook.urlSecretName are mutually exclusive" }}
             {{- end }}
-            {{- if .Values.controller.webhook.secretName }}
-            - --webhook-secret-file=/etc/nodehealth/webhook/{{ default "secret" .Values.controller.webhook.secretKey }}
+            {{- $whEnabled := or (ne ($wh.url | default "") "") (ne ($wh.urlSecretName | default "") "") }}
+            {{- if $whEnabled }}
+            {{- if $wh.url }}
+            - {{ printf "--webhook-url=%s" $wh.url | quote }}
+            {{- else }}
+            - --webhook-url-file=/etc/nodehealth/webhook-url/{{ default "url" $wh.urlSecretKey }}
             {{- end }}
-            {{- if .Values.controller.webhook.authHeaderSecretName }}
-            - --webhook-auth-header-file=/etc/nodehealth/webhook-auth/{{ default "authorization" .Values.controller.webhook.authHeaderSecretKey }}
+            - --webhook-format={{ default "generic" $wh.format }}
+            - --webhook-allow-http={{ default false $wh.allowHTTP }}
+            - --webhook-allow-private-ips={{ default false $wh.allowPrivateIPs }}
+            - --webhook-allow-proxy={{ default false $wh.allowProxy }}
+            - --webhook-timeout={{ default "5s" $wh.timeout }}
+            {{- if $wh.events }}
+            - --webhook-events={{ $wh.events }}
+            {{- end }}
+            {{- if $wh.secretName }}
+            - --webhook-secret-file=/etc/nodehealth/webhook/{{ default "secret" $wh.secretKey }}
+            {{- end }}
+            {{- if $wh.authHeaderSecretName }}
+            - --webhook-auth-header-file=/etc/nodehealth/webhook-auth/{{ default "authorization" $wh.authHeaderSecretKey }}
             {{- end }}
             {{- end }}
           ports:
@@ -242,12 +252,17 @@ spec:
               mountPath: /etc/nodehealth/metrics-certs
               readOnly: true
             {{- end }}
-            {{- if and .Values.controller.webhook .Values.controller.webhook.url .Values.controller.webhook.secretName }}
+            {{- if and $whEnabled $wh.urlSecretName }}
+            - name: webhook-url-secret
+              mountPath: /etc/nodehealth/webhook-url
+              readOnly: true
+            {{- end }}
+            {{- if and $whEnabled $wh.secretName }}
             - name: webhook-secret
               mountPath: /etc/nodehealth/webhook
               readOnly: true
             {{- end }}
-            {{- if and .Values.controller.webhook .Values.controller.webhook.url .Values.controller.webhook.authHeaderSecretName }}
+            {{- if and $whEnabled $wh.authHeaderSecretName }}
             - name: webhook-auth-secret
               mountPath: /etc/nodehealth/webhook-auth
               readOnly: true
@@ -286,15 +301,20 @@ spec:
           secret:
             secretName: {{ .Values.metrics.tls.secretName }}
         {{- end }}
-        {{- if and .Values.controller.webhook .Values.controller.webhook.url .Values.controller.webhook.secretName }}
+        {{- if and $whEnabled $wh.urlSecretName }}
+        - name: webhook-url-secret
+          secret:
+            secretName: {{ $wh.urlSecretName }}
+        {{- end }}
+        {{- if and $whEnabled $wh.secretName }}
         - name: webhook-secret
           secret:
-            secretName: {{ .Values.controller.webhook.secretName }}
+            secretName: {{ $wh.secretName }}
         {{- end }}
-        {{- if and .Values.controller.webhook .Values.controller.webhook.url .Values.controller.webhook.authHeaderSecretName }}
+        {{- if and $whEnabled $wh.authHeaderSecretName }}
         - name: webhook-auth-secret
           secret:
-            secretName: {{ .Values.controller.webhook.authHeaderSecretName }}
+            secretName: {{ $wh.authHeaderSecretName }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

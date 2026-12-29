@@ -266,6 +266,12 @@
           "additionalProperties": false,
           "properties": {
             "url": { "type": "string" },
+            "urlSecretName": { "type": "string" },
+            "urlSecretKey": { "type": "string" },
+            "format": {
+              "type": "string",
+              "enum": ["", "generic", "feishu", "dingtalk", "wecom", "slack"]
+            },
             "allowHTTP": { "type": "boolean" },
             "allowPrivateIPs": { "type": "boolean" },
             "allowProxy": { "type": "boolean" },
