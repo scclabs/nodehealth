@@ -30,14 +30,25 @@ emit_fail() {
 }
 
 now_ms() {
-  local ms
-  ms=$(date +%s%3N 2>/dev/null || true)
-  if [[ "${ms}" =~ ^[0-9]+$ ]]; then
-    printf '%s\n' "${ms}"
+  local up sec frac ms
+  # Prefer a monotonic clock so wall-clock steps (NTP/VM adjustments) cannot
+  # zero out the measured latency and mask slow storage I/O.
+  if read -r up _ 2>/dev/null < /proc/uptime && [[ "${up}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    sec="${up%%.*}"
+    frac="${up#*.}000"
+    printf '%s\n' "$((10#${sec} * 1000 + 10#${frac:0:3}))"
     return 0
   fi
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import time; print(int(time.time()*1000))'
+    ms=$(python3 -c 'import time; print(time.monotonic_ns() // 1000000)' 2>/dev/null || true)
+    if [[ "${ms}" =~ ^[0-9]+$ ]]; then
+      printf '%s\n' "${ms}"
+      return 0
+    fi
+  fi
+  ms=$(date +%s%3N 2>/dev/null || true)
+  if [[ "${ms}" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "${ms}"
     return 0
   fi
   printf '%s000\n' "$(date +%s)"
