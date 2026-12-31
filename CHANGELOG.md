@@ -3,6 +3,22 @@
 All notable changes to `nodehealth` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [v0.7.3] - 2026-12-31
+
+### Features
+- **Webhook Alerting Hardening**: Added configurable retry, circuit-breaker, and queue flags (`--webhook-max-attempts`, `--webhook-initial-backoff`, `--webhook-max-backoff`, `--webhook-circuit-failure-threshold`, `--webhook-circuit-cooldown`, `--webhook-queue-size`), exposed through Helm values, schema, and templates. Raised the default initial backoff from 200ms to 1s, added a 30s `MaxBackoff` cap, and honored server `Retry-After` (seconds or HTTP-date) on 429/503, capped by `MaxBackoff`.
+- **Standalone Webhook Adapter**: Added the `docs/integrations/webhook-adapter` service forwarding nodehealth event webhooks to WeCom or Feishu group robots with HMAC-SHA256 verification, per-target deduplication, severity-based formatting, and deployment manifests.
+
+### Bug Fixes
+- **Webhook Event Validation**: Unknown `--webhook-events` / `WebhookConfig.Events` names now fail fast at startup instead of being silently ignored.
+- **Graceful Shutdown Delivery**: An in-flight webhook payload interrupted by shutdown cancellation during backoff is now drained instead of dropped (at-least-once delivery).
+- **EventBridge Default Allowlist (#40)**: Defaulted `--eventbridge-allowed-controllers` and the Helm value to `training,training-enhancer` so events from arbitrary controllers cannot forge `NodeReport`s.
+- **Webhook Adapter Severity Parity**: Aligned standalone `webhook-adapter` severity mapping and colors with the built-in controller adapters (critical / warning / progress / recovery).
+
+### Documentation & Maintenance
+- Documented the straggler PrometheusRule dependency on `stragglerDetector.enabled=true` and the WeCom signature caveat (official bot auth uses the URL `key`).
+- Fixed E2E harness `reservePort` to avoid duplicate ephemeral ports between health-probe and metrics listeners.
+
 ## [v0.7.2] - 2026-12-25
 
 ### Features
