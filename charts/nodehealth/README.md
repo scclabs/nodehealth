@@ -102,7 +102,7 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `metrics.serviceMonitor.bearerTokenFile` | `""` | 覆盖抓取 Bearer Token 文件路径 |
 | `metrics.serviceMonitor.additionalLabels` | `{}` | 附加到 `ServiceMonitor` 的标签 |
 | `metrics.serviceMonitor.tlsConfig` | `{}` | 生产环境自定义 TLS 校验（建议设置 `caFile` 与 `serverName`） |
-| `metrics.prometheusRule.enabled` | `false` | 是否创建内置告警规则 `PrometheusRule` |
+| `metrics.prometheusRule.enabled` | `false` | 是否创建内置告警规则 `PrometheusRule`（其中 `NodeHealthStragglerPromQueryFailing` 与 `NodeHealthSlowNodeSpike` 的 straggler 项依赖 `stragglerDetector.enabled=true`；未启用时对应序列不存在，这两条规则处于无数据而非误告警） |
 | `metrics.prometheusRule.additionalLabels` | `{}` | 附加到 `PrometheusRule` 的标签 |
 | `metrics.grafanaDashboard.enabled` | `false` | 是否渲染 Grafana Dashboard `ConfigMap` |
 | `metrics.grafanaDashboard.labels` | `{grafana_dashboard: "1"}` | Dashboard `ConfigMap` 标签 |
@@ -230,12 +230,18 @@ helm uninstall nodehealth --namespace nodehealth-system
 | `controller.webhook.allowHTTP` | `false` | 是否放行明文 `http://` Webhook |
 | `controller.webhook.allowPrivateIPs` | `false` | 是否放行私网/回环/CGNAT IP（链路本地、广播、NAT64 与多云元数据 IP 始终阻断） |
 | `controller.webhook.allowProxy` | `false` | 是否允许 Webhook 出站请求读取 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量代理（默认关闭以防绕过拨号层 SSRF IP 校验） |
-| `controller.webhook.secretName` | `""` | 签名密钥 Secret 名称（只读挂载并支持热轮换：`generic`/`wecom`/`slack` 生成 `X-NodeHealth-Signature` 头，`feishu` 自动注入卡片 `timestamp`+`sign`，`dingtalk` 自动追加 URL `timestamp`+`sign`） |
+| `controller.webhook.secretName` | `""` | 签名密钥 Secret 名称（只读挂载并支持热轮换：`generic`/`wecom`/`slack` 生成 `X-NodeHealth-Signature` 头，`feishu` 自动注入卡片 `timestamp`+`sign`，`dingtalk` 自动追加 URL `timestamp`+`sign`）。注意企业微信官方群机器人以 URL 中 `key` 鉴权、不校验该头，`wecom` 模式下该签名仅对自建网关有意义 |
 | `controller.webhook.secretKey` | `"secret"` | Secret 中保存签名密钥的键名 |
 | `controller.webhook.authHeaderSecretName` | `""` | 可选 `Authorization` 请求头 Secret 名称（只读挂载，支持热轮换） |
 | `controller.webhook.authHeaderSecretKey` | `"authorization"` | Secret 中保存 `Authorization` 值的键名 |
-| `controller.webhook.events` | `""` | 订阅事件列表（默认含隔离/熔断/诊断失败/诊断未执行转人工/驱逐/驱逐超时/恢复/震荡/备机耗尽事件） |
+| `controller.webhook.events` | `""` | 订阅事件列表（默认含隔离/熔断/诊断失败/诊断未执行转人工/驱逐/驱逐超时/恢复/震荡/备机耗尽事件）；未知事件名会在启动时校验报错 |
 | `controller.webhook.timeout` | `"5s"` | 单次 Webhook 请求超时 |
+| `controller.webhook.maxAttempts` | `3` | 单个事件最大投递次数（含首次），耗尽后丢弃并计入 `nodehealth_webhook_events_total{result="failed"}` |
+| `controller.webhook.initialBackoff` | `"1s"` | 首次失败后的重试退避，后续每次翻倍 |
+| `controller.webhook.maxBackoff` | `"30s"` | 重试退避上限，同时作为服务端 `Retry-After` 延迟的上限（必须 ≥ `initialBackoff`） |
+| `controller.webhook.circuitFailureThreshold` | `5` | 连续失败事件数达到该值后打开熔断器 |
+| `controller.webhook.circuitCooldown` | `"30s"` | 熔断器打开后等待多久允许一次半开探测 |
+| `controller.webhook.queueSize` | `256` | 异步投递队列容量，队列满时丢弃并计入 `nodehealth_webhook_dropped_total` |
 
 ### 运行期慢节点侦测组件（`nodehealth-straggler`）
 

@@ -45,18 +45,22 @@ type severity string
 const (
 	severityCritical severity = "critical"
 	severityWarning  severity = "warning"
-	severityInfo     severity = "info"
+	severityProgress severity = "progress"
+	severityRecovery severity = "info"
 )
 
-// severityOf maps nodehealth lifecycle events to alert severity.
+// severityOf maps nodehealth lifecycle events to alert severity, mirroring the
+// controller's built-in adapters (internal/notify/adapter.go classifyEventSeverity).
 func severityOf(event string) severity {
 	switch event {
-	case "NodeQuarantined", "QuarantineBlockedByBudget", "DomainFaultDetected", "NodeRepairRequired":
-		return severityCritical
-	case "NodeRecovered", "NodeDrained", "NodeDrainPending":
-		return severityInfo
-	default:
+	case "NodeRecovered":
+		return severityRecovery
+	case "NodeSuspected", "DiagnosticInconclusive", "NodeDrainPending", "NodeFlappingDetected":
 		return severityWarning
+	case "NodeDrained", "NodeRemediationRequested":
+		return severityProgress
+	default:
+		return severityCritical
 	}
 }
 
@@ -64,7 +68,9 @@ func (s severity) label() string {
 	switch s {
 	case severityCritical:
 		return "【严重】"
-	case severityInfo:
+	case severityProgress:
+		return "【处理中】"
+	case severityRecovery:
 		return "【通知】"
 	default:
 		return "【警告】"
@@ -75,7 +81,9 @@ func (s severity) feishuTemplate() string {
 	switch s {
 	case severityCritical:
 		return "red"
-	case severityInfo:
+	case severityProgress:
+		return "blue"
+	case severityRecovery:
 		return "green"
 	default:
 		return "orange"
@@ -83,10 +91,14 @@ func (s severity) feishuTemplate() string {
 }
 
 func (s severity) wecomColor() string {
-	if s == severityInfo {
+	switch s {
+	case severityProgress:
+		return "comment"
+	case severityRecovery:
 		return "info"
+	default:
+		return "warning"
 	}
-	return "warning"
 }
 
 func alertFields(p eventPayload) []string {

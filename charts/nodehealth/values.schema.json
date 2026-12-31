@@ -280,7 +280,13 @@
             "authHeaderSecretName": { "type": "string" },
             "authHeaderSecretKey": { "type": "string" },
             "events": { "type": "string" },
-            "timeout": { "type": "string" }
+            "timeout": { "type": "string" },
+            "maxAttempts": { "type": "integer", "minimum": 1 },
+            "initialBackoff": { "type": "string" },
+            "maxBackoff": { "type": "string" },
+            "circuitFailureThreshold": { "type": "integer", "minimum": 1 },
+            "circuitCooldown": { "type": "string" },
+            "queueSize": { "type": "integer", "minimum": 1 }
           }
         }
       }

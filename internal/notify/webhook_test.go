@@ -30,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1342,4 +1343,213 @@ func TestAuditH1_WebhookIPv6ZoneSpecialRangesAndProxyLiteralPrivateIP(t *testing
 			t.Fatalf("expected AllowProxy=true & AllowPrivateIPs=false to reject literal private IP %q", priv)
 		}
 	}
+}
+
+func TestNewWebhookNotifierRejectsUnknownEvents(t *testing.T) {
+	if _, err := NewWebhookNotifier(WebhookConfig{
+		URL:    testWebhookURL,
+		Events: []string{EventNodeQuarantined, "NodeRecoverd"},
+	}); err == nil {
+		t.Fatal("expected NewWebhookNotifier to reject unknown event name")
+	} else if !strings.Contains(err.Error(), "NodeRecoverd") {
+		t.Fatalf("expected error to name the unknown event, got %v", err)
+	}
+
+	known := append(DefaultEvents(), EventNodeSuspected)
+	if _, err := NewWebhookNotifier(WebhookConfig{
+		URL:    testWebhookURL,
+		Events: known,
+	}); err != nil {
+		t.Fatalf("expected all documented events to be accepted, got %v", err)
+	}
+	if _, err := NewWebhookNotifier(WebhookConfig{URL: testWebhookURL}); err != nil {
+		t.Fatalf("expected empty event filter to default cleanly, got %v", err)
+	}
+}
+
+func TestValidEventsCoversAllConstants(t *testing.T) {
+	valid := ValidEvents()
+	for _, want := range []string{
+		EventNodeQuarantined, EventQuarantineBlockedByBudget, EventDomainFaultDetected,
+		EventDiagnosticFailed, EventDiagnosticInconclusive, EventNodeDrainPending,
+		EventNodeDrained, EventNodeDrainTimeout, EventNodeRecovered, EventNodeFlappingDetected,
+		EventNodeSuspected, EventStandbyUnavailable, EventNodeRemediationRequested,
+		EventNodeRepairRequired,
+	} {
+		if !slices.Contains(valid, want) {
+			t.Errorf("ValidEvents() missing %q", want)
+		}
+	}
+}
+
+func TestWebhookGracefulShutdownDrainsInFlightRetry(t *testing.T) {
+	var attempts atomic.Int32
+	firstAttempt := make(chan struct{})
+	var firstOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 {
+			firstOnce.Do(func() { close(firstAttempt) })
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	results := make(chan string, 4)
+	notifier, err := NewWebhookNotifier(WebhookConfig{
+		URL:                  srv.URL,
+		AllowHTTP:            true,
+		AllowPrivateIPs:      true,
+		MaxAttempts:          5,
+		InitialBackoff:       10 * time.Second,
+		ShutdownDrainTimeout: 2 * time.Second,
+		OnSent: func(_, result string) {
+			results <- result
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- notifier.Start(ctx) }()
+
+	notifier.Notify(EventPayload{Event: EventNodeQuarantined, Node: "node-inflight"})
+
+	select {
+	case <-firstAttempt:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first delivery attempt")
+	}
+	// Cancel while the worker is sleeping in retry backoff; the payload must be
+	// handed to the shutdown drain and delivered instead of being dropped.
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Start returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Start to return")
+	}
+
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("expected 2 delivery attempts (initial failure + drain retry), got %d", got)
+	}
+	select {
+	case res := <-results:
+		if res != ResultSucceeded {
+			t.Fatalf("expected drain to record %q, got %q", ResultSucceeded, res)
+		}
+	default:
+		t.Fatal("expected drain delivery to record a result")
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		raw  string
+		want time.Duration
+		ok   bool
+	}{
+		{name: "seconds", raw: "30", want: 30 * time.Second, ok: true},
+		{name: "http date", raw: now.Add(45 * time.Second).Format(http.TimeFormat), want: 45 * time.Second, ok: true},
+		{name: "zero seconds", raw: "0", want: 0, ok: false},
+		{name: "negative seconds", raw: "-5", want: 0, ok: false},
+		{name: "past date", raw: now.Add(-time.Minute).Format(http.TimeFormat), want: 0, ok: false},
+		{name: "garbage", raw: "soon", want: 0, ok: false},
+		{name: "empty", raw: "", want: 0, ok: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseRetryAfter(tc.raw, now)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("parseRetryAfter(%q) = (%s, %v), want (%s, %v)", tc.raw, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+func TestWebhookRetryAfterHeaderHonoredAndCapped(t *testing.T) {
+	t.Run("honored", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		notifier, err := NewWebhookNotifier(WebhookConfig{
+			URL:             srv.URL,
+			AllowHTTP:       true,
+			AllowPrivateIPs: true,
+			MaxAttempts:     2,
+			InitialBackoff:  time.Millisecond,
+			MaxBackoff:      5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookNotifier: %v", err)
+		}
+		start := time.Now()
+		done := make(chan struct{})
+		go func() {
+			notifier.handlePayload(context.Background(), EventPayload{Event: EventNodeQuarantined, Node: "n1"}, 2)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for retry")
+		}
+		if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
+			t.Fatalf("expected Retry-After: 1 to delay retry by ~1s, elapsed %s", elapsed)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("expected 2 attempts, got %d", attempts.Load())
+		}
+	})
+
+	t.Run("capped by MaxBackoff", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Retry-After", "120")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		notifier, err := NewWebhookNotifier(WebhookConfig{
+			URL:             srv.URL,
+			AllowHTTP:       true,
+			AllowPrivateIPs: true,
+			MaxAttempts:     2,
+			InitialBackoff:  time.Millisecond,
+			MaxBackoff:      100 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookNotifier: %v", err)
+		}
+		start := time.Now()
+		notifier.handlePayload(context.Background(), EventPayload{Event: EventNodeQuarantined, Node: "n1"}, 2)
+		elapsed := time.Since(start)
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected Retry-After to be capped by MaxBackoff, elapsed %s", elapsed)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("expected 2 attempts, got %d", attempts.Load())
+		}
+	})
 }

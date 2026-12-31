@@ -57,17 +57,17 @@ func TestSeverityOf(t *testing.T) {
 		{"QuarantineBlockedByBudget", severityCritical},
 		{"DomainFaultDetected", severityCritical},
 		{"NodeRepairRequired", severityCritical},
-		{"DiagnosticFailed", severityWarning},
+		{"DiagnosticFailed", severityCritical},
+		{"NodeDrainTimeout", severityCritical},
+		{"StandbyUnavailable", severityCritical},
 		{"DiagnosticInconclusive", severityWarning},
-		{"NodeDrainTimeout", severityWarning},
 		{"NodeFlappingDetected", severityWarning},
-		{"StandbyUnavailable", severityWarning},
 		{"NodeSuspected", severityWarning},
-		{"NodeRemediationRequested", severityWarning},
-		{"NodeRecovered", severityInfo},
-		{"NodeDrained", severityInfo},
-		{"NodeDrainPending", severityInfo},
-		{"SomeUnknownEvent", severityWarning},
+		{"NodeDrainPending", severityWarning},
+		{"NodeDrained", severityProgress},
+		{"NodeRemediationRequested", severityProgress},
+		{"NodeRecovered", severityRecovery},
+		{"SomeUnknownEvent", severityCritical},
 	}
 	for _, tc := range tests {
 		if got := severityOf(tc.event); got != tc.want {
@@ -215,5 +215,32 @@ func TestBuildFeishuMessageInfoTemplate(t *testing.T) {
 	}
 	if body.Card.Header.Template != "green" {
 		t.Errorf("template = %q, want green", body.Card.Header.Template)
+	}
+}
+
+func TestSeverityRenderingMatchesControllerAdapters(t *testing.T) {
+	tests := []struct {
+		event       string
+		label       string
+		feishuColor string
+		wecomColor  string
+	}{
+		{"NodeQuarantined", "【严重】", "red", "warning"},
+		{"NodeSuspected", "【警告】", "orange", "warning"},
+		{"NodeDrained", "【处理中】", "blue", "comment"},
+		{"NodeRemediationRequested", "【处理中】", "blue", "comment"},
+		{"NodeRecovered", "【通知】", "green", "info"},
+	}
+	for _, tc := range tests {
+		sev := severityOf(tc.event)
+		if got := sev.label(); got != tc.label {
+			t.Errorf("severityOf(%q).label() = %q, want %q", tc.event, got, tc.label)
+		}
+		if got := sev.feishuTemplate(); got != tc.feishuColor {
+			t.Errorf("severityOf(%q).feishuTemplate() = %q, want %q", tc.event, got, tc.feishuColor)
+		}
+		if got := sev.wecomColor(); got != tc.wecomColor {
+			t.Errorf("severityOf(%q).wecomColor() = %q, want %q", tc.event, got, tc.wecomColor)
+		}
 	}
 }

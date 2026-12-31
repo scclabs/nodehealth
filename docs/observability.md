@@ -19,7 +19,7 @@
   - `NodeHealthPolicyInvalid`（`warning`）：存在编译失败或违反安全上限的无效 `NodeHealthPolicy`
   - `NodeHealthStandbyDepleted`（`warning`）：15 分钟内存在确诊故障节点未能匹配到可用热备节点进行定向补位
   - `NodeHealthSlowNodeSpike`（`warning`）：15 分钟内通过 L1 慢节点条件或同侪离群检测触发疑似封锁的慢节点数达到 3 台及以上
-  - `NodeHealthStragglerPromQueryFailing`（`warning`）：15 分钟内 `nodehealth-straggler` 查询 Prometheus/VictoriaMetrics 失败达到 3 次及以上
+  - `NodeHealthStragglerPromQueryFailing`（`warning`）：15 分钟内 `nodehealth-straggler` 查询 Prometheus/VictoriaMetrics 失败达到 3 次及以上（依赖 `stragglerDetector.enabled=true`；未部署 straggler 时该序列不存在，规则处于无数据状态，不会误告警）
   - `NodeHealthDomainFaultCorrelated`（`critical`）：15 分钟内同拓扑域多节点同时爆发同类故障触发域级关联熔断（疑似交换机/机柜/供电/液冷/共享存储公共设施故障）
   - `NodeHealthRemediationExhausted`（`warning`）：30 分钟内存在确诊故障节点耗尽分级自愈阶梯仍未恢复，已标记 `repair-required=true` 待人工 RMA 维修
 - **Grafana Dashboard**：内置看板 JSON 位于 [charts/nodehealth/dashboards/nodehealth-overview.json](../charts/nodehealth/dashboards/nodehealth-overview.json)，可通过 `metrics.grafanaDashboard.enabled=true` 渲染为带 `grafana_dashboard: "1"` 标签的 `ConfigMap`。

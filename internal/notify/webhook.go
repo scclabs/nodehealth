@@ -34,6 +34,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,7 +63,11 @@ const (
 	DefaultMaxAttempts = 3
 
 	// DefaultInitialBackoff is the default base delay for exponential backoff retries.
-	DefaultInitialBackoff = 200 * time.Millisecond
+	DefaultInitialBackoff = 1 * time.Second
+
+	// DefaultMaxBackoff caps the delay between delivery retries, including delays
+	// requested by a server via Retry-After.
+	DefaultMaxBackoff = 30 * time.Second
 
 	// DefaultCircuitFailureThreshold is the default consecutive failure count that opens the circuit breaker.
 	DefaultCircuitFailureThreshold = 5
@@ -144,6 +149,22 @@ var (
 )
 
 var errBlockedTargetIP = errors.New("webhook target IP blocked")
+
+// ValidEvents returns all event names that may be subscribed via webhook configuration,
+// including opt-in events that are not part of DefaultEvents.
+func ValidEvents() []string {
+	valid := append(DefaultEvents(), EventNodeSuspected)
+	slices.Sort(valid)
+	return valid
+}
+
+var validEventSet = func() map[string]struct{} {
+	set := make(map[string]struct{}, len(ValidEvents()))
+	for _, ev := range ValidEvents() {
+		set[ev] = struct{}{}
+	}
+	return set
+}()
 
 // DefaultEvents returns a copy of the default subscribed webhook event names.
 func DefaultEvents() []string {
@@ -250,8 +271,11 @@ type WebhookConfig struct {
 	// MaxAttempts is the maximum number of delivery attempts per event. Defaults to 3.
 	MaxAttempts int
 
-	// InitialBackoff is the delay after the first failed attempt; subsequent retries double it. Defaults to 200ms.
+	// InitialBackoff is the delay after the first failed attempt; subsequent retries double it. Defaults to 1s.
 	InitialBackoff time.Duration
+
+	// MaxBackoff caps the delay between delivery retries. Defaults to 30s.
+	MaxBackoff time.Duration
 
 	// CircuitFailureThreshold is the consecutive failure count that trips the circuit breaker. Defaults to 5.
 	CircuitFailureThreshold int
@@ -364,6 +388,7 @@ type WebhookNotifier struct {
 	onDropped               func(event string)
 	maxAttempts             int
 	initialBackoff          time.Duration
+	maxBackoff              time.Duration
 	circuitFailureThreshold int
 	circuitCooldown         time.Duration
 	shutdownDrainTimeout    time.Duration
@@ -425,6 +450,10 @@ func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
 		return nil, err
 	}
 
+	if err := validateConfiguredEvents(cfg.Events); err != nil {
+		return nil, err
+	}
+
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
@@ -443,6 +472,14 @@ func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
 	initialBackoff := cfg.InitialBackoff
 	if initialBackoff <= 0 {
 		initialBackoff = DefaultInitialBackoff
+	}
+
+	maxBackoff := cfg.MaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = DefaultMaxBackoff
+	}
+	if maxBackoff < initialBackoff {
+		maxBackoff = initialBackoff
 	}
 
 	failureThreshold := cfg.CircuitFailureThreshold
@@ -489,6 +526,7 @@ func NewWebhookNotifier(cfg WebhookConfig) (*WebhookNotifier, error) {
 		onDropped:               cfg.OnDropped,
 		maxAttempts:             maxAttempts,
 		initialBackoff:          initialBackoff,
+		maxBackoff:              maxBackoff,
 		circuitFailureThreshold: failureThreshold,
 		circuitCooldown:         cooldown,
 		shutdownDrainTimeout:    shutdownDrainTimeout,
@@ -555,7 +593,14 @@ func (w *WebhookNotifier) Start(ctx context.Context) error {
 				w.drainOnShutdown(&payload)
 				return nil
 			}
-			w.handlePayload(ctx, payload, w.maxAttempts)
+			if w.handlePayload(ctx, payload, w.maxAttempts) {
+				// ctx was canceled while this payload was in flight (e.g. waiting
+				// in retry backoff). Hand it to the bounded shutdown drain instead
+				// of dropping it. This is at-least-once: the final attempt may be
+				// duplicated if the request was already sent before cancellation.
+				w.drainOnShutdown(&payload)
+				return nil
+			}
 		}
 	}
 }
@@ -606,7 +651,10 @@ func (w *WebhookNotifier) currentEndpoint() string {
 	return w.endpoint
 }
 
-func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayload, maxAttempts int) {
+// handlePayload delivers a single payload. It reports true when delivery was
+// abandoned because ctx was canceled mid-flight, so the caller can retry it in
+// the shutdown drain rather than dropping the event.
+func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayload, maxAttempts int) bool {
 	now := w.now()
 	halfOpen := false
 
@@ -618,7 +666,7 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 				"retryAfter", w.circuitOpenUntil.Sub(now),
 			)
 			w.recordSent(payload.Event, ResultCircuitOpen)
-			return
+			return false
 		}
 		halfOpen = true
 	}
@@ -633,7 +681,7 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 			"node", payload.Node,
 		)
 		w.recordSent(payload.Event, ResultFailed)
-		return
+		return false
 	}
 
 	attempts := maxAttempts
@@ -653,11 +701,11 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 		w.circuitOpenUntil = time.Time{}
 		w.circuitOpen.Store(false)
 		w.recordSent(payload.Event, ResultSucceeded)
-		return
+		return false
 	}
 
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
-		return
+		return true
 	}
 
 	w.consecutiveFailures++
@@ -690,6 +738,7 @@ func (w *WebhookNotifier) handlePayload(ctx context.Context, payload EventPayloa
 	}
 
 	w.recordSent(payload.Event, ResultFailed)
+	return false
 }
 
 func (w *WebhookNotifier) deliverWithRetry(
@@ -711,7 +760,13 @@ func (w *WebhookNotifier) deliverWithRetry(
 			return lastErr
 		}
 
-		timer := time.NewTimer(backoff)
+		delay := min(backoff, w.maxBackoff)
+		var retryAfter *retryAfterError
+		if errors.As(err, &retryAfter) && retryAfter.delay > 0 {
+			delay = min(retryAfter.delay, w.maxBackoff)
+		}
+
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -759,9 +814,50 @@ func (w *WebhookNotifier) sendOnce(
 		return true, fmt.Errorf("send webhook request: %w", err)
 	}
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseDrainBytes))
+	retryAfterHeader := resp.Header.Get("Retry-After")
+	statusCode := resp.StatusCode
 	_ = resp.Body.Close()
 
-	return w.adapter.CheckResponse(resp.StatusCode, respBody)
+	retryable, checkErr := w.adapter.CheckResponse(statusCode, respBody)
+	if checkErr != nil && retryable && (statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable) {
+		if delay, ok := parseRetryAfter(retryAfterHeader, w.now()); ok {
+			return true, &retryAfterError{delay: delay, err: checkErr}
+		}
+	}
+	return retryable, checkErr
+}
+
+// retryAfterError wraps a retryable delivery error with the delay requested by
+// the server via the Retry-After response header.
+type retryAfterError struct {
+	delay time.Duration
+	err   error
+}
+
+func (e *retryAfterError) Error() string { return e.err.Error() }
+func (e *retryAfterError) Unwrap() error { return e.err }
+
+// parseRetryAfter parses an HTTP Retry-After header value (delay-seconds or
+// HTTP-date) relative to now. Non-positive or malformed values report ok=false.
+func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return 0, false
+	}
+	if secs, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0, false
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		delay := when.Sub(now)
+		if delay <= 0 {
+			return 0, false
+		}
+		return delay, true
+	}
+	return 0, false
 }
 
 func (w *WebhookNotifier) recordSent(event, result string) {
@@ -946,6 +1042,29 @@ func buildHTTPClient(base *http.Client, timeout time.Duration, allowPrivateIPs, 
 		return http.ErrUseLastResponse
 	}
 	return client
+}
+
+// ValidateEvents reports an error if events contains a name that is not one of ValidEvents.
+func ValidateEvents(events []string) error {
+	return validateConfiguredEvents(events)
+}
+
+func validateConfiguredEvents(events []string) error {
+	unknown := make([]string, 0)
+	for _, ev := range events {
+		trimmed := strings.TrimSpace(ev)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := validEventSet[trimmed]; !ok {
+			unknown = append(unknown, trimmed)
+		}
+	}
+	if len(unknown) > 0 {
+		return fmt.Errorf("unknown webhook event(s) %s (valid events: %s)",
+			strings.Join(unknown, ", "), strings.Join(ValidEvents(), ", "))
+	}
+	return nil
 }
 
 func buildEventSet(events []string) map[string]struct{} {

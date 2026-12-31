@@ -496,6 +496,45 @@ func TestFailoverFlagValidation(t *testing.T) {
 	if parsed, err := validateAndParseConfig(feishuCfg); err != nil || parsed.webhookFormat != "feishu" {
 		t.Fatalf("expected webhook-format=feishu parsed cleanly, got (%v, %v)", parsed.webhookFormat, err)
 	}
+
+	unknownEvents := cfg
+	unknownEvents.webhookEvents = "NodeQuarantined,NodeRecoverd"
+	if _, err := validateAndParseConfig(unknownEvents); err == nil {
+		t.Fatal("expected error for unknown webhook-events entry")
+	} else if !strings.Contains(err.Error(), "NodeRecoverd") {
+		t.Fatalf("expected error to name the unknown event, got %v", err)
+	}
+	knownEvents := cfg
+	knownEvents.webhookEvents = "NodeQuarantined,NodeSuspected"
+	if _, err := validateAndParseConfig(knownEvents); err != nil {
+		t.Fatalf("expected valid webhook-events accepted, got %v", err)
+	}
+
+	badRetry := cfg
+	badRetry.webhookMaxAttempts = 0
+	if _, err := validateAndParseConfig(badRetry); err == nil {
+		t.Fatal("expected error for webhook-max-attempts=0")
+	}
+	badBackoff := cfg
+	badBackoff.webhookInitialBackoff = 0
+	if _, err := validateAndParseConfig(badBackoff); err == nil {
+		t.Fatal("expected error for webhook-initial-backoff=0")
+	}
+	badCooldown := cfg
+	badCooldown.webhookCircuitCooldown = 0
+	if _, err := validateAndParseConfig(badCooldown); err == nil {
+		t.Fatal("expected error for webhook-circuit-cooldown=0")
+	}
+	badThreshold := cfg
+	badThreshold.webhookCircuitFailureThreshold = 0
+	if _, err := validateAndParseConfig(badThreshold); err == nil {
+		t.Fatal("expected error for webhook-circuit-failure-threshold=0")
+	}
+	badQueue := cfg
+	badQueue.webhookQueueSize = 0
+	if _, err := validateAndParseConfig(badQueue); err == nil {
+		t.Fatal("expected error for webhook-queue-size=0")
+	}
 }
 
 func extractContainerArgsBlock(content string) string {
@@ -841,32 +880,37 @@ func TestCRDTypesDocumentedInReference(t *testing.T) {
 
 func TestAuditH10L1_ConfigValidationHardening(t *testing.T) {
 	base := managerConfig{
-		unhealthyConditions:       "GPUXidError=True",
-		unhealthyTaintKey:         nodehealth.DefaultUnhealthyTaintKey,
-		suspectedTaintKey:         nodehealth.DefaultSuspectedTaintKey,
-		standbyTaintKey:           nodehealth.DefaultStandbyTaintKey,
-		reservedTaintKey:          nodehealth.DefaultReservedTaintKey,
-		diagnosticNamespace:       "nodehealth-system",
-		diagnosticCPULimit:        "2",
-		diagnosticMemoryLimit:     "4Gi",
-		diagnosticMaxCPULimit:     "16",
-		diagnosticMaxMemoryLimit:  "32Gi",
-		diagnosticMaxTmpSizeLimit: "1Gi",
-		diagnosticMaxShmSize:      "16Gi",
-		maxUnhealthyPercent:       5,
-		maxUnhealthyMin:           1,
-		maxSuspectedPercent:       -1,
-		minDistinctTasks:          2,
-		aggregationWindow:         30 * time.Minute,
-		drainTimeout:              30 * time.Minute,
-		webhookTimeout:            5 * time.Second,
-		failoverReservationTTL:    10 * time.Minute,
-		failoverVictimRetention:   10 * time.Minute,
-		maxConcurrentReconciles:   4,
-		maxConcurrentDrains:       2,
-		kubeAPIQPS:                50,
-		kubeAPIBurst:              100,
-		shardCount:                1,
+		unhealthyConditions:            "GPUXidError=True",
+		unhealthyTaintKey:              nodehealth.DefaultUnhealthyTaintKey,
+		suspectedTaintKey:              nodehealth.DefaultSuspectedTaintKey,
+		standbyTaintKey:                nodehealth.DefaultStandbyTaintKey,
+		reservedTaintKey:               nodehealth.DefaultReservedTaintKey,
+		diagnosticNamespace:            "nodehealth-system",
+		diagnosticCPULimit:             "2",
+		diagnosticMemoryLimit:          "4Gi",
+		diagnosticMaxCPULimit:          "16",
+		diagnosticMaxMemoryLimit:       "32Gi",
+		diagnosticMaxTmpSizeLimit:      "1Gi",
+		diagnosticMaxShmSize:           "16Gi",
+		maxUnhealthyPercent:            5,
+		maxUnhealthyMin:                1,
+		maxSuspectedPercent:            -1,
+		minDistinctTasks:               2,
+		aggregationWindow:              30 * time.Minute,
+		drainTimeout:                   30 * time.Minute,
+		webhookTimeout:                 5 * time.Second,
+		webhookMaxAttempts:             3,
+		webhookInitialBackoff:          time.Second,
+		webhookCircuitFailureThreshold: 5,
+		webhookCircuitCooldown:         30 * time.Second,
+		webhookQueueSize:               256,
+		failoverReservationTTL:         10 * time.Minute,
+		failoverVictimRetention:        10 * time.Minute,
+		maxConcurrentReconciles:        4,
+		maxConcurrentDrains:            2,
+		kubeAPIQPS:                     50,
+		kubeAPIBurst:                   100,
+		shardCount:                     1,
 	}
 
 	nanQPS := base

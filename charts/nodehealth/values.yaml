@@ -182,6 +182,12 @@ controller:
     authHeaderSecretKey: "authorization"
     events: ""
     timeout: "5s"
+    maxAttempts: 3
+    initialBackoff: "1s"
+    maxBackoff: "30s"
+    circuitFailureThreshold: 5
+    circuitCooldown: "30s"
+    queueSize: 256
 
 resources:
   limits:

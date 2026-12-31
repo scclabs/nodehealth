@@ -141,9 +141,10 @@ curl -sS -X POST http://127.0.0.1:8080/events \
 
 | 级别 | 事件 | 企业微信标题 | 飞书卡片色 |
 | --- | --- | --- | --- |
-| 严重 | `NodeQuarantined`、`QuarantineBlockedByBudget`、`DomainFaultDetected`、`NodeRepairRequired` | `【严重】` | `red` |
-| 警告 | `NodeSuspected`、`DiagnosticFailed`、`DiagnosticInconclusive`、`NodeDrainTimeout`、`NodeFlappingDetected`、`StandbyUnavailable`、`NodeRemediationRequested` 及未知事件 | `【警告】` | `orange` |
-| 通知 | `NodeRecovered`、`NodeDrained`、`NodeDrainPending` | `【通知】` | `green` |
+| 严重 | `NodeQuarantined`、`QuarantineBlockedByBudget`、`DomainFaultDetected`、`DiagnosticFailed`、`NodeDrainTimeout`、`StandbyUnavailable`、`NodeRepairRequired` 及未知事件 | `【严重】` | `red` |
+| 警告 | `NodeSuspected`、`DiagnosticInconclusive`、`NodeDrainPending`、`NodeFlappingDetected` | `【警告】` | `orange` |
+| 处理中 | `NodeDrained`、`NodeRemediationRequested` | `【处理中】` | `blue` |
+| 通知 | `NodeRecovered` | `【通知】` | `green` |
 
 消息正文包含：集群、节点、策略、层级、原因、报告、指标（`metrics` 优先，否则使用 `metric`）、消息、UTC 时间，空字段省略。
 

@@ -218,6 +218,12 @@ spec:
             - --webhook-allow-private-ips={{ default false $wh.allowPrivateIPs }}
             - --webhook-allow-proxy={{ default false $wh.allowProxy }}
             - --webhook-timeout={{ default "5s" $wh.timeout }}
+            - --webhook-max-attempts={{ default 3 $wh.maxAttempts }}
+            - --webhook-initial-backoff={{ default "1s" $wh.initialBackoff }}
+            - --webhook-max-backoff={{ default "30s" $wh.maxBackoff }}
+            - --webhook-circuit-failure-threshold={{ default 5 $wh.circuitFailureThreshold }}
+            - --webhook-circuit-cooldown={{ default "30s" $wh.circuitCooldown }}
+            - --webhook-queue-size={{ default 256 $wh.queueSize }}
             {{- if $wh.events }}
             - --webhook-events={{ $wh.events }}
             {{- end }}
