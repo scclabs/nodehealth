@@ -136,6 +136,12 @@ type managerConfig struct {
 	webhookAuthHeaderFile             string
 	webhookEvents                     string
 	webhookTimeout                    time.Duration
+	webhookMaxAttempts                int
+	webhookInitialBackoff             time.Duration
+	webhookMaxBackoff                 time.Duration
+	webhookCircuitFailureThreshold    int
+	webhookCircuitCooldown            time.Duration
+	webhookQueueSize                  int
 	maxConcurrentReconciles           int
 	kubeAPIQPS                        float64
 	kubeAPIBurst                      int
@@ -369,6 +375,19 @@ func registerFlags(fs *flag.FlagSet, cfg *managerConfig) {
 			"(defaults to quarantine/budget/diagnostic/drain/recovery/flapping events).")
 	fs.DurationVar(&cfg.webhookTimeout, "webhook-timeout", notify.DefaultTimeout,
 		"HTTP timeout for webhook delivery requests.")
+	fs.IntVar(&cfg.webhookMaxAttempts, "webhook-max-attempts", notify.DefaultMaxAttempts,
+		"Maximum delivery attempts per webhook event before it is dropped.")
+	fs.DurationVar(&cfg.webhookInitialBackoff, "webhook-initial-backoff", notify.DefaultInitialBackoff,
+		"Delay after the first failed webhook delivery attempt; subsequent retries double it.")
+	fs.DurationVar(&cfg.webhookMaxBackoff, "webhook-max-backoff", notify.DefaultMaxBackoff,
+		"Maximum delay between webhook delivery retries (also caps server Retry-After delays).")
+	fs.IntVar(&cfg.webhookCircuitFailureThreshold, "webhook-circuit-failure-threshold",
+		notify.DefaultCircuitFailureThreshold,
+		"Consecutive failed webhook events that open the delivery circuit breaker.")
+	fs.DurationVar(&cfg.webhookCircuitCooldown, "webhook-circuit-cooldown", notify.DefaultCircuitCooldown,
+		"How long the webhook circuit breaker stays open before allowing a probe.")
+	fs.IntVar(&cfg.webhookQueueSize, "webhook-queue-size", notify.DefaultQueueSize,
+		"Capacity of the asynchronous webhook delivery queue.")
 	fs.IntVar(&cfg.maxConcurrentReconciles, "max-concurrent-reconciles", 4,
 		"Maximum concurrent reconciles per controller.")
 	fs.Float64Var(&cfg.kubeAPIQPS, "kube-api-qps", 50,
@@ -482,6 +501,9 @@ func validateAndParseConfig(cfg managerConfig) (parsedConfig, error) {
 	if err != nil {
 		return parsedConfig{}, fmt.Errorf("invalid flag webhook-format: %w", err)
 	}
+	if err := notify.ValidateEvents(splitList(cfg.webhookEvents)); err != nil {
+		return parsedConfig{}, fmt.Errorf("invalid flag webhook-events: %w", err)
+	}
 
 	return parsedConfig{
 		condRules:                   condRules,
@@ -539,6 +561,9 @@ func validateNumericAndDurationFlags(cfg managerConfig) error {
 		{"drain-timeout", cfg.drainTimeout, true},
 		{"drain-pre-grace-period", cfg.drainPreGracePeriod, false},
 		{"webhook-timeout", cfg.webhookTimeout, true},
+		{"webhook-initial-backoff", cfg.webhookInitialBackoff, true},
+		{"webhook-max-backoff", cfg.webhookMaxBackoff, true},
+		{"webhook-circuit-cooldown", cfg.webhookCircuitCooldown, true},
 		{"failover-reservation-ttl", cfg.failoverReservationTTL, true},
 		{"failover-victim-retention", cfg.failoverVictimRetention, true},
 	} {
@@ -559,10 +584,18 @@ func validateNumericAndDurationFlags(cfg managerConfig) error {
 		{"diagnostic-gpu-count", cfg.diagnosticGPUCount, 0},
 		{"max-concurrent-reconciles", cfg.maxConcurrentReconciles, 1},
 		{"max-concurrent-drains", cfg.maxConcurrentDrains, 1},
+		{"webhook-max-attempts", cfg.webhookMaxAttempts, 1},
+		{"webhook-circuit-failure-threshold", cfg.webhookCircuitFailureThreshold, 1},
+		{"webhook-queue-size", cfg.webhookQueueSize, 1},
 	} {
 		if n.val < n.min {
 			return fmt.Errorf("invalid flag %s=%d: must be >= %d", n.name, n.val, n.min)
 		}
+	}
+	if cfg.webhookMaxBackoff < cfg.webhookInitialBackoff {
+		return fmt.Errorf(
+			"invalid flags: webhook-max-backoff=%s must be >= webhook-initial-backoff=%s",
+			cfg.webhookMaxBackoff, cfg.webhookInitialBackoff)
 	}
 	if math.IsNaN(cfg.kubeAPIQPS) || math.IsInf(cfg.kubeAPIQPS, 0) || cfg.kubeAPIQPS <= 0 || cfg.kubeAPIBurst <= 0 {
 		return fmt.Errorf("invalid flags: kube-api-qps and kube-api-burst must be finite and > 0")

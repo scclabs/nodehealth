@@ -508,15 +508,45 @@ type procHandle struct {
 	stopped     atomic.Bool
 }
 
+var (
+	reservedPortsMu sync.Mutex
+	issuedPorts     = map[int]struct{}{}
+)
+
+// reservePort returns a free localhost TCP port that has not been handed out
+// before in this test process. The kernel may reassign the same ephemeral port
+// to back-to-back listeners, so closing the probe listener alone is not enough
+// to guarantee uniqueness between e.g. the health-probe and metrics ports.
 func reservePort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve free TCP port: %v", err)
+	reservedPortsMu.Lock()
+	defer reservedPortsMu.Unlock()
+	for attempt := 0; attempt < 64; attempt++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserve free TCP port: %v", err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		if _, used := issuedPorts[port]; used {
+			continue
+		}
+		issuedPorts[port] = struct{}{}
+		return port
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	t.Fatalf("reserve free TCP port: failed to find an unused port after 64 attempts")
+	return 0
+}
+
+func TestReservePortReturnsUniquePorts(t *testing.T) {
+	seen := map[int]bool{}
+	for i := 0; i < 64; i++ {
+		p := reservePort(t)
+		if seen[p] {
+			t.Fatalf("reservePort returned duplicate port %d", p)
+		}
+		seen[p] = true
+	}
 }
 
 func startProcess(t *testing.T, name, binPath string, args []string, probePort, metricsPort int) *procHandle {
